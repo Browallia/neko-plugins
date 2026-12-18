@@ -12,13 +12,14 @@ HOST = Path(
     )
 )
 if not (HOST / "backend/plugins/sdk.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 0.6.0 checkout")
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 0.6.0 或 0.7.0 checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402
 from backend.plugins.manager import PluginManager  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
+APPLE = "neko-plugin-apple-health"
 BARK = "neko-plugin-bark"
 TUNNEL = "neko-plugin-tunnel"
 STRONG = "Sk9+aV8k1p%3TMvM_!e2jdKpD3XvL5"

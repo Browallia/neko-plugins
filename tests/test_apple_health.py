@@ -1,0 +1,642 @@
+import asyncio
+import io
+import json
+import socket
+import sqlite3
+import stat
+import zipfile
+from contextlib import asynccontextmanager
+from datetime import datetime
+from threading import Event
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+import uvicorn
+from backend import app as web
+from backend.api.plugins import INTERNAL_PLUGIN_PATH
+from backend.plugins import manager
+from backend.plugins.manifest import HOST_VERSION
+from backend.plugins.sdk import WebhookRequest
+from backend.safety.broker import get_approval_broker
+from conftest import APPLE, REPO, STRONG, enable, new_host
+
+API = f"/api/plugins/{APPLE}"
+INGEST = f"{API}/webhooks/ingest"
+PREFIX = f"plugin__{APPLE}__"
+TOKEN = "meQWd6_Health_Example_1RH-ypnXEgf8DfKW"
+ZONE = ZoneInfo("Asia/Shanghai")
+HOST_AUTH = {"Authorization": f"Bearer {STRONG}"}
+INGEST_AUTH = {"Authorization": f"Bearer {TOKEN}"}
+TOOLS = {
+    "health_get_summary",
+    "health_list_workouts",
+    "health_training_trends",
+    "health_recovery_analysis",
+    "health_manage_goals",
+    "health_sync_status",
+}
+pytestmark = pytest.mark.skipif(HOST_VERSION == "0.6.0", reason="requires a 0.7.0 host")
+
+
+def shortcut(day="2026-12-18", steps="8420"):
+    return {
+        "schema": "neko_simple_v1",
+        "date": day,
+        "timezone": "Asia/Shanghai",
+        "metrics": {
+            "steps": steps,
+            "active_energy_kcal": 465.2,
+            "resting_heart_rate": 56,
+        },
+        "sleep": {
+            "start_at": "2026-12-17T23:35:00+08:00",
+            "end_at": "2026-12-18T07:10:00+08:00",
+            "total_hours": 7.25,
+            "deep_hours": 1.4,
+            "core_hours": 4.1,
+            "rem_hours": 1.75,
+        },
+        "workouts": [
+            {
+                "workout_type": "running",
+                "start_at": "2026-12-18T07:40:00+08:00",
+                "end_at": "2026-12-18T08:15:00+08:00",
+                "duration_sec": 2100,
+                "distance_km": 6.2,
+                "active_energy_kcal": 410,
+                "avg_heart_rate": 152,
+                "max_heart_rate": 168,
+            }
+        ],
+    }
+
+
+def hae():
+    return {
+        "data": {
+            "metrics": [
+                {
+                    "name": "step_count",
+                    "units": "count",
+                    "data": [
+                        {"date": "2026-12-18 06:00:00 +0800", "qty": 4000},
+                        {"date": "2026-12-18 22:00:00 +0800", "qty": 5000},
+                    ],
+                },
+                {
+                    "name": "weight_body_mass",
+                    "units": "lb",
+                    "data": [
+                        {"date": "2026-12-18 06:00:00 +0800", "qty": 150},
+                    ],
+                },
+                {
+                    "name": "active_energy",
+                    "units": "kJ",
+                    "data": [
+                        {"date": "2026-12-18 06:00:00 +0800", "qty": 1840.96},
+                    ],
+                },
+                {
+                    "name": "sleep_analysis",
+                    "data": [
+                        {
+                            "sleepStart": "2026-12-17 22:50:00 +0800",
+                            "sleepEnd": "2026-12-18 06:30:00 +0800",
+                            "totalSleep": 7.5,
+                            "deep": 1.5,
+                            "core": 4,
+                            "rem": 2,
+                            "awake": 0.1,
+                            "inBed": 7.6,
+                        }
+                    ],
+                },
+            ],
+            "workouts": [
+                {
+                    "id": "workout-uuid-1",
+                    "name": "Running",
+                    "start": "2026-12-17T23:40:12Z",
+                    "end": "2026-12-18T00:15:00Z",
+                    "duration": 2090,
+                    "distance": {"qty": 4, "units": "mi"},
+                    "activeEnergyBurned": {"qty": 1673.6, "units": "kJ"},
+                    "heartRate": {"avg": 151, "max": 169},
+                }
+            ],
+        }
+    }
+
+
+def req(payload, format_name="auto", *, raw=False):
+    return WebhookRequest(
+        "ingest",
+        "POST",
+        {"format": format_name},
+        {},
+        payload if raw else json.dumps(payload).encode(),
+        None,
+    )
+
+
+def test_adapters_merge_units_priority_concurrency_and_schema(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            first = req(shortcut())
+            results = await asyncio.gather(
+                *(plugin.handle_webhook(first) for _ in range(10))
+            )
+            assert sum(not r["duplicate"] for r in results) == 1
+            lower = await plugin.handle_webhook(req(shortcut(steps=3000), "simple"))
+            assert lower["ok"]
+            assert (await plugin.handle_webhook(req(hae(), "hae")))["ok"]
+            lower = shortcut(steps=22222)
+            lower["metrics"]["hrv_ms"] = 49
+            assert (await plugin.handle_webhook(req(lower)))["ok"]
+            summary = await plugin.invoke_tool(
+                "health_get_summary", {"end_date": "2026-12-18", "days": 1}
+            )
+            day = summary["daily"][0]
+            assert day["steps"] == 9000
+            assert day["weight_kg"] == pytest.approx(68.03886)
+            assert day["active_energy_kcal"] == 440
+            assert day["resting_heart_rate"] == 56 and day["hrv_ms"] == 49
+            assert day["total_sleep_hours"] == 7.5 and day["rem_hours"] == 2
+            workouts = (await plugin.invoke_tool("health_list_workouts", {}))[
+                "workouts"
+            ]
+            assert len(workouts) == 1
+            assert workouts[0]["distance_km"] == pytest.approx(6.43738)
+            assert workouts[0]["active_energy_kcal"] == 400
+            assert workouts[0]["avg_pace_sec_per_km"] == 324.7
+            assert workouts[0]["max_heart_rate"] == 169
+            assert workouts[0]["workout_day"] == "2026-12-18"
+            with plugin.store.connect() as db:
+                assert {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                } == {
+                    "daily_metrics",
+                    "workouts",
+                    "sleep_sessions",
+                    "fitness_goals",
+                    "ingest_batches",
+                }
+                assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert stat.S_IMODE(plugin.store.path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(plugin.store.directory.stat().st_mode) == 0o700
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("payload", "format_name", "raw"),
+    [
+        (b"{broken", "auto", True),
+        (b"\xff", "auto", True),
+        (None, "auto", False),
+        ({"schema": []}, "auto", False),
+        ({"schema": "neko_simple_v1"}, "hae", False),
+        ({"date": "20261218"}, "simple", False),
+        ({"date": "2026-12-18"}, "xml", False),
+        ({"data": {"metrics": {}}}, "auto", False),
+        (
+            {"date": "2026-12-18", "metrics": {"steps": "NaN", "weight_kg": -50}},
+            "simple",
+            False,
+        ),
+    ],
+)
+def test_invalid_payload_is_structured(root, payload, format_name, raw):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            result = await plugin.handle_webhook(req(payload, format_name, raw=raw))
+            assert not result["ok"] and result["error"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE HealthData [
+<!ELEMENT HealthData (Record|Workout)*>
+<!ELEMENT Record EMPTY>
+]>
+<HealthData>
+<Record type="HKQuantityTypeIdentifierStepCount" unit="count" value="400" startDate="2026-12-18 00:07:00 +0800"/>
+<Record type="HKQuantityTypeIdentifierStepCount" unit="count" value="400" startDate="2026-12-18 00:07:00 +0800"/>
+<Record type="HKQuantityTypeIdentifierStepCount" unit="count" value="350" startDate="2026-12-18 03:00:00 +0800"/>
+<Record type="HKQuantityTypeIdentifierOxygenSaturation" unit="%" value="0.97" startDate="2026-12-18 03:00:00 +0800"/>
+<Record type="HKCategoryTypeIdentifierSleepAnalysis" value="HKCategoryValueSleepAnalysisAsleepDeep" startDate="2026-12-17 23:00:00 +0800" endDate="2026-12-17 23:30:00 +0800"/>
+<Record type="HKCategoryTypeIdentifierSleepAnalysis" value="HKCategoryValueSleepAnalysisAsleepCore" startDate="2026-12-17 23:30:00 +0800" endDate="2026-12-18 05:00:00 +0800"/>
+<Record type="HKCategoryTypeIdentifierSleepAnalysis" value="HKCategoryValueSleepAnalysisAsleepREM" startDate="2026-12-18 05:00:00 +0800" endDate="2026-12-18 06:30:00 +0800"/>
+<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="35" durationUnit="min"
+ startDate="2026-12-18 07:40:00 +0800" endDate="2026-12-18 08:15:00 +0800">
+ <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="4" unit="mi"/>
+ <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="1673.6" unit="kJ"/>
+ <WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="152" maximum="169" unit="count/min"/>
+</Workout>
+</HealthData>
+"""
+
+
+def zip_data(*members):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def test_local_history_action_xml_zip_and_dedup(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            await plugin.handle_webhook(req(shortcut()))
+            xml = root / "export.xml"
+            xml.write_bytes(XML)
+            zipped = root / "export.zip"
+            zipped.write_bytes(zip_data(("apple_health_export/export.xml", XML)))
+            for path, expected in ((xml, "ok"), (zipped, "duplicate")):
+                await host.configure(APPLE, {"import_path": str(path)}, [])
+                result = await host.action(APPLE, "import_local_export")
+                assert result["ok"]
+                await plugin.import_task
+                assert plugin.import_state["status"] == expected, plugin.import_state
+                assert plugin.import_state["records_processed"] == 8
+            summary = await plugin.invoke_tool(
+                "health_get_summary", {"end_date": "2026-12-18", "days": 1}
+            )
+            assert summary["daily"][0]["steps"] == 750
+            assert summary["daily"][0]["spo2_pct"] == 97
+            assert summary["daily"][0]["deep_hours"] == 0.5
+            assert summary["daily"][0]["total_sleep_hours"] == 7.5
+            workouts = (await plugin.invoke_tool("health_list_workouts", {}))[
+                "workouts"
+            ]
+            assert len(workouts) == 1 and workouts[0]["duration_sec"] == 2100
+            assert workouts[0]["max_heart_rate"] == 169
+            assert workouts[0]["active_energy_kcal"] == 400
+            assert (await host.action(APPLE, "verify_storage"))["ok"]
+            assert "duplicate" in plugin.get_status_panel()["alerts"][0]["text"]
+            assert not list(plugin.store.directory.glob("apple-health-*"))
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("name", "raw", "error"),
+    [
+        (
+            "export.xml",
+            b'<!DOCTYPE HealthData SYSTEM "file:///etc/passwd"><HealthData/>',
+            "外部 XML DTD",
+        ),
+        (
+            "export.xml",
+            b'<!DOCTYPE HealthData [<!ENTITY x SYSTEM "file:///etc/passwd">]><HealthData>&x;</HealthData>',
+            "XML 实体",
+        ),
+        ("export.xml", "<HealthData/>".encode("utf-16"), "UTF-8"),
+        ("export.zip", zip_data(("../bad", b"x"), ("export.xml", XML)), "不安全路径"),
+        (
+            "export.zip",
+            zip_data(("export.xml", XML), ("other/export.xml", XML)),
+            "恰好",
+        ),
+    ],
+)
+def test_history_rejects_unsafe_inputs(root, name, raw, error):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            path = root / name
+            path.write_bytes(raw)
+            await host.configure(APPLE, {"import_path": str(path)}, [])
+            await host.action(APPLE, "import_local_export")
+            await plugin.import_task
+            assert plugin.import_state["status"] == "error"
+            assert error in plugin.import_state["error"]
+            assert plugin.store.status()["last_success"] is None
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_sleep_episodes_group_cross_midnight_and_evening_nap(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            spans = [
+                ("deep", "2026-12-17T23:00:00", "2026-12-17T23:30:00"),
+                ("core", "2026-12-18T00:10:00", "2026-12-18T06:00:00"),
+                ("asleep", "2026-12-18T00:15:00", "2026-12-18T06:00:00"),
+                ("core", "2026-12-18T19:10:00", "2026-12-18T20:10:00"),
+            ]
+            payload = {
+                "data": {
+                    "metrics": [
+                        {
+                            "name": "sleep_analysis",
+                            "data": [
+                                {"stage": stage, "start": start, "end": end}
+                                for stage, start, end in spans
+                            ],
+                        }
+                    ]
+                }
+            }
+            assert (await plugin.handle_webhook(req(payload)))["sleep_upserted"] == 1
+            summary = await plugin.invoke_tool(
+                "health_get_summary", {"end_date": "2026-12-19", "days": 3}
+            )
+            assert len(summary["daily"]) == 1
+            assert summary["daily"][0]["day"] == "2026-12-18"
+            assert summary["daily"][0]["total_sleep_hours"] == pytest.approx(7.33333)
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_history_expansion_limit_and_transaction_rollback(root, monkeypatch):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            module = __import__(
+                plugin.__module__.rpartition(".")[0] + ".apple_export", fromlist=[""]
+            )
+            monkeypatch.setattr(module, "MAX_EXPANDED", len(XML) + 100)
+            path = root / "export.zip"
+            path.write_bytes(zip_data(("export.xml", XML + b" " * 1000)))
+            await host.configure(APPLE, {"import_path": str(path)}, [])
+            await host.action(APPLE, "import_local_export")
+            await plugin.import_task
+            assert "体积" in plugin.import_state["error"]
+            path = root / "broken.xml"
+            path.write_bytes(XML.replace(b"</HealthData>", b"</Broken>"))
+            await host.configure(APPLE, {"import_path": str(path)}, [])
+            await host.action(APPLE, "import_local_export")
+            await plugin.import_task
+            assert plugin.import_state["status"] == "error"
+            with sqlite3.connect(plugin.store.path) as db:
+                assert (
+                    db.execute("SELECT COUNT(*) FROM daily_metrics").fetchone()[0] == 0
+                )
+            cancelled = Event()
+            cancelled.set()
+            with pytest.raises(ValueError, match="取消"):
+                module.import_history(
+                    plugin.store, path, ZONE, cancelled, lambda _: None
+                )
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@asynccontextmanager
+async def host_client(kind):
+    if kind == "local":
+        transport = httpx.ASGITransport(app=web.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost"
+        ) as client:
+            yield client
+        return
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(
+            uvicorn.Config(web.app, lifespan="off", log_level="warning")
+        )
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if task.done():
+                        await task
+                        raise RuntimeError("隔离 Uvicorn 未能启动")
+                    await asyncio.sleep(0.01)
+            async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
+                yield client
+        finally:
+            server.should_exit = True
+            await task
+
+
+@pytest.mark.parametrize("kind", ["registry", "local"])
+def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
+    assert HOST_VERSION == "0.7.0"
+    monkeypatch.setattr(web, "TOKEN", STRONG)
+
+    async def scenario():
+        host = await new_host(root)
+        previous = manager.host()
+        manager.set_host(host)
+        try:
+            async with host_client(kind) as client:
+                source = str(REPO / "registry.json" if kind == "registry" else REPO)
+                installed = await client.post(
+                    "/api/plugins/install",
+                    headers=HOST_AUTH,
+                    json={"kind": kind, "location": source, "plugin_id": APPLE},
+                )
+                assert installed.status_code == 201, installed.text
+                enabled = await client.post(
+                    API + "/enable",
+                    headers=HOST_AUTH,
+                    json={"fingerprint": installed.json()["fingerprint"]},
+                )
+                assert enabled.json()["status"] == "active", enabled.text
+                assert (
+                    await client.post(INGEST, headers=INGEST_AUTH)
+                ).status_code == 503
+                setup = await client.patch(
+                    API + "/config",
+                    headers=HOST_AUTH,
+                    json={
+                        "config": {
+                            "ingest_token": TOKEN,
+                            "public_base_url": "https://health.example.test",
+                            "goal_key": "weekly_running_km",
+                            "goal_target_value": 20,
+                        }
+                    },
+                )
+                assert setup.status_code == 200, setup.text
+                assert TOKEN not in setup.text
+                assert (
+                    await client.post(
+                        API + "/actions/save_fitness_goal", headers=HOST_AUTH
+                    )
+                ).json()["ok"]
+                assert (
+                    await client.get("/api/messages", headers=INGEST_AUTH)
+                ).status_code == 401
+                assert (await client.post(INGEST, headers=HOST_AUTH)).status_code == 401
+                assert (
+                    await client.post(
+                        INGEST, headers=INGEST_AUTH, content=b"z" * 2097153
+                    )
+                ).status_code == 413
+                for _ in range(7):
+                    rejected = await client.post(
+                        INGEST, headers=INGEST_AUTH, content=b"{bad"
+                    )
+                    assert (
+                        rejected.status_code == 200 and rejected.json()["ok"] is False
+                    )
+                    rejected = await client.post(
+                        INGEST, headers=INGEST_AUTH, json={"date": "no"}
+                    )
+                    assert (
+                        rejected.status_code == 200 and rejected.json()["ok"] is False
+                    )
+                assert host.get(APPLE).failures == 0
+
+                today = datetime.now(ZONE).date()
+                payload = shortcut()
+                payload["date"] = today.isoformat()
+                payload["sleep"]["start_at"] = today.isoformat() + "T00:10:00+08:00"
+                payload["sleep"]["end_at"] = today.isoformat() + "T07:40:00+08:00"
+                payload["workouts"][0]["start_at"] = (
+                    today.isoformat() + "T07:40:00+08:00"
+                )
+                payload["workouts"][0]["end_at"] = today.isoformat() + "T08:15:00+08:00"
+                first = await client.post(INGEST, headers=INGEST_AUTH, json=payload)
+                assert (
+                    first.status_code == 200 and first.json()["metrics_upserted"] == 1
+                ), first.text
+                replay = await client.post(
+                    INGEST, headers={"X-Plugin-Token": TOKEN}, json=payload
+                )
+                assert replay.json()["duplicate"]
+                status = await client.get(API, headers=HOST_AUTH)
+                assert (
+                    TOKEN not in status.text
+                    and "8420" in status.json()["status_panel"]["summary"]
+                )
+                assert (
+                    status.json()["status_panel"]["access_url"]["url"]
+                    == "https://health.example.test" + INGEST
+                )
+
+                headers = {"x-pa-safety-secret": get_approval_broker().hook_secret}
+                discovery = await client.post(
+                    INTERNAL_PLUGIN_PATH,
+                    headers=headers,
+                    json={"operation": "discover"},
+                )
+                names = {s["function"]["name"] for s in discovery.json()["schemas"]}
+                assert {PREFIX + name for name in TOOLS} <= names
+                assert max(map(len, names)) <= 64
+
+                async def invoke(name, **args):
+                    response = await client.post(
+                        INTERNAL_PLUGIN_PATH,
+                        headers=headers,
+                        json={
+                            "operation": "invoke",
+                            "name": PREFIX + name,
+                            "arguments": args,
+                        },
+                    )
+                    assert response.status_code == 200 and response.json()["ok"], (
+                        response.text
+                    )
+                    return response.json()
+
+                summary = await invoke("health_get_summary", days=1)
+                assert summary["totals"]["steps"] == 8420
+                assert summary["daily"][0]["total_sleep_hours"] == 7.25
+                assert (await invoke("health_list_workouts", workout_type="running"))[
+                    "workouts"
+                ][0]["distance_km"] == 6.2
+                trends = await invoke(
+                    "health_training_trends", granularity="week", periods=1
+                )
+                assert (
+                    trends["periods"][0]["goal_progress_pct"]["weekly_running_km"] == 31
+                )
+                assert (
+                    await invoke(
+                        "health_training_trends", granularity="month", periods=2
+                    )
+                )["periods"][-1]["workouts"] == 1
+                recovery = await invoke("health_recovery_analysis", days=1)
+                assert recovery["training_load"]["high_intensity_workouts"] == 1
+                assert recovery["sleep_stage_pct"]["deep_pct"] == 19.3
+                assert (await invoke("health_manage_goals"))["goals"][0][
+                    "target_value"
+                ] == 20
+                assert (await invoke("health_sync_status"))["sources"][0][
+                    "successful"
+                ] == 1
+
+                history = await client.post(
+                    INGEST + "?format=hae", headers=INGEST_AUTH, json=hae()
+                )
+                assert history.json()["ok"], history.text
+                historical = await invoke(
+                    "health_get_summary", end_date="2026-12-18", days=1
+                )
+                assert historical["totals"]["steps"] == 9000
+                assert historical["daily"][0]["weight_kg"] == pytest.approx(68.03886)
+
+                rotated = await client.post(
+                    API + "/actions/generate_ingest_token", headers=HOST_AUTH
+                )
+                new_token = rotated.json()["data"]["ingest_token"]
+                assert len(new_token) >= 43 and new_token != TOKEN
+                saved = await client.patch(
+                    API + "/config",
+                    headers=HOST_AUTH,
+                    json={"config": {"ingest_token": new_token}},
+                )
+                assert saved.status_code == 200
+                assert (
+                    await client.post(INGEST, headers=INGEST_AUTH, json=payload)
+                ).status_code == 401
+                assert (
+                    await client.post(
+                        INGEST, headers={"X-Plugin-Token": new_token}, json=payload
+                    )
+                ).json()["duplicate"]
+                for _ in range(60):
+                    limited = await client.post(
+                        INGEST, headers={"X-Plugin-Token": new_token}, json=payload
+                    )
+                    if limited.status_code == 429:
+                        break
+                assert limited.status_code == 429 and "Retry-After" in limited.headers
+                assert (
+                    await client.post(API + "/disable", headers=HOST_AUTH)
+                ).status_code == 200
+                assert (
+                    await client.post(INGEST, headers=INGEST_AUTH, json=payload)
+                ).status_code in {404, 409}
+        finally:
+            manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(scenario())

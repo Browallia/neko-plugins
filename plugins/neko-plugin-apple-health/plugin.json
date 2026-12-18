@@ -1,0 +1,295 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-plugin-apple-health",
+  "name": "苹果健康与健身记录",
+  "version": "0.1.0",
+  "description": "本地同步苹果健康与体能训练，支持 iOS 快捷指令、Health Auto Export 及历史归档导入。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "0.7.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:AppleHealthPlugin",
+    "timeout_sec": 30
+  },
+  "capabilities": [
+    "webhooks",
+    "tools",
+    "hooks",
+    "ui_slots"
+  ],
+  "permissions": [
+    "secrets:own",
+    "storage:own",
+    "host:info",
+    "http:webhook",
+    "events:subscribe:dreaming.report_ready"
+  ],
+  "webhooks": [
+    {
+      "endpoint": "ingest",
+      "methods": [
+        "POST"
+      ],
+      "auth": {
+        "type": "bearer_secret",
+        "secret_field": "ingest_token"
+      },
+      "max_body_bytes": 2097152,
+      "rate_limit_per_min": 60,
+      "handler": "handle_webhook"
+    }
+  ],
+  "hooks": [
+    {
+      "event": "dreaming.report_ready",
+      "handler": "on_dreaming"
+    }
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "ingest_token": {
+        "type": "string",
+        "title": "同步令牌",
+        "minLength": 24,
+        "maxLength": 128,
+        "x-secret": true
+      },
+      "timezone": {
+        "type": "string",
+        "title": "健康数据时区（IANA）",
+        "default": "Asia/Shanghai",
+        "maxLength": 128
+      },
+      "public_base_url": {
+        "type": "string",
+        "title": "Webhook HTTPS 源地址",
+        "default": "",
+        "maxLength": 512,
+        "x-widget": "url"
+      },
+      "import_path": {
+        "type": "string",
+        "title": "本地 export.xml 或 export.zip 绝对路径",
+        "default": "",
+        "maxLength": 1024
+      },
+      "goal_key": {
+        "type": "string",
+        "title": "目标类型",
+        "default": "daily_steps",
+        "enum": [
+          "daily_steps",
+          "weekly_running_km",
+          "weekly_workouts",
+          "daily_sleep_hours",
+          "target_weight_kg"
+        ],
+        "x-group": "健身目标",
+        "x-widget": "select"
+      },
+      "goal_target_value": {
+        "type": "number",
+        "title": "目标值",
+        "default": 8000,
+        "minimum": 0,
+        "maximum": 300000,
+        "x-group": "健身目标"
+      },
+      "goal_enabled": {
+        "type": "boolean",
+        "title": "启用目标",
+        "default": true,
+        "x-group": "健身目标"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "health_get_summary",
+      "description": "获取当日或指定区间的健康指标、睡眠以及与此前 30 天基线的差异。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "start_date": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "end_date": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "health_list_workouts",
+      "description": "按日期和类型查询近期体能训练的距离、时长、配速、消耗和心率。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "start_date": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "end_date": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "workout_type": {
+            "type": "string",
+            "enum": [
+              "running",
+              "cycling",
+              "swimming",
+              "strength",
+              "walking",
+              "hiking",
+              "hiit",
+              "yoga",
+              "other"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "health_training_trends",
+      "description": "按周或月查询训练次数、跑量、时长、消耗和周目标进度。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "granularity": {
+            "type": "string",
+            "enum": [
+              "week",
+              "month"
+            ]
+          },
+          "periods": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 24
+          },
+          "workout_type": {
+            "type": "string",
+            "enum": [
+              "running",
+              "cycling",
+              "swimming",
+              "strength",
+              "walking",
+              "hiking",
+              "hiit",
+              "yoga",
+              "other"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "health_recovery_analysis",
+      "description": "查看近期睡眠分期、静息心率、HRV、训练负荷和参考恢复评分。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "health_manage_goals",
+      "description": "只读列出健身目标及启用状态。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "health_sync_status",
+      "description": "查看最近同步、来源统计、历史数据覆盖和本地归档导入进度。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "renderer": "status_panel"
+    },
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "generate_ingest_token",
+          "label": "生成同步令牌",
+          "style": "secondary",
+          "requires_configured": false
+        },
+        {
+          "id": "import_local_export",
+          "label": "导入本地 XML/ZIP",
+          "style": "secondary",
+          "requires_configured": false
+        },
+        {
+          "id": "verify_storage",
+          "label": "检查数据库与同步状态",
+          "style": "secondary",
+          "requires_configured": false
+        },
+        {
+          "id": "save_fitness_goal",
+          "label": "应用健身目标",
+          "style": "secondary",
+          "requires_configured": false
+        }
+      ]
+    }
+  ]
+}

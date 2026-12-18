@@ -2,6 +2,18 @@
   "registry_version": "1.0",
   "plugins": [
     {
+      "id": "neko-plugin-apple-health",
+      "name": "苹果健康与健身记录",
+      "description": "本地同步苹果健康与体能训练，支持 iOS 快捷指令、Health Auto Export 及历史归档导入。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "0.1.0",
+      "min_pa_version": "0.7.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-apple-health-0.1.0.tar.gz",
+      "sha256": "d3f46db766d3732776ce6006b9c36264cd01869b639ebe2733151cb08862c0d6"
+    },
+    {
       "id": "neko-plugin-bark",
       "name": "Bark iOS 推送",
       "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持主动对话触发以及待办/复盘到期、子任务完成与安全审批自动推送。",
