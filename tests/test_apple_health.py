@@ -15,13 +15,14 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import uvicorn
+from conftest import APPLE, REPO, STRONG, enable, new_host
+
 from backend import app as web
 from backend.api.plugins import INTERNAL_PLUGIN_PATH
 from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION
 from backend.plugins.sdk import WebhookRequest
 from backend.safety.broker import get_approval_broker
-from conftest import APPLE, REPO, STRONG, enable, new_host
 
 API = f"/api/plugins/{APPLE}"
 INGEST = f"{API}/webhooks/ingest"

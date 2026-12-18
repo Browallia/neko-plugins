@@ -5,9 +5,10 @@ import json
 
 import httpx
 import pytest
+from conftest import APPLE, BARK, HOST, REPO, TUNNEL, enable, new_host
+
 from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest
-from conftest import APPLE, BARK, HOST, REPO, TUNNEL, enable, new_host
 
 
 def test_registry_integrity_and_reproducibility():
