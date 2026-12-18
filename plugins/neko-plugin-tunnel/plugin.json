@@ -136,7 +136,7 @@
       "binary_override": {
         "type": "string",
         "title": "自定义可执行文件路径（可选）",
-        "description": "留空则使用宿主 PATH。若填写，必须是 PATH 中同名可执行文件的绝对路径，且路径不得包含符号链接。",
+        "description": "留空则使用宿主 PATH。可填写 PATH 之外的绝对路径，文件名须与当前模式的 CLI 一致，允许指向普通可执行文件的符号链接。",
         "default": "",
         "maxLength": 256,
         "x-group": "高级与运维",
@@ -186,7 +186,7 @@
         "properties": {
           "check_remote": {
             "type": "boolean",
-            "description": "是否主动向远程 HTTPS 地址发起一次可达性与 SSE 首帧探测，默认 true。"
+            "description": "是否检查远程 HTTPS 的可达性与 SSE 鉴权门禁，默认 true。登录后的完整 SSE 首帧可在浏览器端验证。"
           }
         },
         "additionalProperties": false

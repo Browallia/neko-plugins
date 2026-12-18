@@ -96,8 +96,8 @@ class TailscaleServeDriver(SupervisedDriver):
         process = None
         session = None
         try:
-            process = await self.ctx.services.spawn(
-                self.binary_name, ["serve", f"--https={port}", local_url]
+            process = await self.spawn(
+                config, ["serve", f"--https={port}", local_url]
             )
             async with asyncio.timeout(15):
                 while process.returncode is None:

@@ -142,9 +142,7 @@ class CloudflareDriver(SupervisedDriver):
         process = None
         exited = None
         try:
-            process = await self.ctx.services.spawn(
-                self.binary_name, args, secret_env=secret_env
-            )
+            process = await self.spawn(config, args, secret_env=secret_env)
             exited = asyncio.create_task(process.wait())
             done, _ = await asyncio.wait(
                 {ready, exited, auth_failure},

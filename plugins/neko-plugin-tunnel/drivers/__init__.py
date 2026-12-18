@@ -1,9 +1,11 @@
 """Asynchronous tunnel drivers for the Neko PA 0.6.0 service supervisor."""
 
 import asyncio
+import inspect
 import os
 import re
 import shutil
+import signal
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -17,6 +19,7 @@ TunnelPhase = Literal[
     "stopped", "starting", "running", "reconnecting", "degraded", "error"
 ]
 TOKEN_FIELD = "cloudflare_tunnel_token"
+PROBE_TIMEOUT = 5
 DNS_NAME = re.compile(
     r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
@@ -97,31 +100,53 @@ class SupervisedDriver:
         return self.state
 
     def binary_path(self, config):
-        env = cli_env()
-        executable = shutil.which(self.binary_name, path=env.get("PATH"))
         override = config.get("binary_override")
         if override:
             path = Path(override)
-            if (
-                not path.is_absolute()
-                or path.name != self.binary_name
-                or path.resolve() != path
-                or not path.is_file()
-                or not os.access(path, os.X_OK)
-                or not executable
-                or Path(os.path.abspath(executable)) != path
-            ):
+            if not path.is_absolute() or path.name != self.binary_name:
                 raise ValueError(
-                    "自定义路径须与宿主 PATH 找到的同名可执行文件一致，且路径不得包含符号链接"
+                    f"自定义路径须为绝对路径，文件名须为 {self.binary_name}"
                 )
+            error = "自定义路径须指向存在的普通可执行文件"
+            try:
+                executable = path.resolve(strict=True)
+                if executable.is_file() and os.access(executable, os.X_OK):
+                    return str(executable)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(error) from exc
+            raise ValueError(error)
+        executable = shutil.which(self.binary_name, path=cli_env().get("PATH"))
         return os.path.abspath(executable) if executable else ""
 
     def validate_config(self, config, secrets):
-        self.binary_path(config)
+        if not self.binary_path(config):
+            raise ValueError(f"宿主 PATH 中未找到 CLI。{self.install_hint}")
+
+    async def spawn(self, config, args, **kwargs):
+        spawn = self.ctx.services.spawn
+        override = config.get("binary_override")
+        if override:
+            executable = self.binary_path(config)
+            try:
+                inspect.signature(spawn).bind(
+                    self.binary_name, args, binary_path=override, **kwargs
+                )
+            except (TypeError, ValueError):
+                default = self.binary_path({})
+                if not default or Path(default).resolve() != Path(executable):
+                    raise PermanentError(
+                        "宿主服务监督器不支持自定义 CLI 路径，请更新宿主"
+                    ) from None
+            else:
+                # The host validates the configured basename before following symlinks.
+                kwargs["binary_path"] = override
+        return await spawn(self.binary_name, args, **kwargs)
 
     async def probe(self, binary, *args):
         # The host supervisor owns long-lived processes. This path runs bounded,
         # read-only CLI probes whose stdout the supervisor does not expose.
+        if self.binary_name not in self.ctx.spawn_allowed:
+            raise ValueError("宿主未授权探测此程序")
         env = {
             key: value
             for key, value in cli_env().items()
@@ -134,23 +159,32 @@ class SupervisedDriver:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
         )
+        completed = False
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(PROBE_TIMEOUT):
                 try:
                     await process.stdout.readexactly(256 * 1024 + 1)
                 except asyncio.IncompleteReadError as exc:
                     if await process.wait() == 0:
+                        completed = True
                         return exc.partial.decode(errors="replace")
                 raise ValueError("CLI 探测失败或响应过大")
         finally:
-            if process.returncode is None:
+            if not completed:
                 try:
-                    process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                # Drain the remaining pipe so wait can finish after an oversized reply.
-                await process.communicate()
+                finally:
+                    # A descendant may still hold the pipe after the CLI exits.
+                    for fd in (1, 2):
+                        pipe = process._transport.get_pipe_transport(fd)
+                        if pipe is not None:
+                            pipe.close()
+                    async with asyncio.timeout(2):
+                        await process.wait()
 
     async def detect_env(self):
         try:

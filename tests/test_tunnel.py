@@ -1,8 +1,11 @@
 import asyncio
+import importlib
 import json
 import os
+import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -78,20 +81,190 @@ def test_gates_before_spawn(root, fake_bin, token, settings, error):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("override", ["/bin/sh", "symlink"])
-def test_reject_arbitrary_binary(root, fake_bin, override):
+@pytest.mark.parametrize(
+    "override", ["/bin/sh", "tailscale", "missing", "nonexec", "directory", "loop"]
+)
+def test_reject_invalid_binary_at_preflight(root, fake_bin, override):
     async def scenario():
         host = await new_host(root)
         try:
             plugin = await enable(host, TUNNEL)
             path = override
-            if path == "symlink":
+            if override in {"missing", "nonexec", "directory", "loop"}:
                 path = root / "tailscale"
-                path.symlink_to(fake_bin / "tailscale")
-            with pytest.raises(ValueError, match="PATH"):
-                plugin.validate_config(
-                    dict(plugin.ctx.config, binary_override=str(path))
+                if override == "nonexec":
+                    path.touch(mode=0o600)
+                elif override == "directory":
+                    path.mkdir()
+                elif override == "loop":
+                    path.symlink_to(path)
+            config = dict(plugin.ctx.config, binary_override=str(path))
+            plugin.validate_config(config)
+            with pytest.raises(ValueError, match="自定义路径"):
+                plugin.preflight(plugin.make_driver(config), config, {})
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("settings", "name"), [(NAMED, "cloudflared"), (TAIL, "tailscale")]
+)
+def test_binary_override_symlink_outside_path_with_host_watchdog(
+    root, fake_bin, settings, name
+):
+    cellar = root / "homebrew" / "Cellar" / name / "current"
+    cellar.mkdir(parents=True)
+    executable = cellar / f"{name}-versioned"
+    executable.write_text(
+        (fake_bin / name)
+        .read_text()
+        .replace("name = Path(sys.argv[0]).name", f"name = {name!r}")
+    )
+    executable.chmod(0o755)
+    link = root / "homebrew" / "bin" / name
+    link.parent.mkdir()
+    link.symlink_to(executable)
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL, "registry")
+            await host.configure(TUNNEL, settings | {"binary_override": str(link)}, [])
+            config = plugin.ctx.config
+            driver = plugin.make_driver(config)
+            assert driver.binary_path(config) == str(executable)
+            assert (
+                plugin.preflight(driver, config, plugin.ctx.secrets)
+                == "http://127.0.0.1:18080"
+            )
+            result = await host.action(TUNNEL, START)
+            assert result["ok"], result
+            await phase(plugin, "running")
+            assert (cellar / "calls").exists()
+            assert not (fake_bin / "calls").exists()
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_missing_cli_keeps_status_panel_available_after_reload(
+    root, monkeypatch, override
+):
+    monkeypatch.setenv("PATH", str(root / "empty-path"))
+    monkeypatch.setenv("HOME", str(root))
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            await enable(host, TUNNEL)
+            if override:
+                await host.configure(
+                    TUNNEL, {"binary_override": str(root / "tailscale")}, []
                 )
+            await host.reload(TUNNEL)
+            package = host.get(TUNNEL)
+            assert not package.broken
+            package.instance.validate_config(package.instance.ctx.config)
+            result = await host.action(TUNNEL, "check_environment")
+            expected = "自定义路径" if override else "宿主 PATH 中未找到 CLI"
+            assert not result["ok"] and expected in result["error"]
+            panel = host.public(package)["status_panel"]
+            env = next(item for item in panel["checklist"] if item["id"] == "env")
+            assert env["status"] == "fail" and expected in env["detail"]
+            assert not (await host.action(TUNNEL, START))["ok"]
+            assert not package.broken
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_supervisor_only_falls_back_to_same_executable(root, fake_bin):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            driver = plugin.make_driver(plugin.ctx.config)
+            calls = []
+
+            async def legacy_spawn(binary, args, *, secret_env=None):
+                calls.append((binary, args, secret_env))
+
+            driver.ctx = SimpleNamespace(services=SimpleNamespace(spawn=legacy_spawn))
+            same = root / "tailscale"
+            same.symlink_to(fake_bin / "tailscale")
+            await driver.spawn({}, ["serve"])
+            await driver.spawn({"binary_override": str(same)}, ["serve"])
+            assert calls == [("tailscale", ["serve"], None)] * 2
+            same.unlink()
+            same.write_text("different executable")
+            same.chmod(0o700)
+            with pytest.raises(ValueError, match="不支持自定义"):
+                await driver.spawn({"binary_override": str(same)}, ["serve"])
+            assert len(calls) == 2
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("parent_exits", [False, True])
+def test_probe_kills_grandchild_holding_stdout(root, monkeypatch, parent_exits):
+    cli = root / "tailscale"
+    pid_file = root / "grandchild.pid"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"with open({str(pid_file)!r}, 'w') as file: file.write(str(child.pid))\n"
+        + ("sys.exit(0)\n" if parent_exits else "time.sleep(60)\n")
+    )
+    cli.chmod(0o700)
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            driver = plugin.make_driver(plugin.ctx.config)
+            module = importlib.import_module(type(driver).__module__.rsplit(".", 1)[0])
+            monkeypatch.setattr(module, "PROBE_TIMEOUT", 0.5)
+            probe = asyncio.create_task(driver.probe(str(cli)))
+            done, _ = await asyncio.wait({probe}, timeout=3)
+            assert probe in done, "CLI 探测超过清理窗口"
+            with pytest.raises(TimeoutError):
+                probe.result()
+            pid = int(pid_file.read_text())
+            async with asyncio.timeout(2):
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.02)
+        finally:
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_probe_rejects_binary_outside_spawn_allowlist(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            driver = plugin.make_driver(plugin.ctx.config)
+            driver.ctx = SimpleNamespace(spawn_allowed=frozenset())
+            with pytest.raises(ValueError, match="未授权"):
+                await driver.probe(str(root / "nonexistent-executable"))
         finally:
             await host.close()
 
@@ -221,16 +394,27 @@ def test_autostart_applies_gate_after_reload(root, fake_bin):
 
 
 @pytest.mark.parametrize(
-    ("mode", "remote_status", "sse"),
+    ("mode", "local_status", "remote_status", "headers", "sse"),
     [
-        ("cloudflare_named", 401, "warn"),
-        ("cloudflare_named", 200, "fail"),
-        ("cloudflare_quick", 401, "fail"),
+        ("cloudflare_named", 401, 401, {}, "pass"),
+        ("cloudflare_named", 401, 200, {"content-type": "text/event-stream"}, "fail"),
+        ("cloudflare_named", 401, 503, {}, "fail"),
+        ("cloudflare_named", 502, 401, {}, "fail"),
+        ("cloudflare_named", 404, 401, {}, "fail"),
+        ("cloudflare_named", 401, 404, {}, "fail"),
+        ("cloudflare_named", 401, None, {}, "fail"),
+        ("cloudflare_named", 401, 401, {"content-encoding": "gzip"}, "fail"),
+        ("cloudflare_named", 401, 401, {"x-accel-buffering": "yes"}, "fail"),
+        ("cloudflare_quick", 401, 401, {}, "fail"),
     ],
 )
 def test_health_checks_without_credentials(
-    root, fake_bin, monkeypatch, mode, remote_status, sse
+    root, fake_bin, monkeypatch, mode, local_status, remote_status, headers, sse
 ):
+    from backend import app as host_app
+
+    monkeypatch.setattr(host_app, "TOKEN", os.environ["AGENT_TOKEN"])
+
     async def scenario():
         host = await new_host(root)
         try:
@@ -242,16 +426,24 @@ def test_health_checks_without_credentials(
             await phase(plugin, "running")
             requests = []
 
-            def send(request):
+            asgi = httpx.ASGITransport(app=host_app.app)
+
+            async def send(request):
                 requests.append(request)
                 assert "authorization" not in request.headers
                 if request.url.path == "/manifest.webmanifest":
                     return httpx.Response(200, json={"name": "Neko"})
+                assert request.headers["accept-encoding"] == "identity"
                 if request.url.scheme == "https":
-                    return httpx.Response(
-                        remote_status, headers={"content-encoding": "gzip"}
-                    )
-                return httpx.Response(401)
+                    if remote_status is None:
+                        raise httpx.ReadTimeout("test timeout", request=request)
+                    if remote_status != 401 or headers:
+                        return httpx.Response(remote_status, headers=headers)
+                elif local_status != 401:
+                    return httpx.Response(local_status)
+                response = await asgi.handle_async_request(request)
+                assert response.status_code == 401
+                return response
 
             client = httpx.AsyncClient
 
@@ -274,8 +466,68 @@ def test_health_checks_without_credentials(
                 "auth_boundary": "pass" if remote_status == 401 else "fail",
                 "sse": sse,
             }
+            assert result["data"]["overall"] == sse
+            assert result["ok"] == (sse == "pass")
+            if sse == "pass":
+                item = next(
+                    item for item in result["data"]["checks"] if item["id"] == "sse"
+                )
+                assert (
+                    "鉴权门禁与路径透传正常，登录态完整首帧流可在浏览器端验证"
+                    in item["detail"]
+                )
             assert {request.url.scheme for request in requests} == {"http", "https"}
             assert TUNNEL_TOKEN not in json.dumps(result)
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("content_type", "complete_frame", "status"),
+    [
+        ("text/event-stream; charset=utf-8", True, "pass"),
+        ("text/event-stream", False, "fail"),
+        ("text/plain", True, "fail"),
+    ],
+)
+def test_health_checks_local_sse_first_frame_without_token(
+    root, fake_bin, monkeypatch, content_type, complete_frame, status
+):
+    class EventStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if content_type == "text/plain":
+                pytest.fail("非 SSE 响应无需读取消息体")
+            yield b": hello\r\n\r\ndat"
+            yield b'a: {"type":"sync"}\r\n'
+            if complete_frame:
+                yield b"\r\n"
+                pytest.fail("收到首帧后应立即关闭流")
+
+    def send(request):
+        assert request.url.host == "127.0.0.1"
+        if request.url.path == "/manifest.webmanifest":
+            return httpx.Response(200, json={"name": "Neko"})
+        return httpx.Response(
+            200, headers={"content-type": content_type}, stream=EventStream()
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **opts: client(**opts, transport=httpx.MockTransport(send)),
+    )
+
+    async def scenario():
+        host = await new_host(root, "")
+        try:
+            plugin = await enable(host, TUNNEL)
+            result = await plugin.diagnose(False)
+            checks = {item["id"]: item["status"] for item in result["checks"]}
+            assert checks["sse"] == status
+            assert checks["auth"] == result["overall"] == "fail"
         finally:
             await host.close()
 
@@ -304,7 +556,6 @@ def test_changes_stop_old_driver_and_enforce_new_gate(root, fake_bin):
 
 
 def test_watchdog_cleans_up_after_abrupt_host_exit(root, fake_bin):
-    import signal
     import subprocess
     import time
 

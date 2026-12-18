@@ -80,7 +80,6 @@ class TunnelPlugin(PluginBase):
         return DRIVERS[mode](self.ctx, mode)
 
     def validate_config(self, config):
-        self.make_driver(config).binary_path(config)
         if config.get("cloudflare_public_hostname"):
             https_origin(config["cloudflare_public_hostname"])
 
