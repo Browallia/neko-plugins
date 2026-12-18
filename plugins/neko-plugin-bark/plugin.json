@@ -1,0 +1,262 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-plugin-bark",
+  "name": "Bark iOS 推送",
+  "version": "0.1.0",
+  "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持主动对话触发以及待办/复盘到期、子任务完成与安全审批自动推送。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "0.5.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:BarkPlugin",
+    "timeout_sec": 15
+  },
+  "capabilities": [
+    "channel",
+    "hooks",
+    "tools",
+    "ui_slots"
+  ],
+  "permissions": [
+    "network:outbound:*",
+    "secrets:own",
+    "storage:own",
+    "events:subscribe:subtask.*",
+    "events:subscribe:echo.due",
+    "events:subscribe:todo.due",
+    "events:subscribe:approval.required",
+    "events:subscribe:dreaming.report_ready"
+  ],
+  "config_schema": {
+    "type": "object",
+    "required": [
+      "server_url",
+      "device_key"
+    ],
+    "properties": {
+      "server_url": {
+        "type": "string",
+        "title": "Bark 服务器地址",
+        "description": "官方默认 https://api.day.app，也可填写自建 Bark 服务器地址（远程地址须使用 HTTPS）。",
+        "default": "https://api.day.app",
+        "x-widget": "url",
+        "x-group": "连接配置",
+        "format": "uri",
+        "pattern": "^(?:https://[^/?#\\s@]+(?:/[^?#\\s]*)?|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]{1,5})?(?:/[^?#\\s]*)?)$"
+      },
+      "device_key": {
+        "type": "string",
+        "title": "Device Key",
+        "description": "从 iPhone 的 Bark App 复制 Device Key，凭证以 0600 权限单独保存在服务端。",
+        "x-secret": true,
+        "x-group": "连接配置",
+        "minLength": 8,
+        "maxLength": 256
+      },
+      "default_group": {
+        "type": "string",
+        "title": "默认通知分组",
+        "default": "Neko",
+        "maxLength": 32,
+        "x-group": "通知样式"
+      },
+      "sound": {
+        "type": "string",
+        "title": "默认提示音",
+        "default": "minuet",
+        "enum": [
+          "",
+          "alarm",
+          "anticipate",
+          "bell",
+          "calypso",
+          "chime",
+          "glass",
+          "minuet",
+          "newmail",
+          "telegraph"
+        ],
+        "x-widget": "select",
+        "x-group": "通知样式"
+      },
+      "default_level": {
+        "type": "string",
+        "title": "默认提醒级别",
+        "description": "active=亮屏提示，timeSensitive=时效性通知（可穿透专注模式），passive=静默收纳。",
+        "default": "active",
+        "enum": [
+          "active",
+          "timeSensitive",
+          "passive"
+        ],
+        "x-widget": "select",
+        "x-group": "通知样式"
+      },
+      "neko_web_base_url": {
+        "type": "string",
+        "title": "Neko 网页访问地址（可选）",
+        "description": "填写后点击 iOS 通知可直接跳转回 Neko 网页端（例如 Tailscale / 局域网地址）。",
+        "default": "",
+        "x-widget": "url",
+        "x-group": "通知样式",
+        "pattern": "^(?:https?://[^\\s]+)?$"
+      },
+      "quiet_hours_enabled": {
+        "type": "boolean",
+        "title": "启用免打扰时段",
+        "default": true,
+        "x-group": "免打扰与触发规则"
+      },
+      "quiet_hours_start": {
+        "type": "string",
+        "title": "免打扰开始时间",
+        "default": "23:00",
+        "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+        "x-widget": "time",
+        "x-group": "免打扰与触发规则"
+      },
+      "quiet_hours_end": {
+        "type": "string",
+        "title": "免打扰结束时间",
+        "default": "08:00",
+        "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+        "x-widget": "time",
+        "x-group": "免打扰与触发规则"
+      },
+      "subscribed_events": {
+        "type": "array",
+        "title": "自动推送事件",
+        "default": [
+          "subtask.completed",
+          "subtask.failed",
+          "echo.due",
+          "todo.due",
+          "approval.required"
+        ],
+        "items": {
+          "type": "string",
+          "enum": [
+            "subtask.completed",
+            "subtask.failed",
+            "subtask.stalled",
+            "echo.due",
+            "todo.due",
+            "approval.required",
+            "dreaming.report_ready"
+          ]
+        },
+        "x-widget": "multiselect",
+        "x-group": "免打扰与触发规则",
+        "uniqueItems": true
+      },
+      "min_subtask_duration_sec": {
+        "type": "integer",
+        "title": "子任务最短推送阈值（秒）",
+        "description": "耗时短于该值的快速子任务不发手机推送，避免刷屏。",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3600,
+        "x-group": "免打扰与触发规则"
+      }
+    }
+  },
+  "channels": [
+    {
+      "id": "bark_ios",
+      "name": "Bark (iOS)",
+      "supports_test": true
+    }
+  ],
+  "hooks": [
+    {
+      "event": "subtask.completed",
+      "handler": "on_event"
+    },
+    {
+      "event": "subtask.failed",
+      "handler": "on_event"
+    },
+    {
+      "event": "subtask.stalled",
+      "handler": "on_event"
+    },
+    {
+      "event": "echo.due",
+      "handler": "on_event"
+    },
+    {
+      "event": "todo.due",
+      "handler": "on_event"
+    },
+    {
+      "event": "approval.required",
+      "handler": "on_event"
+    },
+    {
+      "event": "dreaming.report_ready",
+      "handler": "on_event"
+    }
+  ],
+  "tools": [
+    {
+      "name": "send_ios_notification",
+      "description": "向 Bark iOS iPhone 手机发送推送通知和提醒。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "通知标题（≤ 60 字）",
+            "maxLength": 60
+          },
+          "body": {
+            "type": "string",
+            "description": "通知正文（≤ 500 字）",
+            "maxLength": 500
+          },
+          "group": {
+            "type": "string",
+            "description": "可选分组名称，留空使用默认分组",
+            "maxLength": 32
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "active",
+              "timeSensitive",
+              "passive"
+            ],
+            "description": "可选提醒级别，紧急事项可用 timeSensitive"
+          },
+          "url": {
+            "type": "string",
+            "description": "可选点击跳转链接",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "test_connection",
+          "label": "发送测试推送",
+          "style": "primary"
+        }
+      ]
+    }
+  ]
+}

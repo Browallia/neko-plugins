@@ -1,0 +1,195 @@
+"""Cloudflare Tunnel through the host supervisor and a private log pipe."""
+
+import asyncio
+import base64
+import json
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from uuid import UUID
+
+from . import TOKEN_FIELD, PermanentError, SupervisedDriver, https_origin
+
+QUICK_URL = re.compile(r"https://[a-z0-9][a-z0-9-]{0,62}\.trycloudflare\.com(?![\w.-])")
+BAD_TOKEN = re.compile(
+    r"unauthori[sz]ed|invalid tunnel token|tunnel token is not valid", re.I
+)
+
+
+class CloudflareDriver(SupervisedDriver):
+    binary_name = "cloudflared"
+    exposes_public_internet = True
+    minimum_version = (2025, 4, 0)
+    install_hint = "macOS: brew install cloudflared。Linux: https://pkg.cloudflare.com/"
+
+    def __init__(self, ctx, mode_id):
+        self.ephemeral = mode_id == "cloudflare_quick"
+        super().__init__(ctx, mode_id)
+
+    def validate_config(self, config, secrets):
+        super().validate_config(config, secrets)
+        if self.ephemeral:
+            if config.get("acknowledge_quick_ephemeral") is not True:
+                raise ValueError("请先确认 Quick Tunnel 重启会更换访问地址")
+        else:
+            https_origin(config.get("cloudflare_public_hostname", ""))
+            if not secrets.get(TOKEN_FIELD):
+                raise ValueError("请先填写 Cloudflare Tunnel Token")
+            try:
+                token = json.loads(
+                    base64.b64decode(secrets[TOKEN_FIELD], validate=True)
+                )
+                UUID(token["t"])
+                if not token["a"] or not base64.b64decode(token["s"], validate=True):
+                    raise ValueError
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(
+                    "Cloudflare Tunnel Token 格式无效，请从 Cloudflare 后台复制"
+                ) from exc
+
+    def command(self, local_url, config, directory):
+        args = [
+            "tunnel",
+            "--config",
+            str(directory / "config.yml"),
+            "--no-autoupdate",
+            "--logfile",
+            str(directory / "cloudflared.log"),
+            "--protocol",
+            config["cloudflare_protocol"],
+        ]
+        if self.ephemeral:
+            return [*args, "--url", local_url], None
+        return [*args, "run"], {"TUNNEL_TOKEN": TOKEN_FIELD}
+
+    async def run_once(self, local_url, config, count):
+        if not self.ctx.services or not self.ctx.data_dir:
+            raise PermanentError("需要 Neko PA 0.6.0 服务监督器")
+        self.ctx.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        runtime = self.ctx.data_dir / "runtime"
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        # TemporaryDirectory cleans up on normal shutdown. The host watchdog
+        # kills the writer on abrupt host exit and on_load removes old pipes.
+        with tempfile.TemporaryDirectory(prefix="cf-", dir=runtime) as temp:
+            directory = Path(temp)
+            (directory / "config.yml").write_text("{}\n")
+            fifo = directory / "cloudflared.log"
+            os.mkfifo(fifo, 0o600)
+            reader_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                # Keep a writer open so a delayed child open does not signal EOF.
+                keep_open = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                try:
+                    await self.run_logged(
+                        local_url, config, count, directory, reader_fd
+                    )
+                finally:
+                    os.close(keep_open)
+            finally:
+                os.close(reader_fd)
+
+    async def run_logged(self, local_url, config, count, directory, reader_fd):
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        auth_failure = loop.create_future()
+        quick_url = ""
+        connected = False
+        pending = bytearray()
+        truncated = False
+
+        def drain():
+            nonlocal quick_url, connected, truncated
+            try:
+                chunk = os.read(reader_fd, 4096)
+            except BlockingIOError:
+                return False
+            for index, segment in enumerate(chunk.split(b"\n")):
+                if index:
+                    if not truncated:
+                        line = pending.decode(errors="replace")
+                        # Quick credentials are provider-generated and unknown
+                        # to SecretStore; omit lines that could dump its API body.
+                        if "Error unmarshaling QuickTunnel response" not in line:
+                            self.on_log(line)
+                        if not auth_failure.done() and BAD_TOKEN.search(line):
+                            auth_failure.set_result(None)
+                        if self.ephemeral and (match := QUICK_URL.search(line)):
+                            quick_url = match[0]
+                        connected |= "Registered tunnel connection" in line
+                        if not ready.done():
+                            if auth_failure.done():
+                                ready.set_result("")
+                            elif connected and (quick_url or not self.ephemeral):
+                                ready.set_result(
+                                    quick_url
+                                    or https_origin(
+                                        config["cloudflare_public_hostname"]
+                                    )
+                                )
+                    pending.clear()
+                    truncated = False
+                if len(pending) + len(segment) > 8192:
+                    truncated = True
+                    pending.clear()
+                if not truncated:
+                    pending.extend(segment)
+            return bool(chunk)
+
+        args, secret_env = self.command(local_url, config, directory)
+        loop.add_reader(reader_fd, drain)
+        process = None
+        exited = None
+        try:
+            process = await self.ctx.services.spawn(
+                self.binary_name, args, secret_env=secret_env
+            )
+            exited = asyncio.create_task(process.wait())
+            done, _ = await asyncio.wait(
+                {ready, exited, auth_failure},
+                timeout=25,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if exited in done:
+                while drain():
+                    pass
+            if auth_failure.done():
+                raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+            if not done:
+                raise TimeoutError
+            if ready in done and exited not in done:
+                self.update("running", count=count, url=ready.result())
+                done, _ = await asyncio.wait(
+                    {exited, auth_failure},
+                    timeout=60,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    self.reset_retry_count()
+                    await asyncio.wait(
+                        {exited, auth_failure}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                if exited.done():
+                    while drain():
+                        pass
+                if auth_failure.done():
+                    raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+        finally:
+            try:
+                if process:
+                    await process.stop()
+                if exited:
+                    await exited
+            finally:
+                loop.remove_reader(reader_fd)
+                ready.cancel()
+                auth_failure.cancel()
+
+
+def clear_runtime(data_dir):
+    runtime = data_dir / "runtime"
+    if runtime.is_dir() and not runtime.is_symlink():
+        for path in runtime.glob("cf-*"):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)

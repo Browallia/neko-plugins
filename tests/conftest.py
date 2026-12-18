@@ -1,0 +1,59 @@
+import base64
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+HOST = Path(
+    os.environ.get(
+        "PA_HOST", str(Path(__file__).resolve().parents[2] / "personal-agent")
+    )
+)
+if not (HOST / "backend/plugins/sdk.py").is_file():
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 0.6.0 checkout")
+sys.path.insert(0, str(HOST))
+
+from backend.core import config, storage  # noqa: E402
+from backend.plugins.manager import PluginManager  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+BARK = "neko-plugin-bark"
+TUNNEL = "neko-plugin-tunnel"
+STRONG = "Sk9+aV8k1p%3TMvM_!e2jdKpD3XvL5"
+TUNNEL_TOKEN = base64.b64encode(
+    json.dumps(
+        {
+            "a": "test-account",
+            "s": "c2VjcmV0",
+            "t": "1d55ad14-a5d3-42df-bda2-dec60277e895",
+        }
+    ).encode()
+).decode()
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    monkeypatch.setenv("PORT", "18080")
+    storage.init()
+    return tmp_path
+
+
+async def new_host(root, token=STRONG):
+    host = PluginManager(root, builtins=root / "empty-builtin", token=token)
+    await host.start()
+    return host
+
+
+async def enable(host, plugin_id, kind="local"):
+    location = REPO if kind == "local" else REPO / "registry.json"
+    state = await host.external(kind, str(location), plugin_id)
+    assert state["requires_trust"]
+    state = await host.enable(plugin_id, True, state["fingerprint"], confirm=True)
+    assert state["enabled"] and host.get(plugin_id).instance
+    return host.get(plugin_id).instance

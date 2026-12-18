@@ -1,0 +1,231 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-plugin-tunnel",
+  "name": "家庭主机远程连接",
+  "version": "0.1.0",
+  "description": "零服务器成本的家庭主机远程 HTTPS 隧道插件，支持 Cloudflare Tunnel 与 Tailscale Serve，提供一键启停、安全自检与手机扫码连接。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "0.6.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:TunnelPlugin",
+    "timeout_sec": 30
+  },
+  "capabilities": [
+    "service",
+    "tools",
+    "ui_slots"
+  ],
+  "permissions": [
+    "secrets:own",
+    "storage:own",
+    "host:info",
+    "network:outbound:*",
+    "process:spawn:cloudflared",
+    "process:spawn:tailscale"
+  ],
+  "config_schema": {
+    "type": "object",
+    "required": [
+      "mode"
+    ],
+    "properties": {
+      "mode": {
+        "type": "string",
+        "title": "远程连接模式",
+        "description": "Tailscale Serve 纯免费且零公网暴露（手机需装 Tailscale，不与代理 App 共存）；Cloudflare Named 固定自有域名、手机免装客户端；Cloudflare Quick 零域名临时体验（重启换域名，不适合长期 PWA）。",
+        "default": "tailscale_serve",
+        "enum": [
+          "tailscale_serve",
+          "cloudflare_named",
+          "cloudflare_quick"
+        ],
+        "x-widget": "select",
+        "x-group": "连接模式",
+        "x-enum-labels": {
+          "tailscale_serve": "Tailscale Serve（零域名 · 私有组网 · 推荐）",
+          "cloudflare_named": "Cloudflare Named Tunnel（自有域名 · 持久化 PWA）",
+          "cloudflare_quick": "Cloudflare Quick Tunnel（免域名 · 临时体验）"
+        }
+      },
+      "auto_start": {
+        "type": "boolean",
+        "title": "随 Neko 启动自动建立隧道",
+        "description": "开启后，每次 Neko 启动并加载本插件时自动拉起隧道；关闭后仅在手动点击「启动隧道」时建立连接。",
+        "default": false,
+        "x-group": "连接模式"
+      },
+      "cloudflare_tunnel_token": {
+        "type": "string",
+        "title": "Cloudflare Tunnel Token",
+        "description": "从 Cloudflare Zero Trust → Networks → Tunnels 复制的隧道令牌。凭证以 0600 权限单独存储，并通过隔离环境变量 TUNNEL_TOKEN 注入进程，绝不落明文配置或命令行。",
+        "x-secret": true,
+        "x-group": "Cloudflare 配置",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_named"
+          ]
+        },
+        "x-placeholder": "eyJhIjoi...",
+        "minLength": 20,
+        "maxLength": 2048
+      },
+      "cloudflare_public_hostname": {
+        "type": "string",
+        "title": "固定访问域名（HTTPS）",
+        "description": "在 Cloudflare 控制台为该隧道绑定的公开访问地址（例如 https://neko.example.com），用于展示二维码、生成跳转链接和一键健康自检。",
+        "default": "",
+        "x-widget": "url",
+        "x-group": "Cloudflare 配置",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_named"
+          ]
+        },
+        "x-placeholder": "https://neko.example.com",
+        "pattern": "^(?:https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?)?$"
+      },
+      "cloudflare_protocol": {
+        "type": "string",
+        "title": "传输协议",
+        "description": "默认 auto 自动协商；若家庭宽带对 UDP 限速或 QUIC 不稳，可切换为 http2。",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "http2",
+          "quic"
+        ],
+        "x-widget": "select",
+        "x-group": "Cloudflare 配置",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_named",
+            "cloudflare_quick"
+          ]
+        }
+      },
+      "acknowledge_quick_ephemeral": {
+        "type": "boolean",
+        "title": "我已知晓 Quick 模式重启会更换随机域名（仅用于临时体验）",
+        "description": "Quick Tunnel 每次重启都会分配新的 trycloudflare.com 地址，原有 iOS 主屏 PWA 与快捷指令将失效。",
+        "default": false,
+        "x-group": "Cloudflare 配置",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_quick"
+          ]
+        }
+      },
+      "tailscale_https_port": {
+        "type": "integer",
+        "title": "Tailscale HTTPS 监听端口",
+        "description": "默认 443（访问地址无需带端口号，如 https://mac-mini.tail123.ts.net）。若 443 已被同机其他服务占用，可改用 8443 或 10000。",
+        "default": 443,
+        "minimum": 443,
+        "maximum": 65535,
+        "x-group": "Tailscale 配置",
+        "x-visible-when": {
+          "mode": [
+            "tailscale_serve"
+          ]
+        }
+      },
+      "binary_override": {
+        "type": "string",
+        "title": "自定义可执行文件路径（可选）",
+        "description": "留空则使用宿主 PATH。若填写，必须是 PATH 中同名可执行文件的绝对路径，且路径不得包含符号链接。",
+        "default": "",
+        "maxLength": 256,
+        "x-group": "高级与运维",
+        "x-placeholder": "/opt/homebrew/bin/cloudflared"
+      },
+      "max_restart_attempts": {
+        "type": "integer",
+        "title": "异常崩溃最大自动重连次数",
+        "description": "子进程异常退出时按指数退避（2s → 4s → 8s → 16s → 30s）自动重连，超过上限后进入降级状态等待人工检查。",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 20,
+        "x-group": "高级与运维"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "tunnel_status",
+      "description": "查询家庭主机远程连接隧道的当前运行状态、模式、在线时长、安全前置条件与脱敏告警。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "tunnel_get_access_url",
+      "description": "获取当前可用的远程 HTTPS 访问地址及手机端配置提示（不含访问令牌），供用户远程打开 Neko 或添加到 iPhone 主屏幕。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "tunnel_diagnose",
+      "description": "对当前远程连接配置与隧道执行一键诊断，检查依赖安装、AGENT_TOKEN 鉴权强度、HTTPS 可达性、SSE 非缓冲状态及 iOS 常见坑。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "check_remote": {
+            "type": "boolean",
+            "description": "是否主动向远程 HTTPS 地址发起一次可达性与 SSE 首帧探测，默认 true。"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "renderer": "status_panel"
+    },
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "check_environment",
+          "label": "检测本机依赖",
+          "style": "secondary",
+          "requires_configured": false
+        },
+        {
+          "id": "start_tunnel",
+          "label": "启动隧道",
+          "style": "primary",
+          "requires_configured": false
+        },
+        {
+          "id": "stop_tunnel",
+          "label": "停止隧道",
+          "style": "secondary",
+          "requires_configured": false
+        },
+        {
+          "id": "run_health_check",
+          "label": "一键健康自检",
+          "style": "secondary",
+          "requires_configured": false
+        }
+      ]
+    }
+  ]
+}
