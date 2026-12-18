@@ -19,11 +19,11 @@
       "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持主动对话触发以及待办/复盘到期、子任务完成与安全审批自动推送。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.1.0",
+      "latest_version": "0.1.1",
       "min_pa_version": "0.5.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-bark-0.1.0.tar.gz",
-      "sha256": "f6e6d1717a01b917f664e4f4814cd9a91661aeddf119e330e69f8fe8ab57611b"
+      "download_url": "dist/neko-plugin-bark-0.1.1.tar.gz",
+      "sha256": "0a6b51165093d5d1f942b895bc6bd20844d43bd961f943aa34e2ef22d83493b9"
     },
     {
       "id": "neko-plugin-tunnel",

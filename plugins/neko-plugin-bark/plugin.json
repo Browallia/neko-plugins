@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-bark",
   "name": "Bark iOS 推送",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持主动对话触发以及待办/复盘到期、子任务完成与安全审批自动推送。",
   "author": {
     "name": "Neko PA contributors"

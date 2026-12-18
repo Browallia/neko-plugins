@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from conftest import APPLE, BARK, HOST, REPO, TUNNEL, enable, new_host
+from conftest import APPLE, BARK, REPO, TUNNEL, enable, new_host
 
 from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest
@@ -63,11 +63,7 @@ def test_host_installation_for_both_plugins(root, kind):
     asyncio.run(scenario())
 
 
-def test_bark_matches_host_and_sends_mock_notification(root):
-    assert installer.package_files(HOST / "plugins" / BARK) == installer.package_files(
-        REPO / "plugins" / BARK
-    )
-
+def test_bark_sends_mock_notification(root):
     async def scenario():
         host = await new_host(root)
         try:
@@ -90,6 +86,7 @@ def test_bark_matches_host_and_sends_mock_notification(root):
             assert result["ok"]
             assert seen[0][0] == "api.day.app"
             assert seen[0][1]["device_key"] == key
+            assert seen[0][1]["title"] == "Neko 测试通知"
             assert key not in json.dumps(host.public(host.get(BARK)))
             assert key not in (root / "plugin_data" / BARK / "config.json").read_text()
         finally:

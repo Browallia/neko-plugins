@@ -120,7 +120,7 @@ class BarkPlugin(PluginBase):
     async def test_connection(self):
         return await self.send(
             NotificationMessage(
-                "喵栖 Neko 测试通知",
+                "Neko 测试通知",
                 "Bark 已收到 Neko 的测试请求。",
                 category="manual",
                 bypass_quiet_hours=True,
