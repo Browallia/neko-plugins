@@ -28,12 +28,12 @@ from .db import check_cancelled
 
 MAX_EXPANDED = 2 * 1024**3
 MAX_ZIP_MEMBERS = 1024
+IMPORT_CHUNK_SIZE = 250
 XML_METRICS = {
     "StepCount": "steps",
     "ActiveEnergyBurned": "active_energy_kcal",
     "BasalEnergyBurned": "basal_energy_kcal",
     "AppleExerciseTime": "exercise_minutes",
-    "AppleStandTime": "stand_hours",
     "RestingHeartRate": "resting_heart_rate",
     "HeartRate": "avg_heart_rate",
     "HeartRateVariabilitySDNN": "hrv_ms",
@@ -54,27 +54,26 @@ class BoundedXML:
         self.tail = b""
 
     def read(self, size):
-        check_cancelled(self.cancelled)
-        chunk = self.stream.read(size)
-        self.size += len(chunk)
-        if self.size > MAX_EXPANDED:
-            raise InputError("XML 解压后超过体积上限")
-        self.digest.update(chunk)
-        content = self.tail + chunk
-        if b"\0" in content or b"<!ENTITY" in content:
-            raise InputError("拒绝 XML 实体声明或非 UTF-8 XML")
-        # Retain lookahead so a split declaration is checked before parsing continues.
-        cutoff = max(0, len(content) - 128) if chunk else len(content)
-        for match in re.finditer(rb"<!DOCTYPE", content):
-            if match.start() >= cutoff:
-                break
-            if not DECLARATION.match(content, match.start()):
-                raise InputError("拒绝外部 XML DTD")
-        self.tail = content[cutoff:] if chunk else b""
-        if not cutoff and chunk:
-            # A short source can return fewer bytes than the lookahead.
-            return self.read(size)
-        return content[:cutoff]
+        while True:
+            check_cancelled(self.cancelled)
+            chunk = self.stream.read(size)
+            self.size += len(chunk)
+            if self.size > MAX_EXPANDED:
+                raise InputError("XML 解压后超过体积上限")
+            self.digest.update(chunk)
+            content = self.tail + chunk
+            if b"\0" in content or b"<!ENTITY" in content:
+                raise InputError("拒绝 XML 实体声明或非 UTF-8 XML")
+            # Retain lookahead so a split declaration is checked before parsing continues.
+            cutoff = max(0, len(content) - 128) if chunk else len(content)
+            for match in re.finditer(rb"<!DOCTYPE", content):
+                if match.start() >= cutoff:
+                    break
+                if not DECLARATION.match(content, match.start()):
+                    raise InputError("拒绝外部 XML DTD")
+            self.tail = content[cutoff:] if chunk else b""
+            if cutoff or not chunk:
+                return content[:cutoff]
 
 
 @contextmanager
@@ -135,6 +134,25 @@ def add_record(stage, row, zone):
             "INSERT OR IGNORE INTO sleep VALUES (?,?,?)",
             sleep_segment(
                 row.get("value"), row.get("startDate"), row.get("endDate"), zone
+            ),
+        )
+    elif record_type == "HKCategoryTypeIdentifierAppleStandHour":
+        status = row.get("value")
+        if status not in {
+            "HKCategoryValueAppleStandHourStood",
+            "HKCategoryValueAppleStandHourIdle",
+        }:
+            raise InputError("未知站立小时状态")
+        start = instant(row.get("startDate"), zone)
+        # Count each local clock hour once across devices and repeated DST hours.
+        stage.execute(
+            "INSERT OR IGNORE INTO metrics VALUES (?,?,?,?,?)",
+            (
+                start.date().isoformat(),
+                "stand_hours",
+                start.hour,
+                start.hour,
+                int(status == "HKCategoryValueAppleStandHourStood"),
             ),
         )
     elif key := XML_METRICS.get(record_type):
@@ -283,4 +301,9 @@ def import_history(store, path, zone, cancelled, progress):
             with xml_stream(path) as stream:
                 source = BoundedXML(stream, cancelled)
                 parse_history(source, batch, cancelled, progress)
-            return store.ingest(source.digest.hexdigest(), batch, cancelled)
+            return store.ingest(
+                source.digest.hexdigest(),
+                batch,
+                cancelled,
+                chunk_size=IMPORT_CHUNK_SIZE,
+            )

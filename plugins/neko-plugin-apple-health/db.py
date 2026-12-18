@@ -6,6 +6,7 @@ import sqlite3
 import stat
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 
 from .adapters import CUMULATIVE, METRICS, InputError
 
@@ -89,11 +90,10 @@ class Store:
             connection.executescript(SCHEMA)
 
     @contextmanager
-    def connect(self, *, write=False):
-        connection = sqlite3.connect(self.path, timeout=5)
+    def connect(self, *, write=False, timeout=5):
+        connection = sqlite3.connect(self.path, timeout=timeout)
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA busy_timeout=5000")
             connection.execute("PRAGMA foreign_keys=ON")
             if write:
                 connection.execute("BEGIN IMMEDIATE")
@@ -102,42 +102,46 @@ class Store:
         finally:
             connection.close()
 
-    def ingest(self, payload_hash, batch, cancelled):
+    def ingest(self, payload_hash, batch, cancelled, *, chunk_size=None):
         source, stamp = batch.source, now()
         updated = stamp.isoformat()
         priority = PRIORITY[source]
         counts = dict(metrics_upserted=0, workouts_upserted=0, sleep_upserted=0)
-        with self.connect(write=True) as connection:
-            check_cancelled(cancelled)
-            previous = connection.execute(
-                "SELECT 1 FROM ingest_batches WHERE payload_sha256=? AND source_type=? "
-                "AND received_at>=? AND status IN ('ok', 'partial') LIMIT 1",
-                (payload_hash, source, (stamp - timedelta(hours=24)).isoformat()),
-            ).fetchone()
-            if previous:
-                return {"ok": True, "duplicate": True, "source": source, **counts}
-            usable = False
-            for day, metrics in batch.metric_rows():
+        usable = False
+
+        def already_ingested(connection):
+            return (
+                connection.execute(
+                    "SELECT 1 FROM ingest_batches WHERE payload_sha256=? AND source_type=? "
+                    "AND received_at>=? AND status IN ('ok', 'partial') LIMIT 1",
+                    (payload_hash, source, (stamp - timedelta(hours=24)).isoformat()),
+                ).fetchone()
+                is not None
+            )
+
+        def apply_rows(connection, pending):
+            nonlocal usable
+            for kind, row in pending:
                 check_cancelled(cancelled)
-                if metrics:
-                    usable = True
-                    counts["metrics_upserted"] += merge_metrics(
+                usable = True
+                if kind == "metrics_upserted":
+                    day, metrics = row
+                    changed = merge_metrics(
                         connection, day, metrics, source, priority, updated
                     )
-            for item in batch.workout_rows():
-                usable = True
-                check_cancelled(cancelled)
-                counts["workouts_upserted"] += merge_workout(
-                    connection, item, source, updated
-                )
-            for day, item in batch.sleep_rows():
-                usable = True
-                check_cancelled(cancelled)
-                counts["sleep_upserted"] += merge_sleep(
-                    connection, day, item, source, priority, updated
-                )
-            status = ("partial" if batch.skipped else "ok") if usable else "error"
+                elif kind == "workouts_upserted":
+                    changed = merge_workout(connection, row, source, updated)
+                else:
+                    day, item = row
+                    changed = merge_sleep(
+                        connection, day, item, source, priority, updated
+                    )
+                counts[kind] += changed
+
+        def finish(connection):
             check_cancelled(cancelled)
+            status = ("partial" if batch.skipped else "ok") if usable else "error"
+            error = "" if usable else "没有可写入的健康数据"
             connection.execute(
                 """INSERT INTO ingest_batches (payload_sha256,source_type,received_at,
                    metrics_upserted,workouts_upserted,sleep_upserted,skipped_count,status,error_summary)
@@ -145,24 +149,46 @@ class Store:
                 (
                     payload_hash,
                     source,
-                    updated,
+                    now().isoformat(),
                     *counts.values(),
                     batch.skipped,
                     status,
-                    "没有可写入的健康数据" if status == "error" else "",
+                    error,
                 ),
             )
-        result = {
-            "ok": status != "error",
-            "duplicate": False,
-            "source": source,
-            **counts,
-            "status": status,
-            "skipped_count": batch.skipped,
-        }
-        if status == "error":
-            result["error"] = "没有可写入的健康数据"
-        return result
+            result = {
+                "ok": usable,
+                "duplicate": False,
+                "source": source,
+                **counts,
+                "status": status,
+                "skipped_count": batch.skipped,
+            }
+            if error:
+                result["error"] = error
+            return result
+
+        duplicate = {"ok": True, "duplicate": True, "source": source, **counts}
+        pending = batch_rows(batch)
+        check_cancelled(cancelled)
+        if chunk_size is None:
+            # Keep the webhook atomic and report writer contention promptly.
+            with self.connect(write=True, timeout=0.25) as connection:
+                if already_ingested(connection):
+                    return duplicate
+                apply_rows(connection, pending)
+                return finish(connection)
+
+        with self.connect() as connection:
+            if already_ingested(connection):
+                return duplicate
+        # Read staging rows outside the writer lock. Record success only once
+        # all chunks commit, so an interrupted import can be replayed.
+        while chunk := list(islice(pending, chunk_size)):
+            with self.connect(write=True) as connection:
+                apply_rows(connection, chunk)
+        with self.connect(write=True) as connection:
+            return finish(connection)
 
     def goal(self, action, key, value):
         with self.connect(write=action != "list") as connection:
@@ -230,6 +256,16 @@ class Store:
         }
 
 
+def batch_rows(batch):
+    for day, metrics in batch.metric_rows():
+        if metrics:
+            yield "metrics_upserted", (day, metrics)
+    for item in batch.workout_rows():
+        yield "workouts_upserted", item
+    for row in batch.sleep_rows():
+        yield "sleep_upserted", row
+
+
 def check_cancelled(cancelled):
     if cancelled.is_set():
         raise InputError("同步已取消")
@@ -255,9 +291,14 @@ def merge_metrics(connection, day, metrics, source, priority, stamp):
     changes = {}
     for key, value in metrics.items():
         previous_priority = priorities.get(key, 0)
-        if priority < previous_priority:
+        if value is None or priority < previous_priority:
             continue
-        if key in CUMULATIVE and priority == previous_priority:
+        if (
+            key in CUMULATIVE
+            and priority == previous_priority
+            and existing is not None
+            and existing[key] is not None
+        ):
             value = max(existing[key], value)
         changes[key] = value
         priorities[key] = priority
@@ -301,6 +342,8 @@ def merge_workout(connection, item, source, stamp):
             changes["avg_pace_sec_per_km"] = round(
                 changes["duration_sec"] / changes["distance_km"], 1
             )
+        else:
+            changes["avg_pace_sec_per_km"] = None
         upsert(connection, "workouts", "dedup_key", changes | {"updated_at": stamp})
     else:
         upsert(
@@ -316,14 +359,27 @@ def merge_sleep(connection, day, item, source, priority, stamp):
     current = connection.execute(
         "SELECT * FROM sleep_sessions WHERE sleep_day=?", (day,)
     ).fetchone()
-    if current and current["source_priority"] > priority:
-        return 0
-    changes = {key: value for key, value in item.items() if value is not None}
-    in_bed = changes.get("in_bed_hours", current["in_bed_hours"] if current else None)
-    total = changes["total_sleep_hours"]
-    changes["efficiency_pct"] = (
-        round(100 * total / in_bed, 2) if in_bed and in_bed >= total else None
+    if current:
+        if current["source_priority"] > priority:
+            return 0
+        if (
+            current["source_priority"] == priority
+            and current["total_sleep_hours"] > item["total_sleep_hours"]
+        ):
+            return 0
+    changes = dict.fromkeys(
+        (
+            "bedtime_at",
+            "wakeup_at",
+            "in_bed_hours",
+            "deep_hours",
+            "core_hours",
+            "rem_hours",
+            "awake_hours",
+            "efficiency_pct",
+        )
     )
+    changes.update(item)
     upsert(
         connection,
         "sleep_sessions",

@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -53,8 +54,8 @@ METRIC_NAMES = {
     "basal_energy_burned": "basal_energy_kcal",
     "basal_energy": "basal_energy_kcal",
     "apple_exercise_time": "exercise_minutes",
-    "apple_stand_time": "stand_hours",
     "apple_stand_hour": "stand_hours",
+    "stand_hours": "stand_hours",
     "resting_heart_rate": "resting_heart_rate",
     "heart_rate": "avg_heart_rate",
     "heart_rate_variability": "hrv_ms",
@@ -67,7 +68,16 @@ METRIC_NAMES = {
     "body_fat_percentage": "body_fat_pct",
 }
 UNITS = {
-    "energy": {"kcal": 1, "cal": 0.001, "kj": 1 / 4.184, "j": 1 / 4184, "calorie": 1},
+    "energy": {
+        "kcal": 1,
+        "cal": 0.001,
+        "kj": 1 / 4.184,
+        "j": 1 / 4184,
+        "calorie": 1,
+        "calories": 1,
+        "kilocalorie": 1,
+        "kilocalories": 1,
+    },
     "distance": {"km": 1, "mi": 1.609344, "m": 0.001, "yd": 0.0009144, "ft": 0.0003048},
     "time": {
         "s": 1,
@@ -94,12 +104,13 @@ UNITS = {
     "percent": {"%": 1, "percent": 1, "fraction": 100, "ratio": 100},
     "rate": {"count/min": 1, "bpm": 1, "breaths/min": 1, "rpm": 1, "1/min": 1},
     "count": {"count": 1, "counts": 1, "steps": 1, "hr": 1, "h": 1, "hours": 1},
+    "stand": {"count": 1, "counts": 1, "h": 1, "hr": 1, "hour": 1, "hours": 1},
 }
 METRIC_UNITS = {
     "active_energy_kcal": ("energy", "kcal"),
     "basal_energy_kcal": ("energy", "kcal"),
     "exercise_minutes": ("time", "min"),
-    "stand_hours": ("time", "h"),
+    "stand_hours": ("stand", "h"),
     "resting_heart_rate": ("rate", "bpm"),
     "avg_heart_rate": ("rate", "bpm"),
     "min_heart_rate": ("rate", "bpm"),
@@ -123,6 +134,7 @@ SLEEP_STAGES = {
     "awake": "awake",
     "inbed": "in_bed",
 }
+OFFSET_SPACE = re.compile(r"(?<=\d) +(?=[+-]\d{2}:?\d{2}$)")
 
 
 class InputError(ValueError):
@@ -184,7 +196,7 @@ def instant(value, zone):
     if not isinstance(value, str) or len(value) > 64:
         raise InputError("无效时间戳")
     try:
-        parsed = datetime.fromisoformat(value.strip())
+        parsed = datetime.fromisoformat(OFFSET_SPACE.sub("", value.strip()))
         if not 1900 <= parsed.year <= 9998:
             raise ValueError
         return (
@@ -218,7 +230,8 @@ def quantity(value, dimension, default, units=None):
         value = first(value, "qty", "value", "Avg", "avg", "average", "sum", "total")
     if units is not None and not isinstance(units, str):
         raise InputError("不支持的单位")
-    unit = (units or default).strip().lower()
+    unit = (units or default).strip()
+    unit = "kcal" if dimension == "energy" and unit == "Cal" else unit.lower()
     scale = UNITS[dimension].get(unit)
     if scale is None:
         raise InputError("不支持的单位")
@@ -227,8 +240,6 @@ def quantity(value, dimension, default, units=None):
 
 def metric_value(key, value, units=None, *, aggregate=False):
     dimension, default = METRIC_UNITS[key]
-    if key == "stand_hours" and units in ("count", "counts"):
-        units = "h"
     result = quantity(value, dimension, default, units)
     if aggregate and dimension == "percent" and 0 < result <= 1:
         result *= 100
@@ -387,7 +398,7 @@ def sleep_summary(day, row, zone):
         if not any(key in result for key in stages) and row.get("asleep") is None:
             raise InputError("缺少总睡眠时长")
         total = sum(result.get(key, 0) for key in stages) + number(
-            row.get("asleep", 0), 0, 24
+            first(row, "asleep", default=0), 0, 24
         )
     total = result["total_sleep_hours"] = number(total, 0, 24)
     if result.get("in_bed_hours", 0) >= total and result.get("in_bed_hours"):
@@ -476,8 +487,8 @@ def add_workouts(batch, rows, zone):
 def simple(payload, zone):
     batch = Batch("shortcut")
     day = day_of(payload.get("date")).isoformat()
-    for key, value in object_of(payload.get("metrics", {})).items():
-        if key not in METRICS:
+    for key, value in object_of(first(payload, "metrics", default={})).items():
+        if key not in METRICS or value is None:
             continue
         try:
             batch.metrics.setdefault(day, {})[key] = metric_value(key, value)
@@ -486,11 +497,11 @@ def simple(payload, zone):
     if (row := payload.get("sleep")) is not None:
         try:
             row = object_of(row)
-            summary = sleep_summary(row.get("sleep_day", day), row, zone)
+            summary = sleep_summary(first(row, "sleep_day", default=day), row, zone)
             batch.sleep[summary["sleep_day"]] = summary
         except InputError:
             batch.skipped += 1
-    add_workouts(batch, payload.get("workouts", []), zone)
+    add_workouts(batch, first(payload, "workouts", default=[]), zone)
     return batch
 
 
@@ -511,10 +522,10 @@ def metric_reduce(key, values):
 def hae(payload, zone):
     batch = Batch("hae")
     data = object_of(payload.get("data"))
-    add_workouts(batch, data.get("workouts", []), zone)
+    add_workouts(batch, first(data, "workouts", default=[]), zone)
     samples = defaultdict(dict)
     segments = []
-    for metric in array_of(data.get("metrics", [])):
+    for metric in array_of(first(data, "metrics", default=[])):
         if not isinstance(metric, dict) or not isinstance(
             name := metric.get("name"), str
         ):
@@ -523,7 +534,7 @@ def hae(payload, zone):
         key = METRIC_NAMES.get(name)
         if not key and name != "sleep_analysis":
             continue
-        for row in array_of(metric.get("data", [])):
+        for row in array_of(first(metric, "data", default=[])):
             try:
                 row = object_of(row)
                 stamp = first(row, "date", "startDate", "start", "sleepStart")
@@ -542,7 +553,14 @@ def hae(payload, zone):
                     else:
                         day = instant(stamp, zone).date().isoformat() if stamp else None
                         summary = sleep_summary(day, row, zone)
-                        batch.sleep[summary["sleep_day"]] = summary
+                        sleep_day = summary["sleep_day"]
+                        current = batch.sleep.get(sleep_day)
+                        if (
+                            current is None
+                            or summary["total_sleep_hours"]
+                            >= current["total_sleep_hours"]
+                        ):
+                            batch.sleep[sleep_day] = summary
                     continue
                 when = instant(stamp, zone)
                 day = when.date().isoformat()
@@ -576,7 +594,8 @@ def hae(payload, zone):
 
 def parse_payload(payload, requested, default_zone):
     payload = object_of(payload)
-    zone = timezone_of(payload["timezone"]) if "timezone" in payload else default_zone
+    zone = first(payload, "timezone")
+    zone = timezone_of(zone) if zone is not None else default_zone
     schema = payload.get("schema")
     if schema is not None and (
         not isinstance(schema, str) or schema not in {"neko_simple_v1", "hae_v2"}

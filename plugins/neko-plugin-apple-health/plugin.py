@@ -5,8 +5,6 @@ import hashlib
 import json
 import secrets
 import sqlite3
-import xml.etree.ElementTree as ET
-import zipfile
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -68,6 +66,8 @@ class AppleHealthPlugin(PluginBase):
         self.import_cancel = Event()
         self.import_state = {}
         self.today_summary = {}
+        self.last_success = None
+        self.status_refresh_lock = asyncio.Lock()
         await asyncio.to_thread(self.store.initialize)
         await self.refresh_today()
 
@@ -81,12 +81,17 @@ class AppleHealthPlugin(PluginBase):
             await self.refresh_today()
 
     async def refresh_today(self):
-        zone = self.zone
-        today = datetime.now(zone).date()
-        result = await asyncio.to_thread(
-            analytics.summary, self.store, {"days": 1}, today
-        )
-        self.today_summary = result["daily"][0] if result["daily"] else {}
+        def read_status(today):
+            result = analytics.summary(self.store, {"days": 1}, today)
+            return (
+                result["daily"][0] if result["daily"] else {}
+            ), self.store.last_success()
+
+        async with self.status_refresh_lock:
+            today = datetime.now(self.zone).date()
+            self.today_summary, self.last_success = await asyncio.to_thread(
+                read_status, today
+            )
 
     def write_payload(self, raw, format_name, zone, cancelled):
         try:
@@ -107,12 +112,22 @@ class AppleHealthPlugin(PluginBase):
                 self.zone,
                 cancelled,
             )
-            if result["ok"] and not result["duplicate"]:
+            if result["ok"]:
                 await self.refresh_today()
                 self.ctx.notify_state_changed()
             return result
         except InputError as exc:
             return {"ok": False, "error": str(exc), "status": "invalid_input"}
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+            return {
+                "ok": False,
+                "retryable": True,
+                "status": "database_busy",
+                "error": "健康数据库写入繁忙，请稍后重试",
+            }
         finally:
             cancelled.set()
 
@@ -200,15 +215,7 @@ class AppleHealthPlugin(PluginBase):
             await self.refresh_today()
         except InputError as exc:
             self.import_state.update(status="error", error=str(exc))
-        except (
-            OSError,
-            ValueError,
-            ET.ParseError,
-            zipfile.BadZipFile,
-            sqlite3.Error,
-            RuntimeError,
-            NotImplementedError,
-        ):
+        except Exception:
             self.import_state.update(status="error", error="无法读取或导入本地归档")
         finally:
             self.ctx.notify_state_changed()
@@ -220,13 +227,7 @@ class AppleHealthPlugin(PluginBase):
         return ActionResult(True, "数据库可读，同步状态已刷新", data=status)
 
     def get_status_panel(self):
-        try:
-            latest = self.store.last_success()
-        except (OSError, sqlite3.Error):
-            return {
-                "badge": {"label": "数据库不可读", "tone": "error"},
-                "summary": INGEST_PATH,
-            }
+        latest = self.last_success
         token_set = len(self.ctx.secrets.get("ingest_token", "")) >= 24
         stale = self.store.is_stale(latest)
         badge = (
@@ -280,12 +281,13 @@ class AppleHealthPlugin(PluginBase):
                 },
             ],
         }
-        if origin := self.ctx.config["public_base_url"]:
+        origin = self.ctx.config["public_base_url"]
+        if origin and (hostname := urlsplit(origin).hostname):
             if self.ctx.host_info and self.ctx.host_info.token_strength != "strong":
                 alerts.append(
                     {"tone": "warn", "text": "对外使用隧道时请配置强宿主访问令牌"}
                 )
-            ephemeral = urlsplit(origin).hostname.endswith(".trycloudflare.com")
+            ephemeral = hostname.endswith(".trycloudflare.com")
             panel["access_url"] = {
                 "label": "HTTPS 同步地址",
                 "url": origin.rstrip("/") + INGEST_PATH,

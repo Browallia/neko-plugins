@@ -1,13 +1,15 @@
 import asyncio
+import hashlib
+import importlib
 import io
 import json
 import socket
 import sqlite3
 import stat
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
-from threading import Event
+from threading import Event, get_ident
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -637,6 +639,468 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                 ).status_code in {404, 409}
         finally:
             manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_nullable_ingest_fields_and_calorie_units(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            day = "2026-12-18"
+            sleep = {
+                "sleep_day": None,
+                "asleep": None,
+                "core": 6,
+                "deep": 1,
+                "rem": None,
+                "awake": None,
+                "inBed": None,
+            }
+            for payload in (
+                {
+                    "date": day,
+                    "timezone": None,
+                    "metrics": None,
+                    "workouts": None,
+                    "sleep": sleep,
+                },
+                {
+                    "date": day,
+                    "sleep": None,
+                    "metrics": {
+                        "active_energy_kcal": {"qty": 450, "units": "Cal"},
+                        "basal_energy_kcal": {"qty": 1500, "units": "cal"},
+                        "steps": None,
+                    },
+                    "workouts": None,
+                },
+                {"data": {"metrics": None, "workouts": shortcut()["workouts"]}},
+                {
+                    "data": {
+                        "workouts": None,
+                        "metrics": [
+                            {"name": "step_count", "data": None},
+                            {
+                                "name": "active_energy",
+                                "units": "Calories",
+                                "data": [
+                                    {"date": f"{day} 06:00:00.123 +0800", "qty": 510},
+                                ],
+                            },
+                        ],
+                    }
+                },
+            ):
+                result = await plugin.handle_webhook(req(payload))
+                assert result["status"] == "ok" and result["skipped_count"] == 0
+                if result["source"] == "shortcut" and result["metrics_upserted"]:
+                    with plugin.store.connect() as db:
+                        assert (
+                            db.execute(
+                                "SELECT active_energy_kcal FROM daily_metrics"
+                            ).fetchone()[0]
+                            == 450
+                        )
+            summary = await plugin.invoke_tool(
+                "health_get_summary", {"end_date": day, "days": 1}
+            )
+            row = summary["daily"][0]
+            assert row["total_sleep_hours"] == 7
+            assert row["active_energy_kcal"] == 510
+            assert row["basal_energy_kcal"] == 1.5
+            for payload in (
+                {"date": day, "workouts": False, "sleep": sleep},
+                {"date": day, "metrics": [], "sleep": sleep},
+                {"data": {"metrics": [], "workouts": {}}},
+                {"data": {"metrics": [{"name": "step_count", "data": {}}]}},
+                {"date": day, "sleep": sleep | {"asleep": False}},
+            ):
+                assert not (await plugin.handle_webhook(req(payload)))["ok"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_xml_stand_counts_unique_hours_and_ignores_minutes(root):
+    def stand(hour, minute=0, status="Stood", day=18):
+        return (
+            '<Record type="HKCategoryTypeIdentifierAppleStandHour" '
+            f'value="HKCategoryValueAppleStandHour{status}" '
+            f'startDate="2026-12-{day} {hour:02}:{minute:02}:00.123 +0800"/>'
+        )
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            stamp = "2026-12-18 06:00:00.123 +0800"
+            result = await plugin.handle_webhook(
+                req(
+                    {
+                        "data": {
+                            "metrics": [
+                                {
+                                    "name": "apple_stand_time",
+                                    "units": "min",
+                                    "data": [{"date": stamp, "qty": 720}],
+                                },
+                                {
+                                    "name": "apple_stand_hour",
+                                    "units": "count",
+                                    "data": [{"date": stamp, "qty": 3}],
+                                },
+                            ]
+                        }
+                    }
+                )
+            )
+            assert result["status"] == "ok"
+            with plugin.store.connect() as db:
+                assert (
+                    db.execute("SELECT stand_hours FROM daily_metrics").fetchone()[0]
+                    == 3
+                )
+
+            path = root / "stands.xml"
+            path.write_text(
+                "<HealthData>"
+                '<Record type="HKQuantityTypeIdentifierAppleStandTime" unit="min" '
+                f'value="720" startDate="{stamp}"/>'
+                '<Record type="HKQuantityTypeIdentifierAppleStandTime" unit="min" '
+                'value="360" startDate="2026-12-21 06:00:00 +0800"/>'
+                + stand(6)
+                + stand(6, minute=12)
+                + stand(6, status="Idle")
+                + stand(7)
+                + stand(8, status="Idle")
+                + stand(8, status="Idle", day=19)
+                + "".join(stand(hour, day=20) for hour in range(24))
+                + "</HealthData>"
+            )
+            await host.configure(APPLE, {"import_path": str(path)}, [])
+            await host.action(APPLE, "import_local_export")
+            await plugin.import_task
+            assert plugin.import_state["status"] == "ok"
+            with plugin.store.connect() as db:
+                assert dict(
+                    db.execute("SELECT day,stand_hours FROM daily_metrics")
+                ) == {
+                    "2026-12-18": 2,
+                    "2026-12-19": 0,
+                    "2026-12-20": 24,
+                }
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_sleep_nap_preserves_main_and_replacement_clears_stages(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            night = shortcut()["sleep"] | {"inBed": 7.6, "awake": 0.2}
+            nap = {
+                "start_at": "2026-12-18T13:00:00+08:00",
+                "end_at": "2026-12-18T14:00:00+08:00",
+                "total_hours": 1,
+            }
+            for sleep, expected in ((night, 1), (nap, 0)):
+                result = await plugin.handle_webhook(
+                    req({"date": "2026-12-18", "sleep": sleep})
+                )
+                assert result["sleep_upserted"] == expected
+            with plugin.store.connect() as db:
+                row = dict(db.execute("SELECT * FROM sleep_sessions").fetchone())
+            assert row["total_sleep_hours"] == 7.25 and row["efficiency_pct"] == 95.39
+            assert row["bedtime_at"] == night["start_at"]
+
+            result = await plugin.handle_webhook(
+                req(
+                    {
+                        "data": {
+                            "metrics": [
+                                {
+                                    "name": "sleep_analysis",
+                                    "data": [
+                                        {
+                                            "date": "2026-12-18T06:00:00+08:00",
+                                            "totalSleep": 1,
+                                            "deep": 0.25,
+                                        },
+                                        {
+                                            "sleepStart": nap["start_at"],
+                                            "sleepEnd": nap["end_at"],
+                                            "totalSleep": 0.5,
+                                        },
+                                    ],
+                                },
+                            ]
+                        }
+                    }
+                )
+            )
+            assert result["sleep_upserted"] == 1
+            with plugin.store.connect() as db:
+                row = dict(db.execute("SELECT * FROM sleep_sessions").fetchone())
+            assert row["total_sleep_hours"] == 1 and row["deep_hours"] == 0.25
+            assert all(
+                row[key] is None
+                for key in (
+                    "bedtime_at",
+                    "wakeup_at",
+                    "core_hours",
+                    "rem_hours",
+                    "in_bed_hours",
+                    "awake_hours",
+                    "efficiency_pct",
+                )
+            )
+            recovery = await plugin.invoke_tool(
+                "health_recovery_analysis", {"days": 1, "end_date": "2026-12-18"}
+            )
+            assert recovery["sleep_stage_pct"] == {"deep_pct": 25}
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("kind", "distance"), [("cycling", 6.2), ("running", 0)])
+def test_workout_replacement_clears_pace_and_metric_merge_handles_null(
+    root, kind, distance
+):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            run = shortcut()["workouts"][0] | {"id": "same-workout"}
+            payload = {
+                "date": "2026-12-18",
+                "metrics": {"steps": 100},
+                "workouts": [run],
+            }
+            assert (await plugin.handle_webhook(req(payload)))["ok"]
+            with plugin.store.connect(write=True) as db:
+                db.execute("UPDATE daily_metrics SET steps=NULL")
+            payload["metrics"]["steps"] = 200
+            assert (await plugin.handle_webhook(req(payload)))["ok"]
+            result = await plugin.handle_webhook(
+                req(
+                    {
+                        "data": {
+                            "workouts": [
+                                run | {"workout_type": kind, "distance_km": distance},
+                            ]
+                        }
+                    }
+                )
+            )
+            assert result["ok"]
+            with plugin.store.connect() as db:
+                assert (
+                    db.execute("SELECT steps FROM daily_metrics").fetchone()[0] == 200
+                )
+                rows = list(
+                    db.execute(
+                        "SELECT workout_type,distance_km,avg_pace_sec_per_km FROM workouts"
+                    )
+                )
+                assert [tuple(row) for row in rows] == [(kind, distance, None)]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_import_write_lock_is_retryable_without_host_failures(root, monkeypatch):
+    monkeypatch.setattr(web, "TOKEN", STRONG)
+
+    async def scenario():
+        host = await new_host(root)
+        previous = manager.host()
+        manager.set_host(host)
+        entered, release = Event(), Event()
+        between_chunks, resume = Event(), Event()
+        try:
+            plugin = await enable(host, APPLE)
+            path = root / "export.xml"
+            path.write_bytes(XML)
+            await host.configure(
+                APPLE, {"import_path": str(path), "ingest_token": TOKEN}, []
+            )
+            export = importlib.import_module(
+                plugin.__module__.rpartition(".")[0] + ".apple_export"
+            )
+            monkeypatch.setattr(export, "IMPORT_CHUNK_SIZE", 1)
+            connect = plugin.store.connect
+            event_loop_thread = get_ident()
+
+            @contextmanager
+            def tracked_connect(**kwargs):
+                assert get_ident() != event_loop_thread, (
+                    "status panel opened SQLite on the event loop"
+                )
+                pause = (
+                    kwargs.get("write")
+                    and kwargs.get("timeout") is None
+                    and not entered.is_set()
+                )
+                with connect(**kwargs) as connection:
+                    if pause:
+                        entered.set()
+                        assert release.wait(10)
+                    yield connection
+                if pause:
+                    between_chunks.set()
+                    assert resume.wait(10)
+
+            monkeypatch.setattr(plugin.store, "connect", tracked_connect)
+            async with host_client("local") as client:
+                assert (await host.action(APPLE, "import_local_export"))["ok"]
+                assert await asyncio.to_thread(entered.wait, 5)
+                panel = await client.get(API, headers=HOST_AUTH)
+                assert panel.status_code == 200
+                status = panel.json()["status_panel"]
+                assert status["badge"]["label"] == "待首次同步"
+                assert "running" in status["alerts"][0]["text"]
+                for _ in range(7):
+                    reply = await client.post(
+                        INGEST, headers=INGEST_AUTH, json=shortcut()
+                    )
+                    assert reply.status_code == 200
+                    assert reply.json() == {
+                        "ok": False,
+                        "retryable": True,
+                        "status": "database_busy",
+                        "error": "健康数据库写入繁忙，请稍后重试",
+                    }
+                assert host.get(APPLE).failures == 0
+
+                release.set()
+                assert await asyncio.to_thread(between_chunks.wait, 5)
+                reply = await client.post(INGEST, headers=INGEST_AUTH, json=shortcut())
+                assert reply.status_code == 200 and reply.json()["ok"]
+                webhook_success = plugin.last_success
+                assert webhook_success in plugin.get_status_panel()["summary"]
+
+                resume.set()
+                await plugin.import_task
+                assert plugin.import_state["status"] == "ok"
+                assert plugin.last_success > webhook_success
+                assert plugin.last_success in plugin.get_status_panel()["summary"]
+                result = await plugin.invoke_tool("health_sync_status", {})
+                assert {
+                    row["source_type"]: row["successful"] for row in result["sources"]
+                } == {
+                    "export_xml": 1,
+                    "shortcut": 1,
+                }
+        finally:
+            release.set()
+            resume.set()
+            manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_history_replays_committed_chunks_and_contains_unexpected_error(
+    root, monkeypatch
+):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            export = importlib.import_module(
+                plugin.__module__.rpartition(".")[0] + ".apple_export"
+            )
+            path = root / "export.xml"
+            path.write_bytes(XML)
+            await host.configure(APPLE, {"import_path": str(path)}, [])
+            monkeypatch.setattr(export, "IMPORT_CHUNK_SIZE", 1)
+            connect = plugin.store.connect
+
+            @contextmanager
+            def fail_after_first_commit(**kwargs):
+                with connect(**kwargs) as connection:
+                    yield connection
+                if kwargs.get("write"):
+                    raise TypeError("unexpected import error")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(plugin.store, "connect", fail_after_first_commit)
+                assert (await host.action(APPLE, "import_local_export"))["ok"]
+                await plugin.import_task
+            assert plugin.import_state["status"] == "error"
+            assert "unexpected import error" not in plugin.import_state["error"]
+            assert plugin.last_success is None
+            with connect() as db:
+                assert (
+                    db.execute("SELECT steps FROM daily_metrics").fetchone()[0] == 750
+                )
+                assert (
+                    db.execute("SELECT COUNT(*) FROM ingest_batches").fetchone()[0] == 0
+                )
+
+            assert (await host.action(APPLE, "import_local_export"))["ok"]
+            await plugin.import_task
+            assert plugin.import_state["status"] == "ok"
+            assert plugin.last_success == plugin.store.last_success()
+            assert plugin.last_success in plugin.get_status_panel()["summary"]
+            with connect() as db:
+                assert (
+                    db.execute("SELECT steps FROM daily_metrics").fetchone()[0] == 750
+                )
+                assert db.execute("SELECT COUNT(*) FROM workouts").fetchone()[0] == 1
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    plugin.ctx,
+                    "config",
+                    dict(plugin.ctx.config)
+                    | {
+                        "public_base_url": "https:///missing-host",
+                    },
+                )
+                assert "access_url" not in plugin.get_status_panel()
+
+            last_success = plugin.last_success
+            await host.enable(APPLE, False)
+            await host.enable(APPLE, True)
+            reloaded = host.get(APPLE).instance
+            assert reloaded is not plugin
+            assert reloaded.last_success == last_success
+            assert last_success in reloaded.get_status_panel()["summary"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_bounded_xml_handles_byte_at_a_time_reads(root):
+    class ShortReader(io.BytesIO):
+        def read(self, size):
+            return super().read(min(size, 1))
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            export = importlib.import_module(
+                plugin.__module__.rpartition(".")[0] + ".apple_export"
+            )
+            reader = export.BoundedXML(ShortReader(XML), Event())
+            result = b"".join(iter(lambda: reader.read(16 * 1024), b""))
+            assert result == XML
+            assert reader.digest.hexdigest() == hashlib.sha256(XML).hexdigest()
+            assert reader.size == len(XML)
+        finally:
             await host.close()
 
     asyncio.run(scenario())
