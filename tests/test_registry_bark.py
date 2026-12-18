@@ -7,6 +7,7 @@ import httpx
 import pytest
 from conftest import APPLE, BARK, REPO, TUNNEL, enable, new_host
 
+from backend.core import storage
 from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest
 
@@ -89,6 +90,160 @@ def test_bark_sends_mock_notification(root):
             assert seen[0][1]["title"] == "Neko 测试通知"
             assert key not in json.dumps(host.public(host.get(BARK)))
             assert key not in (root / "plugin_data" / BARK / "config.json").read_text()
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_bark_event_prefixes_groups_and_attention_dedup(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            bark = await enable(host, BARK)
+            await host.configure(
+                BARK,
+                {
+                    "device_key": "test-device-key-9087",
+                    "quiet_hours_enabled": False,
+                    "subscribed_events": [
+                        "subtask.completed",
+                        "subtask.failed",
+                        "subtask.stalled",
+                        "approval.required",
+                        "todo.due",
+                        "echo.due",
+                        "dreaming.report_ready",
+                    ],
+                },
+                [],
+            )
+            seen = []
+
+            def request_handler(request):
+                seen.append(json.loads(request.content))
+                return httpx.Response(200, json={"code": 200})
+
+            await bark.client.aclose()
+            bark.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(request_handler)
+            )
+            task = {
+                "subtask_id": 9,
+                "attempt": 1,
+                "title": "配置检查",
+                "duration_sec": 2,
+            }
+            assert await bark.on_event("subtask.completed", task) is None
+            partial = {
+                **task,
+                "closeout_status": "partial",
+                "attention_reason": "待部署",
+                "summary": "改动已合入",
+            }
+            await bark.on_event("subtask.completed", partial)
+            await bark.on_event("subtask.completed", partial)
+            await bark.on_event(
+                "subtask.completed",
+                {**task, "attempt": 2, "needs_attention": True, "summary": "待复验"},
+            )
+            await bark.on_event(
+                "subtask.completed", {**task, "attempt": 3, "duration_sec": 31}
+            )
+            await bark.on_event("subtask.failed", {**task, "error": "测试失败"})
+            await bark.on_event("subtask.stalled", {**task, "idle_sec": 120})
+            decision = {"message_id": 9, "title": "部署时间", "summary": "今天部署吗？"}
+            await bark.on_event("decision.required", decision)
+            await bark.on_event("decision.required", decision)
+            await bark.on_event(
+                "approval.required",
+                {"approval_id": "a1", "tool_name": "shell", "summary": "等待授权"},
+            )
+            await bark.on_event(
+                "echo.due",
+                {"echo_id": 1, "due_date": "2026-12-18", "decision_quote": "回顾目标"},
+            )
+            await bark.on_event(
+                "dreaming.report_ready", {"day": "2026-12-18", "summary": "整理完成"}
+            )
+            await bark.on_event(
+                "todo.due", {"task_id": 1, "day": "2026-12-18", "content": "领取快递"}
+            )
+            assert [(item["title"], item["group"], item["level"]) for item in seen] == [
+                ("[需确认] 配置检查", "Neko · 需确认", "timeSensitive"),
+                ("[需确认] 配置检查", "Neko · 需确认", "timeSensitive"),
+                ("[任务完成] 配置检查", "Neko · 任务", "active"),
+                ("[任务失败] 配置检查", "Neko · 任务", "timeSensitive"),
+                ("[任务卡住] 配置检查", "Neko · 任务", "timeSensitive"),
+                ("[需确认] 部署时间", "Neko · 需确认", "timeSensitive"),
+                ("[安全审批] 需要你的确认", "Neko · 审批", "timeSensitive"),
+                ("[复盘] 决策复盘已到期", "Neko · 复盘", "active"),
+                ("[手记] 夜间整理手记已生成", "Neko · 手记", "passive"),
+                ("[待办提醒]", "Neko · 待办", "active"),
+            ]
+            assert [item["body"] for item in seen[:2]] == ["待部署", "待复验"]
+            assert seen[-1]["body"] == "领取快递"
+            await host.configure(
+                BARK,
+                {"notify_pending_decisions": False, "default_group": "长" * 32},
+                [],
+            )
+            assert (
+                await bark.on_event("decision.required", {**decision, "message_id": 10})
+                is None
+            )
+            await bark.on_event("subtask.completed", {**partial, "attempt": 4})
+            assert seen[-1]["group"] == "长" * 26 + " · 需确认"
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            bark = await enable(host, BARK)
+            await host.configure(
+                BARK,
+                {"device_key": "test-device-key-9087", "quiet_hours_enabled": False},
+                [],
+            )
+            seen = []
+
+            def request_handler(request):
+                seen.append(json.loads(request.content))
+                return httpx.Response(200, json={"code": 200})
+
+            await bark.client.aclose()
+            bark.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(request_handler)
+            )
+            day = "2026-12-18"
+            due = f"{day}T14:00:00"
+            moved = f"{day}T16:00:00"
+            todo = {"task_id": 1, "day": day, "content": "领取快递"}
+            for data in (todo, {**todo, "due_at": due}, {**todo, "due_at": moved}):
+                await bark.on_event("todo.due", data)
+                await bark.on_event("todo.due", data)
+            await bark.on_event(
+                "todo.due", {**todo, "due_at": due, "dedup_key": "custom"}
+            )
+            await bark.on_event(
+                "todo.due", {"content": todo["content"], "dedup_key": "custom"}
+            )
+            assert len(seen) == 4
+            with storage.database() as db:
+                assert {
+                    row["dedup_key"]
+                    for row in db.execute("SELECT dedup_key FROM plugin_delivery_log")
+                } == {
+                    "custom",
+                    f"todo:1:{day}",
+                    f"todo:1:{due}",
+                    f"todo:1:{moved}",
+                }
         finally:
             await host.close()
 

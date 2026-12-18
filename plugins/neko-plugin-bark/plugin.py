@@ -149,54 +149,97 @@ class BarkPlugin(PluginBase):
 
     async def on_event(self, event, data):
         cfg = self.ctx.config
-        if event not in cfg["subscribed_events"]:
-            return None
         category = event.split(".")[0]
-        if category == "subtask":
+        if event == "decision.required":
+            if not cfg["notify_pending_decisions"]:
+                return None
+            key = f"decision:{data['message_id']}"
+            group = "需确认"
+            message = NotificationMessage(
+                f"[需确认] {data['title']}",
+                data["summary"],
+                severity="warning",
+            )
+        elif event not in cfg["subscribed_events"]:
+            return None
+        elif category == "subtask":
             task = data["subtask_id"]
             attempt = data.get("attempt", 0)
             title = data.get("title", "")
             key = f"{event}:{task}:{attempt}"
+            group = "任务"
             if event == "subtask.completed":
-                if (data.get("duration_sec") or 0) < cfg["min_subtask_duration_sec"]:
-                    return None
-                message = NotificationMessage(
-                    f"子任务已完成：{title}",
-                    data.get("summary") or "请回到 Neko 查看报告。",
-                )
+                summary = data.get("summary")
+                if (
+                    data.get("needs_attention") is True
+                    or data.get("closeout_status") == "partial"
+                ):
+                    group = "需确认"
+                    message = NotificationMessage(
+                        f"[需确认] {title}",
+                        data.get("attention_reason")
+                        or summary
+                        or "请回到 Neko 确认后续处理。",
+                        severity="warning",
+                    )
+                else:
+                    if (data.get("duration_sec") or 0) < cfg[
+                        "min_subtask_duration_sec"
+                    ]:
+                        return None
+                    message = NotificationMessage(
+                        f"[任务完成] {title}", summary or "请回到 Neko 查看报告。"
+                    )
             elif event == "subtask.failed":
                 message = NotificationMessage(
-                    f"子任务执行失败：{title}",
+                    f"[任务失败] {title}",
                     data.get("error") or "请回到 Neko 查看详情。",
                     severity="warning",
                 )
             else:
                 message = NotificationMessage(
-                    f"子任务长时间无进展：{title}",
+                    f"[任务卡住] {title}",
                     f"已静默 {data.get('idle_sec', 0)} 秒。",
                     severity="warning",
                 )
         elif event == "approval.required":
             key = f"approval:{data['approval_id']}"
+            group = "审批"
             message = NotificationMessage(
-                "需要你的安全审批",
+                "[安全审批] 需要你的确认",
                 f"{data['tool_name']} 等待确认：{data['summary']}",
                 severity="urgent",
                 bypass_quiet_hours=True,
             )
         elif event == "echo.due":
             key = f"echo:{data['echo_id']}:{data['due_date']}"
-            message = NotificationMessage("决策复盘已到期", data["decision_quote"])
+            group = "复盘"
+            message = NotificationMessage(
+                "[复盘] 决策复盘已到期", data["decision_quote"]
+            )
         elif event == "todo.due":
-            key = f"todo:{data['task_id']}:{data['day']}"
-            message = NotificationMessage("待办提醒", data["content"])
+            key = data.get("dedup_key")
+            if not key:
+                due = data.get("due_at") or data["day"]
+                key = f"todo:{data['task_id']}:{due}"
+            group = "待办"
+            message = NotificationMessage("[待办提醒]", data["content"])
         elif event == "dreaming.report_ready":
             key = f"dreaming:{data['day']}"
+            group = "手记"
             message = NotificationMessage(
-                "夜间整理手记已生成", data["summary"], severity="info"
+                "[手记] 夜间整理手记已生成", data["summary"], severity="info"
             )
         else:
             return None
+        suffix = f" · {group}"
+        base = cfg["default_group"] or "Neko"
         return await self.ctx.deliver_with_dedup(
-            self, replace(message, category=category, dedup_key=key)
+            self,
+            replace(
+                message,
+                category=category,
+                dedup_key=key,
+                group=base[: 32 - len(suffix)] + suffix,
+            ),
         )

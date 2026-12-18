@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "id": "neko-plugin-bark",
   "name": "Bark iOS 推送",
-  "version": "0.1.1",
-  "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持主动对话触发以及待办/复盘到期、子任务完成与安全审批自动推送。",
+  "version": "0.1.2",
+  "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认和安全审批分类推送。",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -25,6 +25,7 @@
     "secrets:own",
     "storage:own",
     "events:subscribe:subtask.*",
+    "events:subscribe:decision.required",
     "events:subscribe:echo.due",
     "events:subscribe:todo.due",
     "events:subscribe:approval.required",
@@ -152,10 +153,16 @@
         "x-group": "免打扰与触发规则",
         "uniqueItems": true
       },
+      "notify_pending_decisions": {
+        "type": "boolean",
+        "title": "推送主会话确认卡",
+        "default": true,
+        "x-group": "免打扰与触发规则"
+      },
       "min_subtask_duration_sec": {
         "type": "integer",
         "title": "子任务最短推送阈值（秒）",
-        "description": "耗时短于该值的快速子任务不发手机推送，避免刷屏。",
+        "description": "普通完成通知达到此耗时才发送。需要确认的子任务不受此阈值限制。",
         "default": 30,
         "minimum": 0,
         "maximum": 3600,
@@ -181,6 +188,10 @@
     },
     {
       "event": "subtask.stalled",
+      "handler": "on_event"
+    },
+    {
+      "event": "decision.required",
       "handler": "on_event"
     },
     {
