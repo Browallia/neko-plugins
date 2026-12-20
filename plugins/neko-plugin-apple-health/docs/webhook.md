@@ -1,21 +1,25 @@
-# 直连 Webhook
+# 直连 Webhook（自建公网 HTTPS）
 
-已配置 Neko Tunnel 或自建反向代理时，iPhone 可以直接把健康数据发到 Neko。先在手机上确认该 HTTPS 地址可访问，再继续。
+如果你的 Neko 已有手机能直接访问的 HTTPS 公网地址（例如通过 Neko Tunnel 或反向代理），iPhone 可以直接把数据推给 Neko，无需经过任何中转。
 
 ![iPhone 经 HTTPS 公网入口把数据发送到 Neko](./assets/webhook-tunnel-flow.webp)
 
-## 1. 在 Neko 填两项
+## 第 1 步：在 Neko 生成令牌并填两项
 
-先选「直连 Webhook」，保存方案后点「生成同步令牌」。将生成的令牌复制到「同步令牌」，在「HTTPS 公网源地址」填形如 `https://neko.example.com` 的地址，然后再次保存。请使用独立的同步令牌，宿主访问令牌用于登录 Neko。
+在插件页把「同步方式」选为「直连 Webhook」并保存，再点「生成同步令牌」复制新令牌。
+对照下表填好两项后再次点「保存配置」：
 
-## 2. 在 iPhone 配置推送
+| Neko 配置项 | 填写内容 |
+| --- | --- |
+| 同步令牌 | 刚才生成的独立同步令牌（不要填 Neko 登录密码） |
+| HTTPS 公网源地址 | 你的公网域名根地址（如 `https://neko.example.com`，末尾不带路径） |
 
-在 [iPhone 快捷指令](./shortcuts.md) 中选择直连 Webhook 对应的 URL 和请求头。你也可以展开「诊断详情」，在「HTTPS 同步地址」处复制完整地址。
+## 第 2 步：获取完整推送地址
 
-```text
-https://neko.example.com/api/plugins/neko-plugin-apple-health/webhooks/ingest
-```
+保存后，在插件页顶部状态卡片的「HTTPS 同步地址」里直接复制完整地址（或扫码复制到手机）。
+接下来打开 [iPhone 快捷指令](./shortcuts.md)，按表格中的「直连 Webhook」一行填好地址和令牌。
 
-## 3. 发送一次验证
+## 第 3 步：手机发一次验证
 
-解锁 iPhone 手动运行快捷指令，回到 Neko 查看最近成功同步时间。遇到 401 时，检查请求头 `Authorization` 中 `Bearer` 后是否有一个空格，以及所用令牌是否和插件页保存的一致。如果手机在外网时连不上，先检查 Tunnel 或反向代理地址。
+解锁 iPhone 手动运行快捷指令，回到 Neko 刷新查看「最近成功同步」时间是否更新。
+如果提示 401，请核对请求头里 `Bearer` 后面有且只有一个空格，且令牌与插件页保存的一致；连不上则先确认手机 4G/5G 下能否打开你的公网地址。

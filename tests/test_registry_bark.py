@@ -283,7 +283,7 @@ def test_apple_health_tutorial_assets_and_worker_are_packaged():
         for path in paths
         for ref in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", files[path].decode())
     }
-    assert assets == {
+    expected_assets = {
         f"docs/assets/{name}.webp"
         for name in (
             "sync-modes-overview",
@@ -292,17 +292,17 @@ def test_apple_health_tutorial_assets_and_worker_are_packaged():
             "webhook-tunnel-flow",
             "shortcut-blocks-diagram",
             "neko-sync-verify-card",
-            "jianguoyun-create-folder",
-            "jianguoyun-app-password",
-            "cf-worker-kv-and-secrets",
-            "ios-shortcut-health-permission",
-            "ios-automation-alarm-trigger",
         )
     }
+    assert assets == expected_assets
+    packaged_images = {
+        name for name in files if name.startswith("docs/assets/") and name.endswith(".webp")
+    }
+    assert packaged_images == expected_assets
+    assert all(asset in files for asset in assets)
     assert "docs/assets/README.md" in files
-    for extension, filename in (("js", "worker.js"), ("toml", "wrangler.toml")):
-        template = files[f"templates/reverse-bark-worker/{filename}"]
-        assert (
-            b"```" + extension.encode() + b"\n" + template + b"```"
-            in files["docs/reverse-bark.md"]
-        )
+    for filename in ("worker.js", "wrangler.toml", "README.md"):
+        assert f"templates/reverse-bark-worker/{filename}" in files
+    reverse_bark_doc = files["docs/reverse-bark.md"].decode()
+    assert "templates/reverse-bark-worker/" in reverse_bark_doc
+    assert "export default {" not in reverse_bark_doc
