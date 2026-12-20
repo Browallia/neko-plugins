@@ -9,11 +9,11 @@ from conftest import APPLE, BARK, REPO, TUNNEL, enable, new_host
 
 from backend.core import storage
 from backend.plugins import installer
-from backend.plugins.manifest import HOST_VERSION, load_manifest
+from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 
 def test_registry_integrity_and_reproducibility(source_registry):
-    assert HOST_VERSION in {"0.6.0", "0.7.0", "0.8.0"}
+    assert version_key(HOST_VERSION) >= version_key("0.6.0")
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
@@ -26,7 +26,7 @@ def test_registry_integrity_and_reproducibility(source_registry):
         package = REPO / "plugins" / key
         manifest = (
             json.loads((package / "plugin.json").read_bytes())
-            if key == APPLE and HOST_VERSION != "0.8.0"
+            if key == APPLE and version_key(HOST_VERSION) < version_key("0.8.0")
             else load_manifest(package)
         )
         data = (source_registry.parent / item["download_url"]).read_bytes()
@@ -275,10 +275,18 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     from backend.plugins.manifest import markdown_path
 
     entries = installer.registry_entries(source_registry.read_bytes())
-    assert entries[APPLE]["latest_version"] == "0.4.0"
+    assert entries[APPLE]["latest_version"] == "0.4.1"
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
+    assert manifest["min_pa_version"] == "0.8.0"
+    assert "bundled_skills" not in manifest
+    assert (
+        manifest["config_schema"]["properties"]["shortcut_install_url"]["default"]
+        == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
+    )
+    assert "skills/health-daily-coach.md" in files
+    assert "skills/health-weekly-review.md" in files
     docs = manifest["docs"]
     paths = {docs["entry"], *(topic["path"] for topic in docs["topics"])}
     assert paths == {

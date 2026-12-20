@@ -425,8 +425,13 @@ def sleep_summary(day, row, zone):
             first(row, "asleep", default=0), 0, 24
         )
     total = result["total_sleep_hours"] = number(total, 0, 24)
-    if result.get("in_bed_hours", 0) >= total and result.get("in_bed_hours"):
-        result["efficiency_pct"] = round(100 * total / result["in_bed_hours"], 2)
+    in_bed = result.get("in_bed_hours")
+    if in_bed and in_bed >= total:
+        result["efficiency_pct"] = round(100 * total / in_bed, 2)
+    elif not in_bed and result.get("awake_hours") is not None:
+        denom = total + result["awake_hours"]
+        if denom > 0:
+            result["efficiency_pct"] = round(100 * total / denom, 2)
     result["dedup_key"] = digest(f"{day}|{result['bedtime_at']}|{result['wakeup_at']}")
     return result
 

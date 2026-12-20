@@ -21,7 +21,7 @@ from backend import app as web
 from backend.api.plugins import INTERNAL_PLUGIN_PATH
 from backend.core import events
 from backend.plugins import manager
-from backend.plugins.manifest import HOST_VERSION
+from backend.plugins.manifest import HOST_VERSION, version_key
 from backend.plugins.sdk import WebhookRequest
 from backend.safety.broker import get_approval_broker
 
@@ -40,7 +40,10 @@ TOOLS = {
     "health_manage_goals",
     "health_sync_status",
 }
-pytestmark = pytest.mark.skipif(HOST_VERSION != "0.8.0", reason="requires a 0.8.0 host")
+pytestmark = pytest.mark.skipif(
+    version_key(HOST_VERSION) < version_key("0.8.0"),
+    reason="requires a >=0.8.0 host",
+)
 
 
 def shortcut(day="2026-12-18", steps="8420"):
@@ -483,7 +486,7 @@ async def host_client(kind):
 
 @pytest.mark.parametrize("kind", ["registry", "local"])
 def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind, source_registry):
-    assert HOST_VERSION == "0.8.0"
+    assert version_key(HOST_VERSION) >= version_key("0.8.0")
     monkeypatch.setattr(web, "TOKEN", STRONG)
 
     broker = get_approval_broker()
@@ -1172,3 +1175,329 @@ def test_bounded_xml_handles_byte_at_a_time_reads(root):
             await host.close()
 
     asyncio.run(scenario())
+
+
+def test_sleep_efficiency_fallback_when_in_bed_missing_or_zero(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            cases = [
+                # in_bed missing, awake present -> 7.2 / (7.2 + 0.8) = 90.0%
+                (
+                    "2026-12-10",
+                    {
+                        "total_hours": 7.2,
+                        "awake_hours": 0.8,
+                        "deep_hours": 1.5,
+                        "rem_hours": 1.8,
+                    },
+                    90.0,
+                ),
+                # in_bed == 0, awake present -> 6.5 / (6.5 + 0.5) = 92.86%
+                (
+                    "2026-12-11",
+                    {
+                        "total_hours": 6.5,
+                        "in_bed_hours": 0,
+                        "awake_hours": 0.5,
+                    },
+                    92.86,
+                ),
+                # in_bed present and >= total -> 7.5 / 8.0 = 93.75% (not fallback)
+                (
+                    "2026-12-12",
+                    {
+                        "total_hours": 7.5,
+                        "in_bed_hours": 8.0,
+                        "awake_hours": 0.2,
+                    },
+                    93.75,
+                ),
+                # in_bed missing and awake missing -> None
+                (
+                    "2026-12-13",
+                    {
+                        "total_hours": 7.0,
+                    },
+                    None,
+                ),
+                # in_bed == 0 and awake == 0 and total == 0 -> None (no div by zero)
+                (
+                    "2026-12-14",
+                    {
+                        "total_hours": 0,
+                        "in_bed_hours": 0,
+                        "awake_hours": 0,
+                    },
+                    None,
+                ),
+            ]
+            for day, sleep_row, expected in cases:
+                res = await plugin.handle_webhook(req({"date": day, "sleep": sleep_row}))
+                assert res["ok"] and res["sleep_upserted"] == 1
+                with plugin.store.connect() as db:
+                    eff = db.execute(
+                        "SELECT efficiency_pct FROM sleep_sessions WHERE sleep_day=?",
+                        (day,),
+                    ).fetchone()[0]
+                assert eff == expected, (day, eff, expected)
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_deterministic_analytics_full_baseline_acwr_and_early_warnings(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            # Populate 30 days of baseline metrics, sleep and workouts ending 2026-12-20
+            from datetime import date, timedelta
+
+            end_day = date(2026, 12, 20)
+            for offset in range(32, -1, -1):
+                day = end_day - timedelta(days=offset)
+                day_str = day.isoformat()
+                prev_str = (day - timedelta(days=1)).isoformat()
+                # Last 2 days simulate an illness/overtraining anomaly spike
+                is_anomaly = offset in (0, 1)
+                rhr = 68.0 if is_anomaly else 55.0 + (offset % 3) * 0.5
+                hrv = 28.0 if is_anomaly else 62.0 + (offset % 4) * 2.0
+                resp = 18.8 if is_anomaly else 14.0 + (offset % 3) * 0.3
+                spo2 = 94.5 if is_anomaly else 98.2 + (offset % 2) * 0.3
+
+                # Varying bedtime across midnight (23:30..00:15)
+                bed_hour = "23:30:00" if offset % 2 == 0 else "00:10:00"
+                bed_day = prev_str if offset % 2 == 0 else day_str
+                sleep_hours = 6.0 if is_anomaly else 7.2
+                payload = {
+                    "schema": "neko_simple_v1",
+                    "date": day_str,
+                    "timezone": "Asia/Shanghai",
+                    "metrics": {
+                        "steps": 8000,
+                        "resting_heart_rate": rhr,
+                        "hrv_ms": hrv,
+                        "respiratory_rate": resp,
+                        "spo2_pct": spo2,
+                    },
+                    "sleep": {
+                        "start_at": f"{bed_day}T{bed_hour}+08:00",
+                        "end_at": f"{day_str}T07:10:00+08:00",
+                        "total_hours": sleep_hours,
+                        "deep_hours": 1.3,
+                        "core_hours": 3.8,
+                        "rem_hours": 1.4,
+                        "awake_hours": 0.4,
+                    },
+                    "workouts": [],
+                }
+                if offset % 2 == 0 or offset == 1:
+                    duration = 3600 if offset <= 3 else 1800
+                    payload["workouts"].append(
+                        {
+                            "workout_type": "running",
+                            "start_at": f"{day_str}T07:30:00+08:00",
+                            "end_at": f"{day_str}T08:30:00+08:00",
+                            "duration_sec": duration,
+                            "distance_km": 8.0 if duration == 3600 else 4.0,
+                            "active_energy_kcal": 450,
+                            "avg_heart_rate": 162 if offset <= 3 else 142,
+                            "max_heart_rate": 178,
+                        }
+                    )
+                res = await plugin.handle_webhook(req(payload))
+                assert res["ok"], res
+
+            # Recovery analysis
+            rec = await plugin.invoke_tool(
+                "health_recovery_analysis", {"days": 7, "end_date": end_day.isoformat()}
+            )
+            # Backward-compatible keys remain
+            for key in (
+                "start_date",
+                "end_date",
+                "average",
+                "sleep_stage_pct",
+                "change_from_baseline",
+                "training_load",
+                "recovery_score",
+                "note",
+            ):
+                assert key in rec
+
+            # 1) 30d rolling baseline Z-scores
+            bz = rec["baseline_zscores"]
+            assert bz["window_days"] == 30
+            assert bz["confidence"] == "high"
+            assert set(bz["metrics"]) == {
+                "ln_hrv",
+                "resting_heart_rate",
+                "respiratory_rate",
+            }
+            assert bz["metrics"]["ln_hrv"]["z_score"] <= -1.5
+            assert bz["metrics"]["resting_heart_rate"]["z_score"] >= 1.5
+            assert bz["metrics"]["respiratory_rate"]["z_score"] >= 1.0
+
+            # 2) Explainable 4-factor readiness
+            rd = rec["readiness"]
+            assert rd["score"] == rec["recovery_score"]
+            assert 0 <= rd["score"] <= 100
+            assert rd["band"] in {"green", "yellow", "red"}
+            assert rd["confidence"] == "high"
+            assert set(rd["components"]) == {
+                "sleep",
+                "ln_hrv",
+                "resting_heart_rate",
+                "training_load",
+            }
+            assert round(
+                sum(c["effective_weight"] for c in rd["components"].values()), 4
+            ) == 1.0
+
+            # 3) 7d cumulative sleep debt & bedtime variability across midnight
+            sd = rec["sleep_debt"]
+            assert sd["nights_recorded"] == 7
+            assert sd["sleep_debt_7d_hours"] > 0
+            assert sd["avg_efficiency_pct_7d"] is not None
+            # Alternating 23:30 (-30) and 00:10 (+10) -> stdev around ~21 min (not ~700 min!)
+            assert 10.0 <= sd["bedtime_variability_min"] <= 30.0
+
+            # 4) Simplified TRIMP + 7d/28d EWMA ACWR
+            acwr = rec["training_load_acwr"]
+            assert acwr["mode"] == "ewma_acwr"
+            assert acwr["confidence"] == "high"
+            assert acwr["acwr"] is not None and acwr["acwr"] > 1.0
+            assert acwr["acute_load_ewma_7d"] > 0 and acwr["chronic_load_ewma_28d"] > 0
+
+            # 5) 3-signal early anomaly warning
+            ew = rec["early_warnings"]
+            assert ew["status"] == "elevated_alert"
+            assert ew["triggered_count"] >= 3
+            assert ew["confidence"] == "high"
+
+            # Training trends also exposes TRIMP and ACWR while keeping legacy fields
+            tr = await plugin.invoke_tool(
+                "health_training_trends", {"granularity": "week", "periods": 4}
+            )
+            assert tr["granularity"] == "week" and len(tr["periods"]) == 4
+            assert "training_load_acwr" in tr
+            assert "confidence" in tr and "missing_factors" in tr
+            assert all("trimp" in period for period in tr["periods"])
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_deterministic_analytics_graceful_degradation_short_history(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            from datetime import date, timedelta
+
+            # Only 6 days of data, missing HRV and respiratory_rate, <21 days workouts
+            end_day = date(2026, 12, 20)
+            for offset in range(5, -1, -1):
+                day = (end_day - timedelta(days=offset)).isoformat()
+                payload = {
+                    "schema": "neko_simple_v1",
+                    "date": day,
+                    "timezone": "Asia/Shanghai",
+                    "metrics": {
+                        "steps": 6000,
+                        "resting_heart_rate": 58.0 + offset * 0.5,
+                    },
+                    "sleep": {
+                        "total_hours": 7.0,
+                        "awake_hours": 0.5,
+                    },
+                    "workouts": [
+                        {
+                            "workout_type": "walking",
+                            "start_at": f"{day}T18:00:00+08:00",
+                            "end_at": f"{day}T18:30:00+08:00",
+                            "duration_sec": 1800,
+                        }
+                    ],
+                }
+                assert (await plugin.handle_webhook(req(payload)))["ok"]
+
+            rec = await plugin.invoke_tool(
+                "health_recovery_analysis", {"days": 7, "end_date": end_day.isoformat()}
+            )
+            # Baseline falls back to 7-day window with low confidence
+            bz = rec["baseline_zscores"]
+            assert bz["window_days"] == 7
+            assert bz["confidence"] == "low"
+            assert "ln_hrv" in bz["missing_factors"]
+            assert "respiratory_rate" in bz["missing_factors"]
+            assert "resting_heart_rate" in bz["metrics"]
+
+            # Readiness renormalizes weights without ln_hrv
+            rd = rec["readiness"]
+            assert "ln_hrv" in rd["missing_factors"]
+            assert set(rd["components"]) == {
+                "sleep",
+                "resting_heart_rate",
+                "training_load",
+            }
+            assert abs(
+                sum(c["effective_weight"] for c in rd["components"].values()) - 1.0
+            ) < 1e-3
+            assert rd["confidence"] == "low"
+
+            # ACWR falls back to 7d duration mode because history < 21d
+            acwr = rec["training_load_acwr"]
+            assert acwr["mode"] == "duration_7d_fallback"
+            assert acwr["acwr"] is None
+            assert acwr["duration_7d_min"] == 180.0
+            assert "workout_history_21d" in acwr["missing_factors"]
+            assert acwr["confidence"] == "low"
+
+            # Sleep debt computes debt and fallback efficiency, flags missing bedtime_at
+            sd = rec["sleep_debt"]
+            assert sd["sleep_debt_7d_hours"] == 3.0
+            assert sd["avg_efficiency_pct_7d"] == 93.33
+            assert sd["bedtime_variability_min"] is None
+            assert "bedtime_at_samples" in sd["missing_factors"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_shortcut_default_url_and_skill_files_valid(root):
+    from backend.knowledge.skills import validate
+
+    manifest = json.loads(
+        (REPO / "plugins" / APPLE / "plugin.json").read_text(encoding="utf8")
+    )
+    default_url = manifest["config_schema"]["properties"]["shortcut_install_url"][
+        "default"
+    ]
+    assert (
+        default_url
+        == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
+    )
+    assert manifest["min_pa_version"] == "0.8.0"
+    assert "bundled_skills" not in manifest
+
+    webdav_doc = (REPO / "plugins" / APPLE / "docs/webdav.md").read_text(
+        encoding="utf8"
+    )
+    assert default_url in webdav_doc
+    assert "1.json" in webdav_doc and "workouts-1.json" in webdav_doc
+
+    for slug in ("health-daily-coach", "health-weekly-review"):
+        path = REPO / "plugins" / APPLE / "skills" / f"{slug}.md"
+        raw = path.read_text(encoding="utf8")
+        assert len(raw.encode("utf8")) <= 16384
+        first, body = raw.split("\n", 1)
+        assert first.startswith("<!-- ") and first.endswith(" -->")
+        meta = json.loads(first[5:-4])
+        validate(meta["title"], meta["trigger"], meta["executor"], body)
+        assert "非医疗" in body

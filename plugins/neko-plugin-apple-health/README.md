@@ -2,7 +2,7 @@
 
 将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 0.8.0，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
-## 同步模式概览（0.4.0）
+## 同步模式概览（0.4.1）
 
 插件面向 **Health Auto Export** 提供两种同步方式，用户按所购版本在插件设置页二选一（完整用户向教程见 [docs/index.md](docs/index.md)）：
 
@@ -31,7 +31,7 @@
 
 1. 在坚果云创建目录（例如 `NekoHealth`）并生成第三方应用专用密码，在 Neko 插件页填写目录地址、坚果云邮箱与应用专用密码并保存。
 2. 点击「测试拉取连接」确认远端认证与目录读取权限正常（测试通过会同步清除历史拉取错误和连续失败计数）。
-3. iPhone 快捷指令调用 Health Auto Export 导出今日 JSON，再用「获取 URL 内容」以 PUT 上传为 `health-<日期>.json`，使用 Base64（无换行）编码 `邮箱:应用专用密码` 填入 `Authorization: Basic <编码结果>`。
+3. 可直接点击[一键导入 iPhone 快捷指令](https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562)，将顶部文本框改为 `坚果云邮箱:应用专用密码`（冒号前后不留空格），按需勾选两个 Health Auto Export 动作中的指标，绑定「睡眠专注模式」或「充电器断开」自动化即可覆盖更新 `1.json` 与 `workouts-1.json`（近 7 天全量健康与健身数据）。
 4. 自动拉取默认每 15 分钟运行，设为 `0` 时仅手动点击「立即拉取同步」。默认保留云端文件并记录本地游标；开启归档后，支持强 ETag 的文件会条件移动到同目录下 `processed/`（同名归档会覆盖）。拉取器采用直连公网 HTTPS 与地址固定（防重绑定、禁用重定向）。
 
 ## 数据格式与 Health Auto Export 适配
@@ -95,8 +95,8 @@ unset health_token
 | --- | --- |
 | `health_get_summary` | 最多 90 天的每日指标、总量、日均值及区间前 30 天基线 |
 | `health_list_workouts` | 近期训练明细，可按日期与类型筛选 |
-| `health_training_trends` | 按周或月统计训练次数、距离、时长和消耗，周视图含目标进度 |
-| `health_recovery_analysis` | 睡眠分期、静息心率、HRV、训练负荷和参考恢复评分 |
+| `health_training_trends` | 按周或月统计训练次数、距离、时长、消耗、TRIMP 与 7d/28d EWMA ACWR 训练负荷（不足 21 天降级 7 日时长），周视图含目标进度 |
+| `health_recovery_analysis` | 睡眠分期、30 日基线 Z-score（lnHRV/RHR/呼吸率）、4 因子可解释恢复度、7 日睡眠债务与入睡波动、TRIMP/ACWR 与 3 信号早期异常预警 |
 | `health_manage_goals` | 健身目标、数值和启用状态 |
 | `health_sync_status` | 上次同步、各来源统计、历史覆盖和本次导入状态 |
 

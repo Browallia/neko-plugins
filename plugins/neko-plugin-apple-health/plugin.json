@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
@@ -166,10 +166,10 @@
         "title": "iCloud 快捷指令共享链接（可选）",
         "maxLength": 512,
         "x-group": "高级与运维",
-        "default": "",
+        "default": "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562",
         "x-widget": "url",
         "x-collapsed": true,
-        "description": "填写你自己的 iCloud 快捷指令共享链接。",
+        "description": "默认提供官方通用 iCloud 快捷指令一键导入链接，也可替换为自己的 iCloud 快捷指令共享链接。",
         "x-tier": "advanced",
         "x-visible-when": {
           "sync_mode": [
@@ -334,7 +334,7 @@
     },
     {
       "name": "health_training_trends",
-      "description": "按周或月查询训练次数、跑量、时长、消耗和周目标进度。",
+      "description": "按周或月查询训练次数、跑量、时长、消耗、周目标进度与 TRIMP/ACWR 训练负荷趋势。",
       "risk_level": "L0",
       "exposure": "secondary",
       "parameters": {
@@ -372,7 +372,7 @@
     },
     {
       "name": "health_recovery_analysis",
-      "description": "查看近期睡眠分期、静息心率、HRV、训练负荷和参考恢复评分。",
+      "description": "查看近期睡眠分期、静息心率、HRV、30日基线Z-score、可解释4因子恢复度、睡眠债务、训练负荷与早期异常预警。",
       "risk_level": "L0",
       "exposure": "secondary",
       "parameters": {
