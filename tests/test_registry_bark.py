@@ -13,7 +13,7 @@ from backend.plugins.manifest import HOST_VERSION, load_manifest
 
 
 def test_registry_integrity_and_reproducibility():
-    assert HOST_VERSION in {"0.6.0", "0.7.0"}
+    assert HOST_VERSION in {"0.6.0", "0.7.0", "0.8.0"}
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
@@ -26,7 +26,7 @@ def test_registry_integrity_and_reproducibility():
         package = REPO / "plugins" / key
         manifest = (
             json.loads((package / "plugin.json").read_bytes())
-            if key == APPLE and HOST_VERSION == "0.6.0"
+            if key == APPLE and HOST_VERSION != "0.8.0"
             else load_manifest(package)
         )
         data = (REPO / item["download_url"]).read_bytes()
@@ -256,3 +256,53 @@ def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root):
             await host.close()
 
     asyncio.run(scenario())
+
+
+def test_apple_health_tutorial_assets_and_worker_are_packaged():
+    import re
+    from pathlib import PurePosixPath
+
+    from backend.plugins.manifest import markdown_path
+
+    entries = installer.registry_entries((REPO / "registry.json").read_bytes())
+    archive = (REPO / entries[APPLE]["download_url"]).read_bytes()
+    _, files = installer.pick_package(installer.archive_files(archive), APPLE)
+    manifest = json.loads(files["plugin.json"])
+    docs = manifest["docs"]
+    paths = {docs["entry"], *(topic["path"] for topic in docs["topics"])}
+    assert paths == {
+        "docs/index.md",
+        "docs/webdav.md",
+        "docs/reverse-bark.md",
+        "docs/webhook.md",
+        "docs/shortcuts.md",
+    }
+    assert all(markdown_path(path) and path in files for path in paths)
+    assets = {
+        (PurePosixPath(path).parent / ref).as_posix()
+        for path in paths
+        for ref in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", files[path].decode())
+    }
+    assert assets == {
+        f"docs/assets/{name}.webp"
+        for name in (
+            "sync-modes-overview",
+            "webdav-form-mapping",
+            "reverse-bark-token-flow",
+            "webhook-tunnel-flow",
+            "shortcut-blocks-diagram",
+            "neko-sync-verify-card",
+            "jianguoyun-create-folder",
+            "jianguoyun-app-password",
+            "cf-worker-kv-and-secrets",
+            "ios-shortcut-health-permission",
+            "ios-automation-alarm-trigger",
+        )
+    }
+    assert "docs/assets/README.md" in files
+    for extension, filename in (("js", "worker.js"), ("toml", "wrangler.toml")):
+        template = files[f"templates/reverse-bark-worker/{filename}"]
+        assert (
+            b"```" + extension.encode() + b"\n" + template + b"```"
+            in files["docs/reverse-bark.md"]
+        )

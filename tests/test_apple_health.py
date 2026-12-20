@@ -40,7 +40,7 @@ TOOLS = {
     "health_manage_goals",
     "health_sync_status",
 }
-pytestmark = pytest.mark.skipif(HOST_VERSION == "0.6.0", reason="requires a 0.7.0 host")
+pytestmark = pytest.mark.skipif(HOST_VERSION != "0.8.0", reason="requires a 0.8.0 host")
 
 
 def shortcut(day="2026-12-18", steps="8420"):
@@ -450,8 +450,8 @@ async def host_client(kind):
 
 
 @pytest.mark.parametrize("kind", ["registry", "local"])
-def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
-    assert HOST_VERSION == "0.7.0"
+def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind):
+    assert HOST_VERSION == "0.8.0"
     monkeypatch.setattr(web, "TOKEN", STRONG)
 
     broker = get_approval_broker()
@@ -487,7 +487,7 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                     headers=HOST_AUTH,
                     json={"fingerprint": installed.json()["fingerprint"]},
                 )
-                assert enabled.json()["status"] == "active", enabled.text
+                assert enabled.json()["status"] == "needs_config", enabled.text
                 assert (
                     await client.post(INGEST, headers=INGEST_AUTH)
                 ).status_code == 503
@@ -497,6 +497,7 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                     json={
                         "config": {
                             "ingest_token": TOKEN,
+                            "sync_mode": "webhook",
                             "public_base_url": "https://health.example.test",
                             "goal_key": "weekly_running_km",
                             "goal_target_value": 20,
@@ -627,6 +628,7 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                     API + "/actions/generate_ingest_token", headers=HOST_AUTH
                 )
                 new_token = rotated.json()["data"]["ingest_token"]
+                assert new_token not in rotated.json()["message"]
                 assert len(new_token) >= 43 and new_token != TOKEN
                 saved = await client.patch(
                     API + "/config",
@@ -956,6 +958,7 @@ def test_import_write_lock_is_retryable_without_host_failures(root, monkeypatch)
                     "import_path": str(path),
                     "ingest_token": TOKEN,
                     "sync_mode": "webhook",
+                    "public_base_url": "https://health.example.test",
                 },
                 [],
             )

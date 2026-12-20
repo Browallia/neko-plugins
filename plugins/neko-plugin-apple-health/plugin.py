@@ -21,7 +21,6 @@ from . import analytics
 from .adapters import InputError, parse_payload, timezone_of
 from .apple_export import import_history
 from .db import Store
-from .guide import LABELS, build_setup_guide, copy_item
 from .pullers import (
     PullError,
     ReverseBarkPuller,
@@ -31,6 +30,10 @@ from .pullers import (
 )
 from .sync import sync_relay, sync_webdav
 
+LABELS = {
+    "reverse_bark": "Reverse-Bark 中继",
+    "webdav": "坚果云 WebDAV",
+}
 INGEST_PATH = "/api/plugins/neko-plugin-apple-health/webhooks/ingest"
 REPORTS = {
     "health_get_summary": analytics.summary,
@@ -367,8 +370,8 @@ class AppleHealthPlugin(PluginBase):
             "请复制并保存这对令牌。手机使用 PUSH_TOKEN，PA 的拉取配置使用 PULL_TOKEN。",
             data={
                 "copy_items": [
-                    copy_item("PUSH_TOKEN", push),
-                    copy_item("PULL_TOKEN", pull),
+                    {"label": "PUSH_TOKEN", "value": push},
+                    {"label": "PULL_TOKEN", "value": pull},
                 ]
             },
         )
@@ -459,8 +462,11 @@ class AppleHealthPlugin(PluginBase):
         token = secrets.token_urlsafe(32)
         return ActionResult(
             True,
-            f"复制并保存到本插件的同步令牌字段，然后更新手机配置：{token}",
-            data={"ingest_token": token, "copy_items": [copy_item("同步令牌", token)]},
+            "复制并保存到本插件的同步令牌字段，然后更新手机配置。",
+            data={
+                "ingest_token": token,
+                "copy_items": [{"label": "同步令牌", "value": token}],
+            },
         )
 
     async def save_fitness_goal(self):
@@ -530,7 +536,7 @@ class AppleHealthPlugin(PluginBase):
             self.pull_ready()
             if mode != "webhook"
             else {
-                "webhook": token_set,
+                "webhook": token_set and bool(self.ctx.config["public_base_url"]),
             }
         )
         configured = all(ready.values())
@@ -543,7 +549,8 @@ class AppleHealthPlugin(PluginBase):
             else ("同步超过 48 小时" if stale else "已同步")
         )
         alerts = []
-        for source, state in self.pull_state.items():
+        for source in SOURCES[mode]:
+            state = self.pull_state.get(source, {})
             if error := state.get("last_error") or state.get("last_test_error"):
                 alerts.append({"tone": "error", "text": f"{LABELS[source]}：{error}"})
             if rejected := state.get("rejected_last_run"):
@@ -581,22 +588,19 @@ class AppleHealthPlugin(PluginBase):
                 [*today_parts, f"最近成功同步 {latest}" if latest else "暂无同步记录"]
             ),
             "alerts": alerts,
-            "setup_guide": build_setup_guide(
-                self.ctx.config, ready, self.pull_state, INGEST_PATH, latest
-            ),
             "checklist": [
-                {
-                    "id": "token",
-                    "label": "同步令牌",
-                    "status": "pass" if token_set else "warn",
-                },
-                {"id": "storage", "label": "本地数据库", "status": "pass"},
-                {
-                    "id": "ingress",
-                    "label": "Webhook 路径",
-                    "status": "pass",
-                    "detail": INGEST_PATH,
-                },
+                *(
+                    [
+                        {
+                            "id": "webhook",
+                            "label": "Webhook 地址与令牌",
+                            "status": "pass" if configured else "warn",
+                            "detail": INGEST_PATH,
+                        }
+                    ]
+                    if mode == "webhook"
+                    else []
+                ),
                 *[
                     {
                         "id": source,
@@ -615,7 +619,7 @@ class AppleHealthPlugin(PluginBase):
             ],
         }
         origin = self.ctx.config["public_base_url"]
-        if origin and (hostname := urlsplit(origin).hostname):
+        if mode == "webhook" and origin and (hostname := urlsplit(origin).hostname):
             if self.ctx.host_info and self.ctx.host_info.token_strength != "strong":
                 alerts.append(
                     {"tone": "warn", "text": "对外使用隧道时请配置强宿主访问令牌"}
