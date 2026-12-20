@@ -1,10 +1,10 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-0.9.0-brightgreen)](https://github.com/Browallia/personal-agent)
+[![Neko Host](https://img.shields.io/badge/Neko-0.9.0-brightgreen)](https://github.com/Browallia/neko-agent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
-**[Neko](https://github.com/Browallia/personal-agent) 官方开源插件市场与 0.9.0 插件开发规范仓库。**
+**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 0.9.0 插件开发规范仓库。**
 
 本仓库统一维护官方可独立安装的插件源码、可复现打包归档（`dist/`）、宿主可读发布索引（`registry.json`）以及面向开发者和 AI 编程助手的插件开发标准。
 
@@ -50,7 +50,7 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 
 Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Prompt 直接复制给 **Claude Code、Codex、Cursor** 等 AI 编程助手，替换最上方「我的插件需求」后，即可自动生成符合 **Neko 0.9.0** 规范的完整插件脚手架、用户图文教程与集成测试。
 
-> 建议在已签出本仓库的目录中运行，并将 `PA_HOST` 指向本地 [Neko](https://github.com/Browallia/personal-agent) 源码仓库以便 Agent 直接跑通校验与单测。
+> 建议在已签出本仓库的目录中运行，并将 `PA_HOST` 指向本地 [Neko](https://github.com/Browallia/neko-agent) 源码仓库以便 Agent 直接跑通校验与单测。
 
 ```markdown
 请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 0.9.0 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
@@ -350,7 +350,7 @@ return {
 
 ```bash
 # 指向本地 Neko 宿主仓库
-export PA_HOST=<path-to-personal-agent>
+export PA_HOST=<path-to-neko-agent>
 
 # 代码规范与导入顺序检查
 "$PA_HOST/.venv/bin/ruff" check plugins scripts tests
