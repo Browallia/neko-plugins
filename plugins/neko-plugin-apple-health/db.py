@@ -204,14 +204,6 @@ class Store:
         with self.connect(write=True) as connection:
             return finish(connection)
 
-    def remote_cursor(self, source, item):
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM remote_cursors WHERE source_key=? AND item_key=?",
-                (source, item),
-            ).fetchone()
-            return dict(row) if row else {}
-
     def last_remote_success(self, source):
         with self.connect() as connection:
             row = connection.execute(
@@ -275,21 +267,13 @@ class Store:
             )
 
     def trim_remote(self, source):
-        # Relay IDs can be redelivered through the full KV lifetime. Keep all
-        # live IDs even during bursts, and expire their cursors after eight days.
         with self.connect(write=True, timeout=0.25) as connection:
-            if source.startswith("reverse_bark:"):
-                connection.execute(
-                    "DELETE FROM remote_cursors WHERE source_key=? AND synced_at<?",
-                    (source, (now() - timedelta(days=8)).isoformat()),
-                )
-            else:
-                connection.execute(
-                    """DELETE FROM remote_cursors WHERE rowid IN
-                       (SELECT rowid FROM remote_cursors WHERE source_key=?
-                        ORDER BY synced_at DESC, rowid DESC LIMIT -1 OFFSET 5000)""",
-                    (source,),
-                )
+            connection.execute(
+                """DELETE FROM remote_cursors WHERE rowid IN
+                   (SELECT rowid FROM remote_cursors WHERE source_key=?
+                    ORDER BY synced_at DESC, rowid DESC LIMIT -1 OFFSET 5000)""",
+                (source,),
+            )
 
     def goal(self, action, key, value):
         with self.connect(write=action != "list") as connection:

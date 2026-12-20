@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import http.client
-import json
 import re
 import socket
 import time
@@ -11,13 +10,11 @@ import xml.etree.ElementTree as ET
 from contextlib import suppress
 from dataclasses import dataclass
 from threading import Timer
-from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 from backend.core.public_network import is_public_address
 
 MAX_PAYLOAD = 2 * 1024 * 1024
-MAX_PULL_RESPONSE = 4 * 1024 * 1024
-MESSAGE_ID = re.compile(r"msg:[0-9]{13}:[0-9a-f]{8}\Z")
 DAV = "{DAV:}"
 PROPERTIES = b"""<d:propfind xmlns:d="DAV:"><d:prop>
 <d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/><d:getcontenttype/>
@@ -28,7 +25,7 @@ class PullError(ValueError):
     pass
 
 
-def https_endpoint(value, *, origin=False):
+def https_endpoint(value):
     try:
         url = urlsplit(value)
         path = unquote(url.path, errors="strict")
@@ -42,7 +39,6 @@ def https_endpoint(value, *, origin=False):
             or any(part in {".", ".."} for part in path.split("/"))
             or "//" in path
             or re.search(r"%2f", url.path, re.I)
-            or (origin and url.path not in {"", "/"})
         ):
             raise ValueError
         host = url.hostname.encode("idna").decode("ascii")
@@ -73,9 +69,8 @@ async def public_addresses(host, port):
 
 class SafeOutboundClient:
     async def request(self, method, url, *, headers=None, body=None, limit=MAX_PAYLOAD):
-        # Query strings are constructed by the relay client after validating its base.
+        https_endpoint(url)
         target = urlsplit(url)
-        https_endpoint(target._replace(query="").geturl())
         host, port = target.hostname, target.port or 443
         try:
             async with asyncio.timeout(8):
@@ -132,8 +127,6 @@ class SafeOutboundClient:
         response = timer = None
         try:
             path = target.path or "/"
-            if target.query:
-                path += "?" + target.query
             connection.connect()
             # getresponse() can detach this socket for a Connection: close response.
             sock = connection.sock
@@ -178,88 +171,18 @@ class SafeOutboundClient:
             connection.close()
 
 
-def check_status(status, expected, *, webdav=False):
+def check_status(status, expected):
     if status in expected:
         return
     if status in {401, 403}:
-        raise PullError(
-            "请检查 WebDAV 账号和应用专用密码" if webdav else "请检查中继 PULL_TOKEN"
-        )
+        raise PullError("请检查 WebDAV 账号和应用专用密码")
     if status == 404:
-        raise PullError(
-            "请先创建 WebDAV 同步目录" if webdav else "中继端点不存在，请检查部署和地址"
-        )
+        raise PullError("请先创建 WebDAV 同步目录")
     if status == 429:
         raise PullError("同步服务请求频率受限")
     if status == 412:
         raise PullError("远端文件已变化，下次同步将重新检查")
     raise PullError(f"同步服务返回 HTTP {status}")
-
-
-class ReverseBarkPuller:
-    def __init__(self, client, base, token):
-        self.client = client
-        self.base = https_endpoint(base, origin=True).rstrip("/")
-        self.headers = {"Authorization": f"Bearer {token}"}
-
-    async def request(self, method, path, payload=None):
-        headers = self.headers
-        body = None
-        if payload is not None:
-            body = json.dumps(payload).encode()
-            headers = {**headers, "Content-Type": "application/json"}
-        status, _, raw = await self.client.request(
-            method,
-            self.base + path,
-            headers=headers,
-            body=body,
-            limit=MAX_PULL_RESPONSE,
-        )
-        check_status(status, {200})
-        try:
-            response = json.loads(raw)
-            if isinstance(response, dict) and response.get("ok") is True:
-                return response
-        except (ValueError, RecursionError):
-            pass
-        raise PullError("中继返回了无效响应")
-
-    async def test(self):
-        info = await self.request("GET", "/health")
-        if info.get("service") != "neko-health-relay" or info.get("version") != "1":
-            raise PullError("中继协议版本不兼容")
-
-    async def pull(self, cursor):
-        params = {"limit": 20}
-        if cursor:
-            params["cursor"] = cursor
-        page = await self.request("GET", "/pull?" + urlencode(params))
-        items, more, cursor = (
-            page.get("items"),
-            page.get("has_more"),
-            page.get("cursor", ""),
-        )
-        if (
-            not isinstance(items, list)
-            or len(items) > 20
-            or type(more) is not bool
-            or not isinstance(cursor, str)
-            or len(cursor) > 2048
-            or any(
-                not isinstance(item, dict)
-                or not isinstance(item.get("id"), str)
-                or not MESSAGE_ID.fullmatch(item["id"])
-                for item in items
-            )
-        ):
-            raise PullError("中继返回了无效的消息列表")
-        return items, more, cursor
-
-    async def ack(self, ids):
-        if ids:
-            result = await self.request("POST", "/ack", {"ids": ids})
-            if result.get("deleted") != len(ids):
-                raise PullError("中继未确认删除全部已处理消息")
 
 
 @dataclass(frozen=True)
@@ -294,7 +217,7 @@ class WebDAVPuller:
             body=body,
             limit=limit,
         )
-        check_status(status, expected, webdav=True)
+        check_status(status, expected)
         return response_headers, raw
 
     async def list_files(self):

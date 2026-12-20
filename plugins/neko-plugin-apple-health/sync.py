@@ -9,18 +9,17 @@ from threading import Event
 from .adapters import parse_payload
 from .pullers import MAX_PAYLOAD, PullError
 
-MAX_PULL_PAGES = 5
 MAX_WEBDAV_FILES = 30
 
 
-async def persist(store, source, item, raw, format_name, zone, etag="", modified=""):
+async def persist(store, source, item, raw, zone, etag, modified):
     cancelled = Event()
 
     def write():
         batch = None
-        if raw and len(raw) <= MAX_PAYLOAD and format_name in ("auto", "simple", "hae"):
+        if raw and len(raw) <= MAX_PAYLOAD:
             try:
-                batch = parse_payload(json.loads(raw), format_name, zone)
+                batch = parse_payload(json.loads(raw), "auto", zone)
             except (ValueError, RecursionError, OverflowError):
                 pass
         return store.ingest_remote(
@@ -37,57 +36,6 @@ async def persist(store, source, item, raw, format_name, zone, etag="", modified
         return await asyncio.to_thread(write)
     finally:
         cancelled.set()
-
-
-def relay_payload(item):
-    try:
-        return json.dumps(
-            item.get("payload"),
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    except (ValueError, RecursionError):
-        return b""
-
-
-async def sync_relay(puller, store, source, zone, report):
-    cursor = ""
-    durable = set()
-    failed = set()
-    try:
-        for _ in range(MAX_PULL_PAGES):
-            items, more, next_cursor = await puller.pull(cursor)
-            ids = []
-            for key, item in {item["id"]: item for item in items}.items():
-                if key not in durable:
-                    try:
-                        previous = await asyncio.to_thread(
-                            store.remote_cursor, source, key
-                        )
-                        if not previous:
-                            status = await persist(
-                                store,
-                                source,
-                                key,
-                                relay_payload(item),
-                                item.get("format", "auto"),
-                                zone,
-                            )
-                            report.record(status)
-                    except sqlite3.Error:
-                        failed.add(key)
-                        continue
-                    failed.discard(key)
-                    durable.add(key)
-                ids.append(key)
-            await puller.ack(ids)
-            if not more or next_cursor == cursor:
-                break
-            cursor = next_cursor
-    finally:
-        if failed:
-            report.warn("本地数据库写入失败，未确认该中继消息")
 
 
 async def sync_webdav(puller, store, source, zone, archive, report, position):
@@ -126,7 +74,7 @@ async def sync_webdav(puller, store, source, zone, archive, report, position):
             else:
                 raw = await puller.read(file)
                 status = await persist(
-                    store, source, file.name, raw, "auto", zone, etag, modified
+                    store, source, file.name, raw, zone, etag, modified
                 )
                 report.record(status)
             if archive and status in {"ok", "duplicate"}:

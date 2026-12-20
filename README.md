@@ -15,7 +15,7 @@
 | --- | --- | --- | --- | --- |
 | [`neko-plugin-bark`](plugins/neko-plugin-bark/README.md) | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | Bark iOS 推送，支持待办、复盘、子任务状态、确认卡与安全审批分类提醒 |
 | [`neko-plugin-tunnel`](plugins/neko-plugin-tunnel/README.md) | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（Tailscale Serve / Cloudflare Tunnel），含健康自检与手机扫码 |
-| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.2.0` | `0.7.0` | `webhooks` `tools` `hooks` `ui_slots` | 苹果健康与体能训练本地同步（Reverse-Bark 中继 / 坚果云 WebDAV / 直连 Webhook / 历史归档导入）与只读健康分析 |
+| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.4.0` | `0.8.0` | `webhooks` `tools` `hooks` `ui_slots` | 苹果健康与体能训练本地同步（Health Auto Export 基础版坚果云 WebDAV / 高级版直连推送 / 历史归档导入）与只读健康分析 |
 
 ---
 
@@ -141,14 +141,14 @@ neko-plugins/
       "id": "quick_start",
       "title": "快速开始",
       "path": "docs/quick-start.md",
-      "match_config": { "sync_mode": ["reverse_bark"] }
+      "match_config": { "sync_mode": ["webdav"] }
     }
   ],
   "quick_links": [
     {
       "label": "官方控制台",
       "url": "https://example.com",
-      "match_config": { "sync_mode": ["reverse_bark"] }
+      "match_config": { "sync_mode": ["webdav"] }
     }
   ]
 }

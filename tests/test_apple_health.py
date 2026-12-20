@@ -134,6 +134,38 @@ def hae():
     }
 
 
+@pytest.mark.parametrize(
+    ("label", "kind"),
+    [
+        ("跑步", "running"),
+        ("步行", "walking"),
+        ("骑行", "cycling"),
+        ("游泳", "swimming"),
+        ("传统力量训练", "strength"),
+        ("功能性力量训练", "strength"),
+        ("徒步", "hiking"),
+        ("瑜伽", "yoga"),
+        ("高强度间歇训练", "hiit"),
+    ],
+)
+def test_health_auto_export_localized_workout_types(root, label, kind):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            payload = hae()
+            payload["data"]["workouts"][0]["name"] = label
+            assert (await plugin.handle_webhook(req(payload, "hae")))["ok"]
+            result = await plugin.invoke_tool(
+                "health_list_workouts", {"end_date": "2026-12-18", "workout_type": kind}
+            )
+            assert [row["workout_type"] for row in result["workouts"]] == [kind]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
 def req(payload, format_name="auto", *, raw=False):
     return WebhookRequest(
         "ingest",
@@ -450,7 +482,7 @@ async def host_client(kind):
 
 
 @pytest.mark.parametrize("kind", ["registry", "local"])
-def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind):
+def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind, source_registry):
     assert HOST_VERSION == "0.8.0"
     monkeypatch.setattr(web, "TOKEN", STRONG)
 
@@ -475,7 +507,7 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind):
         manager.set_host(host)
         try:
             async with host_client(kind) as client:
-                source = str(REPO / "registry.json" if kind == "registry" else REPO)
+                source = str(source_registry if kind == "registry" else REPO)
                 installed = await client.post(
                     "/api/plugins/install",
                     headers=HOST_AUTH,
@@ -488,6 +520,11 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                     json={"fingerprint": installed.json()["fingerprint"]},
                 )
                 assert enabled.json()["status"] == "needs_config", enabled.text
+                default_config = enabled.json()
+                assert default_config["config"]["sync_mode"] == "webdav"
+                assert set(default_config["missing"]) == {
+                    "webdav_url", "webdav_username", "webdav_password"
+                }
                 assert (
                     await client.post(INGEST, headers=INGEST_AUTH)
                 ).status_code == 503
@@ -506,6 +543,9 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                 )
                 assert setup.status_code == 200, setup.text
                 assert TOKEN not in setup.text
+                assert setup.json()["status_panel"]["checklist"][0]["label"] == (
+                    "高级版（直连推送）"
+                )
                 assert (
                     await client.post(
                         API + "/actions/save_fitness_goal", headers=HOST_AUTH

@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import json
 import os
 import sys
@@ -43,6 +44,19 @@ def root(tmp_path, monkeypatch):
     monkeypatch.setenv("PORT", "18080")
     storage.init()
     return tmp_path
+
+
+@pytest.fixture(scope="session")
+def source_registry(tmp_path_factory):
+    spec = importlib.util.spec_from_file_location(
+        "build_registry", REPO / "scripts/build_registry.py"
+    )
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    builder.ROOT = tmp_path_factory.mktemp("plugin-registry")
+    builder.DIST = builder.ROOT / "dist"
+    builder.build()
+    return builder.ROOT / "registry.json"
 
 
 async def new_host(root, token=STRONG):

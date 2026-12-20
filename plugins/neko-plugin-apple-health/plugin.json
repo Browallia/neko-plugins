@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.3.0",
-  "description": "本地同步苹果健康与体能训练，支持 Reverse-Bark、坚果云 WebDAV、直连 Webhook 与历史归档。",
+  "version": "0.4.0",
+  "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -55,21 +55,18 @@
       "sync_mode": {
         "type": "string",
         "title": "同步方式",
-        "default": "reverse_bark",
+        "default": "webdav",
         "enum": [
           "webdav",
-          "reverse_bark",
-          "webhook",
-          "dual_pull"
+          "webhook"
         ],
         "x-widget": "segmented",
         "x-enum-labels": {
-          "webdav": "坚果云",
-          "reverse_bark": "Reverse-Bark",
-          "webhook": "直连 Webhook",
-          "dual_pull": "双拉取"
+          "webdav": "基础版（坚果云）",
+          "webhook": "高级版（直连推送）"
         },
-        "x-tier": "primary"
+        "x-tier": "primary",
+        "description": "基础版（¥22 买断）通过两步 iPhone 快捷指令上传至坚果云，由 Neko 定时拉取。高级版通过 Health Auto Export 的 REST API 自动化直接推送至 Neko。"
       },
       "pull_interval_minutes": {
         "type": "integer",
@@ -80,59 +77,10 @@
         "maximum": 1440,
         "x-visible-when": {
           "sync_mode": [
-            "reverse_bark",
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         },
         "x-tier": "advanced"
-      },
-      "relay_base_url": {
-        "type": "string",
-        "title": "Worker 地址",
-        "maxLength": 512,
-        "x-group": "同步配置",
-        "default": "",
-        "x-visible-when": {
-          "sync_mode": [
-            "reverse_bark",
-            "dual_pull"
-          ]
-        },
-        "x-widget": "url",
-        "x-placeholder": "https://neko-health-relay.your-name.workers.dev",
-        "x-tier": "primary",
-        "x-required-when": {
-          "sync_mode": [
-            "reverse_bark",
-            "dual_pull"
-          ]
-        }
-      },
-      "relay_pull_token": {
-        "type": "string",
-        "title": "拉取令牌（PULL_TOKEN）",
-        "maxLength": 128,
-        "pattern": "^[A-Za-z0-9_-]{24,128}$",
-        "not": {
-          "pattern": "[\\r\\n]"
-        },
-        "x-group": "同步配置",
-        "minLength": 24,
-        "x-secret": true,
-        "x-visible-when": {
-          "sync_mode": [
-            "reverse_bark",
-            "dual_pull"
-          ]
-        },
-        "x-tier": "primary",
-        "x-required-when": {
-          "sync_mode": [
-            "reverse_bark",
-            "dual_pull"
-          ]
-        }
       },
       "webdav_url": {
         "type": "string",
@@ -142,8 +90,7 @@
         "default": "",
         "x-visible-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         },
         "x-widget": "url",
@@ -151,8 +98,7 @@
         "x-tier": "primary",
         "x-required-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         }
       },
@@ -165,15 +111,13 @@
         "default": "",
         "x-visible-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         },
         "x-tier": "primary",
         "x-required-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         }
       },
@@ -187,15 +131,13 @@
         "x-secret": true,
         "x-visible-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         },
         "x-tier": "primary",
         "x-required-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         }
       },
@@ -214,8 +156,7 @@
         },
         "x-visible-when": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
+            "webdav"
           ]
         },
         "x-tier": "advanced"
@@ -229,7 +170,12 @@
         "x-widget": "url",
         "x-collapsed": true,
         "description": "填写你自己的 iCloud 快捷指令共享链接。",
-        "x-tier": "advanced"
+        "x-tier": "advanced",
+        "x-visible-when": {
+          "sync_mode": [
+            "webdav"
+          ]
+        }
       },
       "ingest_token": {
         "type": "string",
@@ -513,19 +459,6 @@
           "tier": "secondary"
         },
         {
-          "id": "generate_relay_tokens",
-          "label": "生成一对读写令牌",
-          "style": "secondary",
-          "requires_configured": false,
-          "tier": "primary",
-          "x-visible-when": {
-            "sync_mode": [
-              "reverse_bark",
-              "dual_pull"
-            ]
-          }
-        },
-        {
           "id": "test_pull_connection",
           "label": "测试拉取连接",
           "style": "secondary",
@@ -533,9 +466,7 @@
           "tier": "primary",
           "x-visible-when": {
             "sync_mode": [
-              "webdav",
-              "reverse_bark",
-              "dual_pull"
+              "webdav"
             ]
           }
         },
@@ -547,9 +478,7 @@
           "tier": "primary",
           "x-visible-when": {
             "sync_mode": [
-              "webdav",
-              "reverse_bark",
-              "dual_pull"
+              "webdav"
             ]
           }
         }
@@ -562,39 +491,23 @@
     "topics": [
       {
         "id": "webdav",
-        "title": "坚果云",
+        "title": "基础版（坚果云）",
         "path": "docs/webdav.md",
         "match_config": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
-          ]
-        }
-      },
-      {
-        "id": "reverse_bark",
-        "title": "Reverse-Bark",
-        "path": "docs/reverse-bark.md",
-        "match_config": {
-          "sync_mode": [
-            "reverse_bark"
+            "webdav"
           ]
         }
       },
       {
         "id": "webhook",
-        "title": "直连 Webhook",
+        "title": "高级版（直连推送）",
         "path": "docs/webhook.md",
         "match_config": {
           "sync_mode": [
             "webhook"
           ]
         }
-      },
-      {
-        "id": "shortcuts",
-        "title": "iPhone 快捷指令",
-        "path": "docs/shortcuts.md"
       }
     ],
     "quick_links": [
@@ -603,18 +516,7 @@
         "url": "https://www.jianguoyun.com/",
         "match_config": {
           "sync_mode": [
-            "webdav",
-            "dual_pull"
-          ]
-        }
-      },
-      {
-        "label": "打开 Cloudflare",
-        "url": "https://dash.cloudflare.com/",
-        "match_config": {
-          "sync_mode": [
-            "reverse_bark",
-            "dual_pull"
+            "webdav"
           ]
         }
       }

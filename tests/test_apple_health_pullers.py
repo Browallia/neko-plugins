@@ -2,27 +2,23 @@ import asyncio
 import importlib
 import json
 import socket
-import sqlite3
 import time
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http.client import HTTPException, HTTPMessage, HTTPResponse
 from threading import Event, Thread
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 import pytest
 from conftest import APPLE, enable, new_host
-from test_apple_health import hae, shortcut
+from test_apple_health import shortcut
 
 from backend.plugins.manager import PluginError
 
-RELAY = "https://relay.example"
 WEBDAV = "https://dav.example/dav/Health/"
-PULL_TOKEN = "pull-token-for-tests-only-12345"
 PASSWORD = "app-test-password-1234"
-IDS = [f"msg:1797552000000:{n:08x}" for n in range(4)]
 
 
 class MockOutbound:
@@ -43,92 +39,6 @@ class MockOutbound:
 
 def plugin_module(plugin, name):
     return importlib.import_module(plugin.__module__.rpartition(".")[0] + "." + name)
-
-
-def test_relay_retry_duplicate_poison_and_credential_isolation(root, monkeypatch):
-    async def scenario():
-        host = await new_host(root)
-        try:
-            plugin = await enable(host, APPLE, kind="registry")
-            items = [
-                {"id": IDS[0], "format": "simple", "payload": shortcut()},
-                {"id": IDS[1], "format": "hae", "payload": hae()},
-                {"id": IDS[2], "format": "auto", "payload": None},
-            ]
-            acks = []
-
-            def respond(method, url, request):
-                assert request["headers"]["Authorization"] == f"Bearer {PULL_TOKEN}"
-                path = urlsplit(url).path
-                if path == "/health":
-                    return 200, {
-                        "ok": True,
-                        "version": "1",
-                        "service": "neko-health-relay",
-                    }
-                if path == "/pull":
-                    return 200, {"ok": True, "items": items, "has_more": False}
-                assert method == "POST" and path == "/ack"
-                ids = json.loads(request["body"])["ids"]
-                acks.append(ids)
-                with plugin.store.connect() as db:
-                    durable = {
-                        row[0]
-                        for row in db.execute("SELECT item_key FROM remote_cursors")
-                    }
-                assert set(ids) <= durable
-                return 200, {"ok": True, "deleted": len(ids)}
-
-            plugin.pull_client = MockOutbound(respond)
-            await host.configure(
-                APPLE,
-                {
-                    "relay_base_url": RELAY,
-                    "relay_pull_token": PULL_TOKEN,
-                    "pull_interval_minutes": 0,
-                },
-                [],
-            )
-            result = await host.action(APPLE, "generate_relay_tokens")
-            generated = [item["value"] for item in result["data"]["copy_items"]]
-            assert len(set(generated)) == 2 and all(
-                len(token) >= 43 for token in generated
-            )
-            assert (await host.action(APPLE, "test_pull_connection"))["ok"]
-            write = plugin.store.ingest_remote
-
-            def fail_one(source, item, *args):
-                if item == IDS[1]:
-                    raise sqlite3.OperationalError("private driver detail")
-                return write(source, item, *args)
-
-            monkeypatch.setattr(plugin.store, "ingest_remote", fail_one)
-            result = await host.action(APPLE, "sync_now")
-            assert not result["ok"] and "private driver detail" not in str(result)
-            assert acks == [[IDS[0], IDS[2]]]
-            monkeypatch.setattr(plugin.store, "ingest_remote", write)
-            assert (await host.action(APPLE, "sync_now"))["ok"]
-            assert acks[-1] == IDS[:3]
-            assert (await host.action(APPLE, "sync_now"))["ok"]
-            assert acks[-1] == IDS[:3]
-            with plugin.store.connect() as db:
-                assert [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT status FROM ingest_batches ORDER BY id"
-                    )
-                ] == ["ok", "error", "ok"]
-            panel = host.public(host.get(APPLE))
-            assert "setup_guide" not in panel["status_panel"]
-            assert PULL_TOKEN not in json.dumps(panel)
-            assert all(token not in json.dumps(panel) for token in generated)
-            assert [check["id"] for check in panel["status_panel"]["checklist"]] == [
-                "reverse_bark"
-            ]
-        finally:
-            await host.close()
-
-    asyncio.run(scenario())
 
 
 def dav_response(href, *, etag='"v1"', length=100, collection=False):
@@ -201,6 +111,18 @@ def test_webdav_incremental_and_conditional_archive(root):
             await host.configure(APPLE, {"webdav_post_sync_policy": "archive"}, [])
             etag, steps = '"v2"', 8000
             assert not (await host.action(APPLE, "sync_now"))["ok"]
+            panel = plugin.get_status_panel()
+            assert panel["alerts"][0]["tone"] == "error"
+            assert "连续失败 1" in panel["checklist"][0]["detail"]
+            failed_state = plugin.pull_state["webdav"].copy()
+            assert (await host.action(APPLE, "test_pull_connection"))["ok"]
+            state = plugin.pull_state["webdav"]
+            assert state["last_error"] == state["last_test_error"] == ""
+            assert state["consecutive_failures"] == 0
+            assert state["last_attempt_at"] == failed_state["last_attempt_at"]
+            panel = plugin.get_status_panel()
+            assert panel["alerts"] == []
+            assert "连续失败 0" in panel["checklist"][0]["detail"]
             move_status = 201
             assert (await host.action(APPLE, "sync_now"))["ok"]
             assert [method for method, *_ in client.calls].count("GET") == 2
@@ -240,7 +162,7 @@ def test_outbound_pins_addresses_rejects_redirects_and_unsafe_dav(root, monkeypa
             monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
             client = module.SafeOutboundClient()
             with pytest.raises(module.PullError, match="公网地址"):
-                await client.request("GET", RELAY)
+                await client.request("GET", WEBDAV)
 
             addresses.pop()
             connections = []
@@ -251,10 +173,10 @@ def test_outbound_pins_addresses_rejects_redirects_and_unsafe_dav(root, monkeypa
 
             class HTTPSConnection:
                 def __init__(self, host, port, timeout):
-                    assert host == "relay.example" and port == 443
+                    assert host == "dav.example" and port == 443
 
                 def connect(self):
-                    self.sock = self._create_connection(("relay.example", 443), 2, None)
+                    self.sock = self._create_connection(("dav.example", 443), 2, None)
 
                 def request(self, method, path, body, headers):
                     pass
@@ -268,7 +190,7 @@ def test_outbound_pins_addresses_rejects_redirects_and_unsafe_dav(root, monkeypa
             monkeypatch.setattr(socket, "create_connection", connect)
             monkeypatch.setattr(module.http.client, "HTTPSConnection", HTTPSConnection)
             with pytest.raises(module.PullError, match="重定向"):
-                await client.request("GET", RELAY)
+                await client.request("GET", WEBDAV)
             assert connections == [("1.1.1.1", 443)]
 
             for raw in (
@@ -303,166 +225,26 @@ def test_scheduler_single_flight_and_switch_to_manual(root):
 
             plugin.pull_client = BlockingOutbound()
             await host.configure(
-                APPLE, {"relay_base_url": RELAY, "relay_pull_token": PULL_TOKEN}, []
+                APPLE,
+                {
+                    "webdav_url": WEBDAV,
+                    "webdav_username": "user",
+                    "webdav_password": PASSWORD,
+                },
+                [],
             )
             await asyncio.wait_for(entered.wait(), 1)
             task = plugin.pull_task
             assert not (await host.action(APPLE, "sync_now"))["ok"]
             assert not (await host.action(APPLE, "test_pull_connection"))["ok"]
             panel = await host.configure(
-                APPLE, {"sync_mode": "webdav", "pull_interval_minutes": 0}, []
+                APPLE, {"pull_interval_minutes": 0}, []
             )
             assert task.cancelled() and plugin.pull_task is None
             assert [check["id"] for check in panel["status_panel"]["checklist"]] == [
                 "webdav"
             ]
-            assert set(panel["missing"]) == {
-                "webdav_url",
-                "webdav_username",
-                "webdav_password",
-            }
-        finally:
-            await host.close()
-
-    asyncio.run(scenario())
-
-
-def test_dual_pull_continues_after_one_source_fails(root):
-    async def scenario():
-        host = await new_host(root)
-        try:
-            plugin = await enable(host, APPLE)
-            healthy = False
-
-            def respond(method, url, request):
-                if url.startswith(RELAY):
-                    if not healthy:
-                        return 503, {}
-                    if url.endswith("/health"):
-                        return 200, {
-                            "ok": True,
-                            "version": "1",
-                            "service": "neko-health-relay",
-                        }
-                    if method == "GET":
-                        return 200, {
-                            "ok": True,
-                            "has_more": False,
-                            "items": [
-                                {
-                                    "id": IDS[0],
-                                    "format": "simple",
-                                    "payload": shortcut(steps=8000),
-                                }
-                            ],
-                        }
-                    return 200, {"ok": True, "deleted": 1}
-                if method == "PROPFIND":
-                    return 207, listing(dav_response("a.json"))
-                return 200, shortcut(steps=4000)
-
-            plugin.pull_client = MockOutbound(respond)
-            panel = await host.configure(
-                APPLE,
-                {
-                    "sync_mode": "dual_pull",
-                    "pull_interval_minutes": 0,
-                    "relay_base_url": RELAY,
-                    "relay_pull_token": PULL_TOKEN,
-                    "webdav_url": WEBDAV,
-                    "webdav_username": "user",
-                    "webdav_password": PASSWORD,
-                    "shortcut_install_url": "https://www.icloud.com/shortcuts/"
-                    + "a" * 32,
-                },
-                [],
-            )
-            assert panel["missing"] == []
-            assert "setup_guide" not in panel["status_panel"]
-            assert not (await host.action(APPLE, "sync_now"))["ok"]
-            assert plugin.pull_state["reverse_bark"]["consecutive_failures"] == 1
-            assert plugin.pull_state["webdav"]["last_payload_at"]
-            healthy = True
-            assert (await host.action(APPLE, "test_pull_connection"))["ok"]
-            assert (await host.action(APPLE, "sync_now"))["ok"]
-            assert plugin.pull_state["reverse_bark"]["consecutive_failures"] == 0
-            assert all(
-                check["status"] == "pass"
-                for check in plugin.get_status_panel()["checklist"]
-            )
-        finally:
-            await host.close()
-
-    asyncio.run(scenario())
-
-
-def test_relay_retries_failed_messages_on_later_pages_and_checks_ack(root, monkeypatch):
-    async def scenario():
-        host = await new_host(root)
-        try:
-            plugin = await enable(host, APPLE)
-            sync = plugin_module(plugin, "sync")
-            payload = {"text": "😀" * 524285 + "a"}
-            assert len(sync.relay_payload({"payload": payload})) == sync.MAX_PAYLOAD
-            assert len(
-                sync.relay_payload({"payload": {"text": payload["text"] + "字"}})
-            ) == (sync.MAX_PAYLOAD + 3)
-            pages = []
-            acks = []
-            bad_ack = False
-
-            def respond(method, url, request):
-                if method == "GET":
-                    cursor = parse_qs(urlsplit(url).query).get("cursor", [""])[0]
-                    pages.append(cursor)
-                    keys = IDS[:2] if not cursor else [IDS[0], IDS[0], IDS[1], IDS[2]]
-                    return 200, {
-                        "ok": True,
-                        "has_more": not cursor,
-                        "cursor": "next" if not cursor else "",
-                        "items": [{"id": key, "payload": shortcut()} for key in keys],
-                    }
-                ids = json.loads(request["body"])["ids"]
-                acks.append(ids)
-                with plugin.store.connect() as db:
-                    durable = {
-                        row[0]
-                        for row in db.execute("SELECT item_key FROM remote_cursors")
-                    }
-                assert set(ids) <= durable
-                return 200, {"ok": True, "deleted": len(ids) - bad_ack}
-
-            plugin.pull_client = MockOutbound(respond)
-            await host.configure(
-                APPLE,
-                {
-                    "relay_base_url": RELAY,
-                    "relay_pull_token": PULL_TOKEN,
-                    "pull_interval_minutes": 0,
-                },
-                [],
-            )
-            write = plugin.store.ingest_remote
-            attempts = []
-
-            def fail_once(source, item, *args):
-                attempts.append(item)
-                if attempts == [IDS[0]]:
-                    raise sqlite3.OperationalError("busy")
-                return write(source, item, *args)
-
-            monkeypatch.setattr(plugin.store, "ingest_remote", fail_once)
-            result = await host.action(APPLE, "sync_now")
-            assert result["ok"], result
-            assert pages == ["", "next"]
-            assert acks == [[IDS[1]], IDS[:3]]
-            assert attempts == [IDS[0], IDS[1], IDS[0], IDS[2]]
-
-            bad_ack = True
-            result = await host.action(APPLE, "sync_now")
-            assert not result["ok"]
-            assert "未确认删除全部" in str(result)
-            assert attempts == [IDS[0], IDS[1], IDS[0], IDS[2]]
+            assert not panel["missing"]
         finally:
             await host.close()
 
@@ -589,7 +371,7 @@ def test_outbound_timeouts_shrink_even_when_response_detaches_socket(root, monke
             )
             monkeypatch.setattr(module.http.client, "HTTPSConnection", Connection)
             exchange = module.SafeOutboundClient.exchange
-            args = ("GET", urlsplit(RELAY), 443, [], None, None, 100)
+            args = ("GET", urlsplit(WEBDAV), 443, [], None, None, 100)
             assert exchange(*args, 7) == (200, {}, b"x")
             assert timeouts == [7, 6, 4, 3]
             assert closed == ["response", "connection"]
@@ -662,7 +444,7 @@ def test_outbound_deadline_interrupts_socket_reads(root, monkeypatch, slow_part)
                     with pytest.raises((OSError, HTTPException)):
                         module.SafeOutboundClient.exchange(
                             "GET",
-                            urlsplit(RELAY),
+                            urlsplit(WEBDAV),
                             443,
                             [],
                             None,
@@ -685,15 +467,7 @@ def test_pull_credentials_and_status_snapshot(root):
         host = await new_host(root)
         try:
             plugin = await enable(host, APPLE)
-            package = host.get(APPLE)
-            schema = package.schema["properties"]
-            assert schema["relay_pull_token"]["pattern"] == "^[A-Za-z0-9_-]{24,128}$"
             for field, invalid in {
-                "relay_pull_token": [
-                    "Bearer " + PULL_TOKEN,
-                    PULL_TOKEN + "\n",
-                    " " + PULL_TOKEN,
-                ],
                 "webdav_username": [" \u00a0", "user:name", "user\r\n", "\x85user"],
                 "webdav_password": [
                     PASSWORD + "\r\n",
@@ -726,14 +500,13 @@ def test_pull_credentials_and_status_snapshot(root):
                 try:
                     plugin.ctx.config = config
                     plugin.ctx.secrets = {"webdav_password": password}
-                    assert plugin.pull_ready() == {"webdav": False}
+                    assert not plugin.pull_ready()
                 finally:
                     plugin.ctx.config, plugin.ctx.secrets = original
-            assert plugin.pull_ready() == {"webdav": True}
+            assert plugin.pull_ready()
             plugin.pull_state["webdav"] = {"last_error": "previous"}
             snapshot = (await plugin.invoke_tool("health_sync_status", {}))["pullers"]
             plugin.pull_state["webdav"]["last_error"] = "new"
-            plugin.pull_state["reverse_bark"] = {}
             assert snapshot == {"webdav": {"last_error": "previous"}}
         finally:
             await host.close()
@@ -741,39 +514,57 @@ def test_pull_credentials_and_status_snapshot(root):
     asyncio.run(scenario())
 
 
-def test_trim_remote_keeps_live_relay_ids_and_latest_5000_dav_cursors(root):
+def test_unrecognized_runtime_mode_uses_webdav(root):
     async def scenario():
         host = await new_host(root)
         try:
             plugin = await enable(host, APPLE)
-            now = datetime.now(UTC)
-            relay, dav = "reverse_bark:test", "webdav:test"
+            await host.configure(
+                APPLE,
+                {
+                    "webdav_url": WEBDAV,
+                    "webdav_username": "user",
+                    "webdav_password": PASSWORD,
+                    "pull_interval_minutes": 0,
+                },
+                [],
+            )
+            plugin.ctx.config = dict(plugin.ctx.config) | {"sync_mode": "legacy"}
+            client = MockOutbound(lambda *_: (207, listing()))
+            plugin.pull_client = client
+            assert plugin.sync_mode == "webdav"
+            assert (await host.action(APPLE, "test_pull_connection"))["ok"]
+            assert [(method, url) for method, url, _ in client.calls] == [
+                ("PROPFIND", WEBDAV)
+            ]
+            assert plugin.get_status_panel()["checklist"][0]["id"] == "webdav"
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_trim_remote_keeps_latest_5000_dav_cursors(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            stamp = datetime.now(UTC).isoformat()
+            dav, other = "webdav:test", "webdav:other"
             with plugin.store.connect(write=True) as db:
                 db.executemany(
                     "INSERT INTO remote_cursors VALUES (?, ?, '', '', '', 'ok', 0, ?)",
-                    [
-                        (
-                            relay,
-                            "expired",
-                            (now - timedelta(days=8, minutes=1)).isoformat(),
-                        ),
-                        (
-                            relay,
-                            "live",
-                            (
-                                now - timedelta(days=8) + timedelta(minutes=1)
-                            ).isoformat(),
-                        ),
-                        *((dav, str(index), now.isoformat()) for index in range(5001)),
-                    ],
+                    ((dav, str(index), stamp) for index in range(5001)),
                 )
-            plugin.store.trim_remote(relay)
-            assert set(plugin.store.remote_cursors(relay)) == {"live"}
-            assert len(plugin.store.remote_cursors(dav)) == 5001
+                db.execute(
+                    "INSERT INTO remote_cursors VALUES (?, ?, '', '', '', 'ok', 0, ?)",
+                    (other, "keep", stamp),
+                )
             plugin.store.trim_remote(dav)
             assert set(plugin.store.remote_cursors(dav)) == {
                 str(index) for index in range(1, 5001)
             }
+            assert set(plugin.store.remote_cursors(other)) == {"keep"}
         finally:
             await host.close()
 

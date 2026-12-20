@@ -12,14 +12,14 @@ from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest
 
 
-def test_registry_integrity_and_reproducibility():
+def test_registry_integrity_and_reproducibility(source_registry):
     assert HOST_VERSION in {"0.6.0", "0.7.0", "0.8.0"}
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
-    raw = (REPO / "registry.json").read_bytes()
+    raw = source_registry.read_bytes()
     entries = installer.registry_entries(raw)
     assert set(entries) == {BARK, TUNNEL, APPLE}
     for key, item in entries.items():
@@ -29,7 +29,7 @@ def test_registry_integrity_and_reproducibility():
             if key == APPLE and HOST_VERSION != "0.8.0"
             else load_manifest(package)
         )
-        data = (REPO / item["download_url"]).read_bytes()
+        data = (source_registry.parent / item["download_url"]).read_bytes()
         assert builder.build_archive(package) == data
         assert manifest["version"] == item["latest_version"]
         if key == BARK:
@@ -44,6 +44,16 @@ def test_registry_integrity_and_reproducibility():
         assert installer.pick_package(installer.archive_files(data), key)[
             1
         ] == installer.package_files(package)
+
+
+def test_published_registry_references_valid_archives():
+    entries = installer.registry_entries((REPO / "registry.json").read_bytes())
+    assert set(entries) == {BARK, TUNNEL, APPLE}
+    for key, item in entries.items():
+        data = (REPO / item["download_url"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == item["sha256"]
+        _, files = installer.pick_package(installer.archive_files(data), key)
+        assert json.loads(files["plugin.json"])["version"] == item["latest_version"]
 
 
 def test_registry_rejects_duplicate_entries():
@@ -258,14 +268,15 @@ def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root):
     asyncio.run(scenario())
 
 
-def test_apple_health_tutorial_assets_and_worker_are_packaged():
+def test_apple_health_tutorial_assets_are_packaged(source_registry):
     import re
     from pathlib import PurePosixPath
 
     from backend.plugins.manifest import markdown_path
 
-    entries = installer.registry_entries((REPO / "registry.json").read_bytes())
-    archive = (REPO / entries[APPLE]["download_url"]).read_bytes()
+    entries = installer.registry_entries(source_registry.read_bytes())
+    assert entries[APPLE]["latest_version"] == "0.4.0"
+    archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
     docs = manifest["docs"]
@@ -273,9 +284,7 @@ def test_apple_health_tutorial_assets_and_worker_are_packaged():
     assert paths == {
         "docs/index.md",
         "docs/webdav.md",
-        "docs/reverse-bark.md",
         "docs/webhook.md",
-        "docs/shortcuts.md",
     }
     assert all(markdown_path(path) and path in files for path in paths)
     assets = {
@@ -286,11 +295,8 @@ def test_apple_health_tutorial_assets_and_worker_are_packaged():
     expected_assets = {
         f"docs/assets/{name}.webp"
         for name in (
-            "sync-modes-overview",
             "webdav-form-mapping",
-            "reverse-bark-token-flow",
             "webhook-tunnel-flow",
-            "shortcut-blocks-diagram",
             "neko-sync-verify-card",
         )
     }
@@ -301,8 +307,4 @@ def test_apple_health_tutorial_assets_and_worker_are_packaged():
     assert packaged_images == expected_assets
     assert all(asset in files for asset in assets)
     assert "docs/assets/README.md" in files
-    for filename in ("worker.js", "wrangler.toml", "README.md"):
-        assert f"templates/reverse-bark-worker/{filename}" in files
-    reverse_bark_doc = files["docs/reverse-bark.md"].decode()
-    assert "templates/reverse-bark-worker/" in reverse_bark_doc
-    assert "export default {" not in reverse_bark_doc
+    assert not any(name.startswith("templates/") for name in files)

@@ -21,19 +21,11 @@ from . import analytics
 from .adapters import InputError, parse_payload, timezone_of
 from .apple_export import import_history
 from .db import Store
-from .pullers import (
-    PullError,
-    ReverseBarkPuller,
-    SafeOutboundClient,
-    WebDAVPuller,
-    https_endpoint,
-)
-from .sync import sync_relay, sync_webdav
+from .pullers import PullError, SafeOutboundClient, WebDAVPuller, https_endpoint
+from .sync import sync_webdav
 
-LABELS = {
-    "reverse_bark": "Reverse-Bark 中继",
-    "webdav": "坚果云 WebDAV",
-}
+WEBDAV_LABEL = "基础版（坚果云）"
+WEBHOOK_LABEL = "高级版（直连推送）"
 INGEST_PATH = "/api/plugins/neko-plugin-apple-health/webhooks/ingest"
 REPORTS = {
     "health_get_summary": analytics.summary,
@@ -64,14 +56,6 @@ def valid_origin(value):
     raise InputError("Webhook 公网地址须为 HTTPS 源地址")
 
 
-SOURCES = {
-    "reverse_bark": ("reverse_bark",),
-    "webdav": ("webdav",),
-    "dual_pull": ("reverse_bark", "webdav"),
-    "webhook": (),
-}
-
-RELAY_TOKEN = re.compile(r"[A-Za-z0-9_-]{24,128}")
 WEBDAV_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -109,9 +93,9 @@ class AppleHealthPlugin(PluginBase):
     def validate_config(self, config):
         timezone_of(config["timezone"])
         valid_origin(config["public_base_url"])
-        for name in ("relay_base_url", "webdav_url", "shortcut_install_url"):
+        for name in ("webdav_url", "shortcut_install_url"):
             if config.get(name):
-                https_endpoint(config[name], origin=name == "relay_base_url")
+                https_endpoint(config[name])
         if config.get("shortcut_install_url"):
             url = urlsplit(config["shortcut_install_url"])
             if (
@@ -178,58 +162,47 @@ class AppleHealthPlugin(PluginBase):
         if old["timezone"] != new["timezone"]:
             await self.refresh_today()
 
-    def pull_ready(self):
-        config, values = self.ctx.config, self.ctx.secrets
-        result = {}
-        for source in SOURCES[config["sync_mode"]]:
-            if source == "reverse_bark":
-                result[source] = bool(
-                    config["relay_base_url"]
-                    and RELAY_TOKEN.fullmatch(values.get("relay_pull_token", ""))
-                )
-            else:
-                username = config["webdav_username"]
-                password = values.get("webdav_password", "")
-                try:
-                    validate_webdav_credentials(username, password)
-                except InputError:
-                    result[source] = False
-                    continue
-                result[source] = bool(
-                    config["webdav_url"] and username and len(password) >= 8
-                )
-        return result
+    @property
+    def sync_mode(self):
+        return "webhook" if self.ctx.config.get("sync_mode") == "webhook" else "webdav"
 
-    def make_puller(self, source):
-        config, values = self.ctx.config, self.ctx.secrets
-        if source == "reverse_bark":
-            return ReverseBarkPuller(
-                self.pull_client, config["relay_base_url"], values["relay_pull_token"]
-            )
+    def pull_ready(self):
+        if self.sync_mode != "webdav":
+            return False
+        config = self.ctx.config
+        username = config["webdav_username"]
+        password = self.ctx.secrets.get("webdav_password", "")
+        try:
+            validate_webdav_credentials(username, password)
+        except InputError:
+            return False
+        return bool(config["webdav_url"] and username and len(password) >= 8)
+
+    def make_puller(self):
+        config = self.ctx.config
         return WebDAVPuller(
             self.pull_client,
             config["webdav_url"],
             config["webdav_username"],
-            values["webdav_password"],
+            self.ctx.secrets["webdav_password"],
         )
 
-    def source_key(self, source, base):
-        username = self.ctx.config["webdav_username"] if source == "webdav" else ""
+    def source_key(self, base):
+        username = self.ctx.config["webdav_username"]
         digest = hashlib.sha256(f"{base}\0{username}".encode()).hexdigest()
-        return f"{source}:{digest}"
+        return f"webdav:{digest}"
 
     async def restore_pull_state(self):
-        for source, ready in self.pull_ready().items():
-            if ready:
-                puller = self.make_puller(source)
-                latest = await asyncio.to_thread(
-                    self.store.last_remote_success, self.source_key(source, puller.base)
-                )
-                if latest:
-                    self.pull_state[source] = {"last_payload_at": latest}
+        if self.pull_ready():
+            puller = self.make_puller()
+            latest = await asyncio.to_thread(
+                self.store.last_remote_success, self.source_key(puller.base)
+            )
+            if latest:
+                self.pull_state["webdav"] = {"last_payload_at": latest}
 
     def start_pull_task(self):
-        if self.ctx.config["pull_interval_minutes"] and any(self.pull_ready().values()):
+        if self.ctx.config["pull_interval_minutes"] and self.pull_ready():
             self.pull_task = asyncio.create_task(self.pull_loop())
 
     async def pull_loop(self):
@@ -238,19 +211,14 @@ class AppleHealthPlugin(PluginBase):
             await self.run_pull()
             while True:
                 self.pull_reschedule.clear()
-                failures = max(
-                    (
-                        state.get("consecutive_failures", 0)
-                        for state in self.pull_state.values()
-                    ),
-                    default=0,
-                )
+                state = self.pull_state.setdefault("webdav", {})
+                failures = state.get("consecutive_failures", 0)
                 backoff = 60 * 2 ** min(failures - 1, 6) if failures else 0
                 delay = min(max(interval, 3600), max(interval, backoff))
                 delay *= random.uniform(0.9, 1.1)
-                next_run = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                for state in self.pull_state.values():
-                    state["next_run_at"] = next_run
+                state["next_run_at"] = (
+                    datetime.now(UTC) + timedelta(seconds=delay)
+                ).isoformat()
                 self.ctx.notify_state_changed()
                 try:
                     await asyncio.wait_for(self.pull_reschedule.wait(), delay)
@@ -262,86 +230,62 @@ class AppleHealthPlugin(PluginBase):
             return ActionResult(False, error="已有拉取或连接测试正在运行")
         async with self.pull_lock:
             generation = self.pull_generation
-            ready = self.pull_ready()
-            if not any(ready.values()):
-                return ActionResult(False, error="请先保存所选同步源的地址和凭证")
+            if not self.pull_ready():
+                return ActionResult(False, error="请先保存坚果云目录地址和凭证")
             zone = self.zone
             archive = self.ctx.config["webdav_post_sync_policy"] == "archive"
-            errors = []
-            imported = rejected = 0
-            for source, configured in ready.items():
-                if not configured:
-                    if test or manual:
-                        errors.append(f"{LABELS[source]}配置尚未完成")
-                    continue
-                state = self.pull_state.setdefault(source, {})
-                stamp = datetime.now(UTC).isoformat()
-                if generation != self.pull_generation:
-                    return ActionResult(False, error="同步配置已更改，请重试")
-                report = PullReport()
-                try:
-                    puller = self.make_puller(source)
-                    namespace = self.source_key(source, puller.base)
-                    async with asyncio.timeout(12 if manual or test else 120):
-                        if test:
-                            await puller.test()
-                        elif source == "reverse_bark":
-                            await sync_relay(
-                                puller, self.store, namespace, zone, report
-                            )
-                        else:
-                            await sync_webdav(
-                                puller,
-                                self.store,
-                                namespace,
-                                zone,
-                                archive,
-                                report,
-                                self.webdav_position,
-                            )
-                        if (
-                            not test
-                            and not report.errors
-                            and (
-                                report.imported or report.duplicates or report.rejected
-                            )
+            state = self.pull_state.setdefault("webdav", {})
+            stamp = datetime.now(UTC).isoformat()
+            report = PullReport()
+            try:
+                puller = self.make_puller()
+                async with asyncio.timeout(12 if manual or test else 120):
+                    if test:
+                        await puller.test()
+                    else:
+                        namespace = self.source_key(puller.base)
+                        await sync_webdav(
+                            puller,
+                            self.store,
+                            namespace,
+                            zone,
+                            archive,
+                            report,
+                            self.webdav_position,
+                        )
+                        if not report.errors and (
+                            report.imported or report.duplicates or report.rejected
                         ):
                             await asyncio.to_thread(self.store.trim_remote, namespace)
-                except PullError as exc:
-                    report.warn(str(exc))
-                except TimeoutError:
-                    report.warn("本轮同步超时，后续拉取将继续处理")
-                except sqlite3.Error:
-                    report.warn("本地同步状态写入失败，请重试")
-                if self.stopping or generation != self.pull_generation:
-                    return ActionResult(False, error="同步配置已更改，请重试")
-                error = "；".join(report.errors)
-                if test:
-                    state.update(last_test_at=stamp, last_test_error=error)
-                else:
-                    if source == "webdav" and report.position:
-                        self.webdav_position = report.position
-                    state.update(
-                        last_attempt_at=stamp,
-                        last_error=error,
-                        consecutive_failures=(
-                            0 if manual else state.get("consecutive_failures", 0)
-                        )
-                        + 1
-                        if error
-                        else 0,
-                        items_pulled_last_run=report.imported,
-                        rejected_last_run=report.rejected,
-                    )
-                    if not error:
-                        state["last_success_at"] = stamp
-                    if report.imported or report.duplicates:
-                        state["last_payload_at"] = stamp
-                if error:
-                    errors.append(f"{LABELS[source]}：{error}")
-                imported += report.imported
-                rejected += report.rejected
-            if not test:
+            except PullError as exc:
+                report.warn(str(exc))
+            except TimeoutError:
+                report.warn("本轮同步超时，后续拉取将继续处理")
+            except sqlite3.Error:
+                report.warn("本地同步状态写入失败，请重试")
+            if self.stopping or generation != self.pull_generation:
+                return ActionResult(False, error="同步配置已更改，请重试")
+            error = "；".join(report.errors)
+            errors = [f"{WEBDAV_LABEL}：{error}"] if error else []
+            if test:
+                state.update(last_test_at=stamp, last_test_error=error)
+                if not error:
+                    state.update(last_error="", consecutive_failures=0)
+            else:
+                if report.position:
+                    self.webdav_position = report.position
+                failures = 0 if manual else state.get("consecutive_failures", 0)
+                state.update(
+                    last_attempt_at=stamp,
+                    last_error=error,
+                    consecutive_failures=failures + 1 if error else 0,
+                    items_pulled_last_run=report.imported,
+                    rejected_last_run=report.rejected,
+                )
+                if not error:
+                    state["last_success_at"] = stamp
+                if report.imported or report.duplicates:
+                    state["last_payload_at"] = stamp
                 try:
                     await self.refresh_today()
                 except sqlite3.Error:
@@ -350,7 +294,7 @@ class AppleHealthPlugin(PluginBase):
             message = (
                 "拉取连接测试通过"
                 if test
-                else f"本轮拉取完成，新增 {imported} 批，格式无效 {rejected} 批"
+                else f"本轮拉取完成，新增 {report.imported} 批，格式无效 {report.rejected} 批"
             )
             return ActionResult(not errors, message, "；".join(errors))
 
@@ -362,19 +306,6 @@ class AppleHealthPlugin(PluginBase):
         if result.message:
             self.pull_reschedule.set()
         return result
-
-    async def generate_relay_tokens(self):
-        push, pull = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        return ActionResult(
-            True,
-            "请复制并保存这对令牌。手机使用 PUSH_TOKEN，PA 的拉取配置使用 PULL_TOKEN。",
-            data={
-                "copy_items": [
-                    {"label": "PUSH_TOKEN", "value": push},
-                    {"label": "PULL_TOKEN", "value": pull},
-                ]
-            },
-        )
 
     async def refresh_today(self):
         def read_status(today):
@@ -530,16 +461,13 @@ class AppleHealthPlugin(PluginBase):
 
     def get_status_panel(self):
         latest = self.last_success
-        token_set = len(self.ctx.secrets.get("ingest_token", "")) >= 24
-        mode = self.ctx.config["sync_mode"]
-        ready = (
-            self.pull_ready()
-            if mode != "webhook"
-            else {
-                "webhook": token_set and bool(self.ctx.config["public_base_url"]),
-            }
+        mode = self.sync_mode
+        origin = self.ctx.config["public_base_url"]
+        configured = (
+            len(self.ctx.secrets.get("ingest_token", "")) >= 24 and bool(origin)
+            if mode == "webhook"
+            else self.pull_ready()
         )
-        configured = all(ready.values())
         stale = self.store.is_stale(latest)
         badge = (
             "待配置同步源"
@@ -549,15 +477,15 @@ class AppleHealthPlugin(PluginBase):
             else ("同步超过 48 小时" if stale else "已同步")
         )
         alerts = []
-        for source in SOURCES[mode]:
-            state = self.pull_state.get(source, {})
+        state = self.pull_state.get("webdav", {})
+        if mode == "webdav":
             if error := state.get("last_error") or state.get("last_test_error"):
-                alerts.append({"tone": "error", "text": f"{LABELS[source]}：{error}"})
+                alerts.append({"tone": "error", "text": f"{WEBDAV_LABEL}：{error}"})
             if rejected := state.get("rejected_last_run"):
                 alerts.append(
                     {
                         "tone": "warn",
-                        "text": f"{LABELS[source]}：发现 {rejected} 批无效健康数据",
+                        "text": f"{WEBDAV_LABEL}：发现 {rejected} 批无效健康数据",
                     }
                 )
         if self.import_state:
@@ -589,36 +517,22 @@ class AppleHealthPlugin(PluginBase):
             ),
             "alerts": alerts,
             "checklist": [
-                *(
-                    [
-                        {
-                            "id": "webhook",
-                            "label": "Webhook 地址与令牌",
-                            "status": "pass" if configured else "warn",
-                            "detail": INGEST_PATH,
-                        }
-                    ]
-                    if mode == "webhook"
-                    else []
-                ),
-                *[
-                    {
-                        "id": source,
-                        "label": LABELS[source],
-                        "status": "pass" if configured else "warn",
-                        "detail": (
+                {
+                    "id": mode,
+                    "label": WEBHOOK_LABEL if mode == "webhook" else WEBDAV_LABEL,
+                    "status": "pass" if configured else "warn",
+                    "detail": (
+                        INGEST_PATH
+                        if mode == "webhook"
+                        else (
                             f"连接 {state.get('last_test_at', '待测试')} · "
                             f"最近拉取 {state.get('last_attempt_at', '待拉取')} · "
                             f"连续失败 {state.get('consecutive_failures', 0)}"
-                        ),
-                    }
-                    for source, configured in ready.items()
-                    if source != "webhook"
-                    for state in [self.pull_state.get(source, {})]
-                ],
+                        )
+                    ),
+                }
             ],
         }
-        origin = self.ctx.config["public_base_url"]
         if mode == "webhook" and origin and (hostname := urlsplit(origin).hostname):
             if self.ctx.host_info and self.ctx.host_info.token_strength != "strong":
                 alerts.append(
