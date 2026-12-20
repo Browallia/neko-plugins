@@ -19,6 +19,7 @@ from conftest import APPLE, REPO, STRONG, enable, new_host
 
 from backend import app as web
 from backend.api.plugins import INTERNAL_PLUGIN_PATH
+from backend.core import events
 from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION
 from backend.plugins.sdk import WebhookRequest
@@ -190,6 +191,7 @@ def test_adapters_merge_units_priority_concurrency_and_schema(root):
                     "sleep_sessions",
                     "fitness_goals",
                     "ingest_batches",
+                    "remote_cursors",
                 }
                 assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
                 assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
@@ -452,6 +454,21 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
     assert HOST_VERSION == "0.7.0"
     monkeypatch.setattr(web, "TOKEN", STRONG)
 
+    broker = get_approval_broker()
+    publish = events.publish
+    approved = []
+
+    def approve_health_tools(event_type, key=None, data=None):
+        publish(event_type, key, data)
+        if event_type == "approval_required":
+            name = data["approval"]["tool_name"]
+            assert name.startswith(PREFIX) and name.removeprefix(PREFIX) in TOOLS
+            approved.append(name)
+            broker.resolve(key, "once")
+
+    # A local plugin with outbound permission is escalated by the host.
+    monkeypatch.setattr(events, "publish", approve_health_tools)
+
     async def scenario():
         host = await new_host(root)
         previous = manager.host()
@@ -632,6 +649,7 @@ def test_host_070_install_ingest_and_agent_bridge(root, monkeypatch, kind):
                     if limited.status_code == 429:
                         break
                 assert limited.status_code == 429 and "Retry-After" in limited.headers
+                assert approved
                 assert (
                     await client.post(API + "/disable", headers=HOST_AUTH)
                 ).status_code == 200
@@ -933,7 +951,13 @@ def test_import_write_lock_is_retryable_without_host_failures(root, monkeypatch)
             path = root / "export.xml"
             path.write_bytes(XML)
             await host.configure(
-                APPLE, {"import_path": str(path), "ingest_token": TOKEN}, []
+                APPLE,
+                {
+                    "import_path": str(path),
+                    "ingest_token": TOKEN,
+                    "sync_mode": "webhook",
+                },
+                [],
             )
             export = importlib.import_module(
                 plugin.__module__.rpartition(".")[0] + ".apple_export"

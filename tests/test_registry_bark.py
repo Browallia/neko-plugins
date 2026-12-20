@@ -32,6 +32,14 @@ def test_registry_integrity_and_reproducibility():
         data = (REPO / item["download_url"]).read_bytes()
         assert builder.build_archive(package) == data
         assert manifest["version"] == item["latest_version"]
+        if key == BARK:
+            fields = manifest["config_schema"]["properties"].values()
+            assert {
+                field["x-group"] for field in fields if field.get("x-collapsed")
+            } == {
+                "通知样式",
+                "免打扰与触发规则",
+            }
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         assert installer.pick_package(installer.archive_files(data), key)[
             1
