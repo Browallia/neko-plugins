@@ -7,11 +7,11 @@
       "description": "本地同步苹果健康与体能训练，支持 Reverse-Bark、坚果云 WebDAV、直连 Webhook 与历史归档。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.2.0",
-      "min_pa_version": "0.7.0",
+      "latest_version": "0.3.0",
+      "min_pa_version": "0.8.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-apple-health-0.2.0.tar.gz",
-      "sha256": "ffb9e9f48728aff4d2870f67a61c07afeff724f56d742388877f51b01af2b9dd"
+      "download_url": "dist/neko-plugin-apple-health-0.3.0.tar.gz",
+      "sha256": "0eb181283687196147c6a3c58e7230e9c36f35d0fd1343f593e01b9b427ffe28"
     },
     {
       "id": "neko-plugin-bark",

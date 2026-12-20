@@ -119,10 +119,12 @@ def test_relay_retry_duplicate_poison_and_credential_isolation(root, monkeypatch
                     )
                 ] == ["ok", "error", "ok"]
             panel = host.public(host.get(APPLE))
-            assert len(panel["status_panel"]["setup_guide"]["steps"]) == 4
+            assert "setup_guide" not in panel["status_panel"]
             assert PULL_TOKEN not in json.dumps(panel)
             assert all(token not in json.dumps(panel) for token in generated)
-            assert "https://relay.example/push" in json.dumps(panel)
+            assert [check["id"] for check in panel["status_panel"]["checklist"]] == [
+                "reverse_bark"
+            ]
         finally:
             await host.close()
 
@@ -311,7 +313,14 @@ def test_scheduler_single_flight_and_switch_to_manual(root):
                 APPLE, {"sync_mode": "webdav", "pull_interval_minutes": 0}, []
             )
             assert task.cancelled() and plugin.pull_task is None
-            assert "坚果云 WebDAV" in panel["status_panel"]["setup_guide"]["title"]
+            assert [check["id"] for check in panel["status_panel"]["checklist"]] == [
+                "webdav"
+            ]
+            assert set(panel["missing"]) == {
+                "webdav_url",
+                "webdav_username",
+                "webdav_password",
+            }
         finally:
             await host.close()
 
@@ -368,10 +377,8 @@ def test_dual_pull_continues_after_one_source_fails(root):
                 },
                 [],
             )
-            guide = panel["status_panel"]["setup_guide"]
-            assert guide["steps"][2]["links"][0]["url"].startswith(
-                "https://www.icloud.com/"
-            )
+            assert panel["missing"] == []
+            assert "setup_guide" not in panel["status_panel"]
             assert not (await host.action(APPLE, "sync_now"))["ok"]
             assert plugin.pull_state["reverse_bark"]["consecutive_failures"] == 1
             assert plugin.pull_state["webdav"]["last_payload_at"]
@@ -379,9 +386,10 @@ def test_dual_pull_continues_after_one_source_fails(root):
             assert (await host.action(APPLE, "test_pull_connection"))["ok"]
             assert (await host.action(APPLE, "sync_now"))["ok"]
             assert plugin.pull_state["reverse_bark"]["consecutive_failures"] == 0
-            guide = plugin.get_status_panel()["setup_guide"]
-            assert all(step["status"] == "done" for step in guide["steps"])
-            assert guide["collapsed_when_ready"]
+            assert all(
+                check["status"] == "pass"
+                for check in plugin.get_status_panel()["checklist"]
+            )
         finally:
             await host.close()
 
