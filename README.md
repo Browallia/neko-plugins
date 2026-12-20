@@ -2,7 +2,7 @@
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
 [![Neko Host](https://img.shields.io/badge/Neko-0.9.0-brightgreen)](https://github.com/Browallia/personal-agent)
-[![License: MIT](https://img.shields.io/badge/license-MIT-informational)](#官方插件清单)
+[![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
 **[Neko](https://github.com/Browallia/personal-agent) 官方开源插件市场与 0.9.0 插件开发规范仓库。**
 
@@ -385,3 +385,7 @@ Neko 运行的是安装时复制到宿主目录的独立快照，仅修改工作
 - [ ] 如含 `views`，首选 `declarative` 6 种组件；`sandbox_html` 满足严格离线零外链、无禁用标签、`--neko-*` 主题变量、≤ 256 KiB 且提供 `fallback_markdown`；
 - [ ] 如含 `briefing`，只读本地快读不阻塞外网同步，并已覆盖有数据、空数据、历史日期与周报边界测试；
 - [ ] 已运行 `python3 scripts/build_registry.py` 同步更新 `dist/` 与 `registry.json`，并通过 `ruff` 与 `pytest`。
+
+## 许可证
+
+本仓库采用 [MIT 协议](LICENSE)。
