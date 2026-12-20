@@ -8,10 +8,10 @@
 
 本仓库统一维护官方可独立安装的插件源码、可复现打包归档（`dist/`）、宿主可读发布索引（`registry.json`）以及面向开发者和 AI 编程助手的插件开发标准。
 
-Neko 插件平台采用**零领域硬编码**设计，除工具、渠道、事件 Hook、Webhook 与受管后台服务外，自 **0.9.0** 起原生开放三类高阶能力：
+Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事件 Hook、Webhook 与受管后台服务外，自 **0.9.0** 起新增三类能力：
 
-- **内置方法论 Skill（`bundled_skills`）**：随插件热加载专业领域分析流程，卸载自动回收；
-- **双模式可视化看板（`views`）**：支持原生 6 种声明式积木与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报下钻抽屉、快捷入口与配置页预览；
+- **插件自带 Skill（`bundled_skills`）**：随插件热加载领域提示词与分析流程，卸载时自动移除；
+- **双模式可视化看板（`views`）**：支持原生 6 种声明式组件与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报详情抽屉、快捷入口与配置页预览；
 - **周期简报与历史回看（`briefing`）**：接入宿主统一每日简报、每周报告与任意历史日期回看。
 
 无论你想接入**苹果健康、股票/投资持仓、个人记账、阅读笔记、通知推送、内网穿透还是服务器监控**，都可以按同一套契约快速构建并分发插件。
@@ -40,7 +40,7 @@ Neko 插件平台采用**零领域硬编码**设计，除工具、渠道、事�
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
-| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），内置日常/周度健康教练 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
+| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
 
@@ -53,7 +53,7 @@ Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Pr
 > 建议在已签出本仓库的目录中运行，并将 `PA_HOST` 指向本地 [Neko](https://github.com/Browallia/personal-agent) 源码仓库以便 Agent 直接跑通校验与单测。
 
 ```markdown
-请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 0.9.0 插件开发规范」，为我新建一个生产级 Neko 插件。
+请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 0.9.0 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
 
 ### 我的插件需求
 - 插件 ID：neko-plugin-<你的领域短名，如 portfolio / ledger / reading>
@@ -64,19 +64,19 @@ Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Pr
 1. **目录与清单（`plugins/<plugin-id>/`）**：
    - 生成 `plugin.json`（`schema_version: "1.0"`, `min_pa_version: "0.9.0"`）、`plugin.py`（继承 `backend.plugins.sdk.PluginBase`）、`LICENSE`（MIT）和开发者向 `README.md`。
    - 遵循最小权限原则：按需声明 `secrets:own`、`storage:own`、`network:outbound:<host>` 等权限；所有工具均为 `"exposure": "secondary"`，全名 `plugin__<plugin-id>__<tool-name>` ≤ 64 字符，只读查询优先标 `L0`。
-2. **极简配置页 UX**：
+2. **简洁配置页**：
    - 默认展开区只放主路径必填字段，低频项放入 `"x-tier": "advanced"` 或 `"x-collapsed": true`；多模式场景用 `x-visible-when` / `x-required-when` 动态显隐；动作按钮分 `primary` / `secondary`，禁止把长教程或大段代码塞进表单描述。
 3. **文档严格分离（用户向 `docs/` vs 开发者向 `README.md`）**：
    - 在 `docs/` 下编写面向普通用户的最短上手教程（每步 ≤ 3 行，按模式分 `topics` 与 `match_config`），并在 `plugin.json` 中声明 `docs`。
    - 严禁生成或引用占位截图；图片未就绪时先留纯文字清晰步骤。
-4. **内置方法论 Skill（`bundled_skills`）**：
-   - 在 `skills/` 下提供 1–2 个方法论 `.md`（单文件 ≤ 16 KiB），做到确定性计算由 `tools` 输出、Skill 只做编排/缺数据降级/异常交叉验证/免责声明。
+4. **插件自带 Skill（`bundled_skills`）**：
+   - 在 `skills/` 下提供 1–2 个 Skill 文件（领域提示词与分析流程，`.md`，单文件 ≤ 16 KiB），做到确定性计算由 `tools` 输出、Skill 只负责工具编排、缺数据降级、异常交叉验证与免责声明。
 5. **双模式看板（`views`）与按项实时渲染**：
-   - 优先实现至少 1 个 `mode: "declarative"` 主看板（复用 6 种标准积木，开启 `quick_entry` 与 `default_live_render: true`）；如需高级定制图表再增加 `sandbox_html` 视图（严格离线零外链、无禁用标签、全量使用 `--neko-*` CSS 变量、≤ 256 KiB、提供 `fallback_markdown`）。
+   - 优先实现至少 1 个 `mode: "declarative"` 主看板（复用 6 种标准组件，开启 `quick_entry` 与 `default_live_render: true`）；如需自定义复杂图表再增加 `sandbox_html` 视图（严格离线零外链、无禁用标签、全部使用 `--neko-*` CSS 变量、≤ 256 KiB、提供 `fallback_markdown`）。
    - 核心分析工具返回结构化数据时附带 `_ui_view` 引用，不把 HTML 写入普通数据字段。
 6. **每日/每周简报与历史回看（`briefing`）**：
-   - 实现 `build_briefing_section`，支持 `daily` / `weekly` 及 `supports_history: true`，只读本地存储（≤ 3 秒），有数据、空数据与历史日期均优雅降级，并附 `detail_view` 与 `ask_prompt`。
-7. **验证与打包闭环**：
+   - 实现 `build_briefing_section`，支持 `daily` / `weekly` 及 `supports_history: true`，只读本地存储（≤ 3 秒），妥善处理有数据、空数据与历史日期场景，并附 `detail_view` 与 `ask_prompt`。
+7. **验证与打包流程**：
    - 在 `tests/` 下编写集成测试，覆盖清单校验、核心工具、`views` 渲染、`briefing`（有数据 / 空数据 / 历史日期边界）与配置校验；
    - 运行 `python3 scripts/build_registry.py` 更新 `dist/` 与 `registry.json`；
    - 运行 `ruff check plugins scripts tests` 与 `pytest -q` 直至全部通过，并汇报改动文件与验证结果。
@@ -94,8 +94,8 @@ neko-plugins/
 │       ├── plugin.py           # 入口模块（继承 backend.plugins.sdk.PluginBase）
 │       ├── LICENSE             # 独立许可证
 │       ├── README.md           # 开发者向文档（架构、契约、联调、二次开发）
-│       ├── skills/             # 可选：内置 Skill（*.md，需声明 capabilities: ["skills"]）
-│       └── docs/               # 推荐：用户向极简图文教程
+│       ├── skills/             # 可选：插件自带 Skill（*.md，需声明 capabilities: ["skills"]）
+│       └── docs/               # 推荐：用户向简洁图文教程
 │           ├── guide.md        # 入口文档（按 plugin.json docs.entry 指向）
 │           └── assets/         # 真实脱敏截图（PNG / JPEG / WebP）
 ├── dist/                       # scripts/build_registry.py 生成的可复现 tar.gz 归档
@@ -109,7 +109,7 @@ neko-plugins/
 
 ## Neko 0.9.0 插件开发规范
 
-本节沉淀了由宿主 `manifest.py`、`views.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染契约约束的全部核心规则。开发新插件、迭代现有插件或引导 AI 生成代码时均须遵守。
+本节列出了由宿主 `manifest.py`、`views.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染接口约束的核心规则。开发新插件、更新现有插件或让 AI 生成代码时均须遵守。
 
 ### 1. 清单契约与最小权限（`plugin.json`）
 
@@ -117,10 +117,10 @@ neko-plugins/
 | --- | --- |
 | **基础标识** | `schema_version` 固定 `"1.0"`；`id` 匹配 `^[a-z0-9][a-z0-9-]{2,47}$` 且与目录名一致；`name` / `description` / `license` 非空且 ≤ 160 字；`author` 为 `{"name": "..."}`。 |
 | **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version ≤ 0.9.0`；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
-| **能力对齐** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing` 中的任一项时，必须在 `capabilities` 中声明对应能力。 |
+| **能力声明一致** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing` 中的任一项时，必须在 `capabilities` 中声明对应能力。 |
 | **工具分级与命名** | 工具全名 `plugin__<plugin-id>__<tool-name>` **≤ 64 字符**，`tool-name` 匹配 `^[a-z][a-z0-9_]{0,47}$`；全部声明 `"exposure": "secondary"`；`risk_level` 优先 `L0`（只读/无副作用），常规写 `L1`，高影响 `L2`；参数为自包含 Draft 2020-12 `object`（禁 `$ref`）。 |
 | **Webhook 约束** | 仅支持 `POST` + `{"type": "bearer_secret", "secret_field": "<x-secret 字段>"}`；`max_body_bytes` 默认 `2 MiB` / 上限 `10 MiB`；`rate_limit_per_min` 默认 `60` / 上限 `600`；`handler` 禁与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`、`build_briefing_section`、`render_view`）冲突。 |
-| **包体与安全红线** | 单包 ≤ `48 MiB`（归档 ≤ `24 MiB`），文件数 ≤ `4096`；禁软链、隐藏目录与 `__pycache__`；密钥字段禁设 `default`/`enum`/`const`，严禁向日志、状态面板、简报或视图回显明文密钥。 |
+| **包体与安全约束** | 单包 ≤ `48 MiB`（归档 ≤ `24 MiB`），文件数 ≤ `4096`；禁软链、隐藏目录与 `__pycache__`；密钥字段禁设 `default`/`enum`/`const`，严禁向日志、状态面板、简报或视图回显明文密钥。 |
 
 <details>
 <summary><strong>最小权限对照表（只申请实际需要的权限）</strong></summary>
@@ -139,7 +139,7 @@ neko-plugins/
 
 ---
 
-### 2. 配置页极简 UX
+### 2. 简洁配置页设计
 
 配置页由宿主根据 `config_schema` 与 `ui_slots` 自动渲染，目标是**让普通用户在一屏内看懂并完成最小配置**：
 
@@ -161,7 +161,7 @@ neko-plugins/
 | `plugins/<id>/docs/*.md` | **普通终端用户** | 1–3 分钟跑通的最短操作路径、按模式分主题的步骤（单步 ≤ 3 行）、脱敏截图、一句话排错 | 架构原理、Webhook 协议细节、大段源码、`curl` 联调命令 |
 | `plugins/<id>/README.md` | **开发者 / 运维 / AI** | 模块职责、数据模型、Schema/Webhook 契约、联调方法、安全边界、二次开发说明 | 与 `docs/` 重复的新手点击截图教程 |
 
-**硬性校验与配图红线**：
+**硬性校验规则与配图限制条件**：
 - **清单与体积**：`docs.entry` 与 `topics[].path` 须位于 `docs/`、`templates/` 或为 `README.md`（`.md` 结尾，单篇 ≤ **256 KiB**）；`topics` ≤ **12** 项，`quick_links` ≤ **8** 项（公开 `https://`）；善用 `match_config` 按所选模式只展示对应路径；长脚本/模板外置到 `templates/`。
 - **严禁占位图上架**：禁止发布带「待替换 / TODO / 占位截图」字样的图片；截图未就绪时先不插图，待真实脱敏截图完成后随版本发布。
 - **图片路径、格式与体积**：统一放 `docs/assets/`，使用**纯 ASCII、小写、无空格**文件名（如 `step-01-token.webp`）并按相对路径引用；仅允许 **PNG / JPEG / WebP** 且文件魔数与扩展名匹配（禁 SVG/GIF）；单图硬上限 **1 MiB**（推荐 WebP 200–400 KiB），单插件总图上限 **6 MiB**，必须遮盖真实 Token、邮箱与域名。
@@ -195,13 +195,13 @@ neko-plugins/
 
 ---
 
-### 4. 内置方法论 Skill（`bundled_skills`）
+### 4. 插件自带 Skill（`bundled_skills`）
 
-插件启用且配置就绪时，宿主以 `<plugin_id>:<slug>` 命名空间只读热加载随包 Skill，停用或卸载自动回收（用户可在个人 `memory/skills/` 覆盖或在插件页按项关闭；插件代码严禁读写宿主 `memory/skills/`）。
+插件启用且配置就绪时，宿主以 `<plugin_id>:<slug>` 命名空间只读热加载随包 Skill 文件（领域提示词与分析流程），停用或卸载时自动移除（用户可在个人 `memory/skills/` 覆盖或在插件页按项关闭；插件代码严禁读写宿主 `memory/skills/`）。
 
-- **清单红线**：需声明 `capabilities: ["skills"]`；单插件 ≤ **4** 个；路径仅限一层 `skills/*.md`（禁路径穿越与软链），单文件 ≤ **16 KiB**；`slug` 匹配 `^[A-Za-z0-9_-]{1,64}$` 且插件内唯一；`priority` 为 `0–100`（默认 `50`）；`match_config` 禁引用 `x-secret` 字段。
+- **清单硬性校验规则**：需声明 `capabilities: ["skills"]`；单插件 ≤ **4** 个；路径仅限一层 `skills/*.md`（禁路径穿越与软链），单文件 ≤ **16 KiB**；`slug` 匹配 `^[A-Za-z0-9_-]{1,64}$` 且插件内唯一；`priority` 为 `0–100`（默认 `50`）；`match_config` 禁引用 `x-secret` 字段。
 - **计算与推理分离**：所有确定性数值计算（均值、Z-score、收益率、最大回撤、预算结余、SLA 等）由插件 `tools` 输出；Skill 专注**工具发现（`search_tools`）与调用编排、数据溯源核查、缺数据降级协议、异常交叉验证问题、结论模板与专业免责声明**。
-- **触发词精准与高敏免责**：`description` 仅覆盖本插件明确场景，避免宽泛词抢占其他对话；健康、金融、税务、法律等领域必须显式声明非临床诊断 / 非投资建议等边界。
+- **触发词精准与敏感领域免责**：`description` 仅覆盖本插件明确场景，避免使用过于宽泛的词导致误触发；健康、金融、税务、法律等领域必须显式声明非临床诊断 / 非投资建议等边界。
 
 <details>
 <summary><strong><code>bundled_skills</code> 清单声明示例</strong></summary>
@@ -229,11 +229,11 @@ neko-plugins/
 - **按项实时渲染控制**：通过 `enabled_by_default`、`default_live_render` 与 `quick_entry`（建议只给 1 个高频主看板开启）设定默认体验；用户可在插件页**按视图独立开关**启用状态、实时渲染与快捷入口。当 `live_render=false` 时，主会话仅显示轻量占位卡，点击后再渲染。
 - **工具返回联动（`_ui_view`）**：工具返回字典可附带 `"_ui_view": {"view_id": "...", "params": {...}}`，宿主自动剥离并生成持久化 `ui_cards`（单条消息上限 **2** 张），**不会把看板 HTML 灌入 LLM 上下文**；普通数据字段仍须保持精简结构化，严禁塞入 HTML。
 
-#### Mode A：`declarative`（首选，原生 6 种积木，单视图 ≤ 12 个）
+#### Mode A：`declarative`（首选，原生 6 种组件，单视图 ≤ 12 个）
 
-自动适配亮/暗主题、桌面/移动端且零 XSS 风险，合法 `tone` 为 `ok` / `warn` / `danger` / `info` / `neutral`：
+自动适配亮/暗主题、桌面/移动端且无 XSS 风险，合法 `tone` 为 `ok` / `warn` / `danger` / `info` / `neutral`：
 
-| 积木 `type` | 跨领域适用场景 | 核心字段 |
+| 组件 `type` | 跨领域适用场景 | 核心字段 |
 | --- | --- | --- |
 | `kpi_grid` | 恢复度/步数、收益率/回撤、本月收支、可用率 | `items: [{label, value, unit?, delta?, tone?, sparkline?}]`, `columns?` (1–4) |
 | `bar_line_chart` | 睡眠+HRV、收益+基准、收支对比、QPS+延迟 | `labels`, `series: [{name, kind: "bar"\|"line"\|"area", values, unit?, tone?}]`, `reference_band?` |
@@ -242,9 +242,9 @@ neko-plugins/
 | `alert_list` | 生理异常、风控预警、预算超支、节点告警 | `items: [{tone?, title?, text, suggestion?}]` |
 | `data_table` | 训练明细、持仓列表、大额账单、慢接口排行 | `columns: [{key, label, align?}]`, `rows`, `empty_text?` |
 
-#### Mode B：`sandbox_html`（高级离线自定义兜底与 CSP 安全红线）
+#### Mode B：`sandbox_html`（自定义离线视图备选方案与 CSP 安全约束）
 
-仅在原生 6 积木无法表达特定图表（如睡眠甘特图、K 线叠加、桑基/拓扑图）时使用，受宿主与前端双重强校验：
+仅在原生 6 种组件无法表达特定图表（如睡眠甘特图、K 线叠加、桑基/拓扑图）时使用，受宿主与前端双重校验：
 
 - **仅输出正文片段**：可含 HTML/SVG 及内联 `<style>`/`<script>`，**严禁** `<meta>`、`<base>`、`<iframe>`、`<frame>`、`<frameset>`、`<object>`、`<embed>`、`<applet>`、`<link>`；UTF-8 体积硬上限 **256 KiB**（推荐 ≤ 32 KiB）。
 - **严格离线零外链**：运行于 `sandbox="allow-scripts"`（无 `allow-same-origin`）与严格 CSP（`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'`），禁止外链资源与 `fetch`/`XHR`。
@@ -306,7 +306,7 @@ return {
 - **清单字段约束**：`target_offset_days`（仅 `daily`）为 `-30` 至 `0` 的整数（默认 `-1`）；`priority` 为 `0–100`（越小越靠前）；`supports_history` 声明是否支持历史日期/历史周回看。
 - **返回结构（`BriefingSection`）**：包含 `section_id`、`title`、`subtitle`、`status`（`ok`/`empty`/`stale`/`error`）、`badge`、`summary`、`metrics`（≤ **4** 项）、`highlights`（≤ **3** 条）、`alerts`（≤ **3** 条）、`sparkline`、`detail_view`（`{"view_id", "params", "label"}`）、`ask_prompt` 与 `data_as_of`。
 - **只查本地快读（≤ 3 秒）**：仅读取插件本地库或轻量缓存，**严禁在简报构建中阻塞发起慢速外网同步**。
-- **优雅降级与轻量下钻**：目标日/周无数据时返回 `status="empty"` 或 `None`，严禁抛未捕获异常；非连续数据源若回退至最近有效日，须在 `subtitle` 与 `data_as_of` 如实标注；简报卡片只放核心数字与提醒，复杂图表通过 `detail_view` 下钻抽屉看板。
+- **空数据降级与详情抽屉**：目标日/周无数据时返回 `status="empty"` 或 `None`，严禁抛未捕获异常；非连续数据源若回退至最近有效日，须在 `subtitle` 与 `data_as_of` 如实标注；简报卡片只放核心数字与提醒，复杂图表通过 `detail_view` 打开详情抽屉看板。
 
 <details>
 <summary><strong><code>briefing</code> 清单声明示例</strong></summary>
@@ -336,7 +336,7 @@ return {
 
 ---
 
-## 本地调试、测试与发布闭环
+## 本地调试、测试与发布流程
 
 ### 1. 本地调试与安装源
 - 在隔离测试宿主的 **「插件 → 安装外部插件 → 本地目录」** 中填入 `<path-to-neko-plugins>/plugins/<plugin-id>`。
@@ -355,11 +355,11 @@ export PA_HOST=<path-to-personal-agent>
 # 代码规范与导入顺序检查
 "$PA_HOST/.venv/bin/ruff" check plugins scripts tests
 
-# 运行全量插件集成与契约测试
+# 运行全部插件集成与契约测试
 "$PA_HOST/.venv/bin/python" -m pytest -q
 ```
 
-### 3. 打包与发布闭环（每次改插件必做）
+### 3. 打包与发布流程（每次改插件必做）
 
 Neko 运行的是安装时复制到宿主目录的独立快照，仅修改工作区源码不会自动生效。每次更新插件后请按顺序完成以下 4 步：
 
@@ -369,19 +369,19 @@ Neko 运行的是安装时复制到宿主目录的独立快照，仅修改工作
    python3 scripts/build_registry.py
    ```
 3. **跑通检查**：执行 `ruff check` 与 `pytest -q` 确认无回归。
-4. **宿主端核验**：提交推送后，在 Neko 插件详情页点击 **「检查并更新」**（或重装），核对版本号与代码指纹，实测配置页、内置 Skill、看板预览与简报展示正常。
+4. **宿主端核验**：提交推送后，在 Neko 插件详情页点击 **「检查并更新」**（或重装），核对版本号与代码指纹，实测配置页、插件自带 Skill、看板预览与简报展示正常。
 
 ---
 
 ## 贡献新插件
 
-欢迎提交 Pull Request 贡献垂直领域插件，提交前请核对：
+欢迎提交 Pull Request 贡献各领域插件，提交前请核对：
 
 - [ ] 插件位于 `plugins/<plugin-id>/`，目录名与 `plugin.json` 的 `id` 一致，包含 `LICENSE` 与开发者向 `README.md`；
 - [ ] 遵循最小权限原则，工具均为 `"exposure": "secondary"` 且全名 ≤ 64 字符；
 - [ ] 配置页仅保留主路径必填项，高级选项已折叠，未在表单塞入长教程或源码；
 - [ ] 如含 `docs/` 教程，已与 `README.md` 职责分离、无占位截图，图片位于 `docs/assets/` 且满足 ASCII 命名与体积限制；
 - [ ] 如含 `bundled_skills`，位于 `skills/*.md`（≤ 16 KiB，≤ 4 个），计算与推理分离并含免责声明；
-- [ ] 如含 `views`，首选 `declarative` 6 积木；`sandbox_html` 满足严格离线零外链、无禁用标签、`--neko-*` 主题变量、≤ 256 KiB 且提供 `fallback_markdown`；
+- [ ] 如含 `views`，首选 `declarative` 6 种组件；`sandbox_html` 满足严格离线零外链、无禁用标签、`--neko-*` 主题变量、≤ 256 KiB 且提供 `fallback_markdown`；
 - [ ] 如含 `briefing`，只读本地快读不阻塞外网同步，并已覆盖有数据、空数据、历史日期与周报边界测试；
 - [ ] 已运行 `python3 scripts/build_registry.py` 同步更新 `dist/` 与 `registry.json`，并通过 `ruff` 与 `pytest`。
