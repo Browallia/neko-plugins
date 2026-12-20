@@ -11,7 +11,7 @@
       "min_pa_version": "0.8.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-apple-health-0.3.0.tar.gz",
-      "sha256": "d76b48da796f32952456d6e73366b47f30a6db6591719107234008199318d749"
+      "sha256": "2728fff09df62c2b917533dcc5ed4b880f6ca8a221687c2e2b5d96a7f6068bff"
     },
     {
       "id": "neko-plugin-bark",
