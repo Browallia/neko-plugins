@@ -275,12 +275,16 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     from backend.plugins.manifest import markdown_path
 
     entries = installer.registry_entries(source_registry.read_bytes())
-    assert entries[APPLE]["latest_version"] == "0.4.1"
+    assert entries[APPLE]["latest_version"] == "0.5.0"
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
-    assert manifest["min_pa_version"] == "0.8.0"
-    assert "bundled_skills" not in manifest
+    assert manifest["min_pa_version"] == "0.9.0"
+    assert [s["slug"] for s in manifest["bundled_skills"]] == [
+        "health-daily-coach",
+        "health-weekly-review",
+    ]
+    assert "views.py" in files
     assert (
         manifest["config_schema"]["properties"]["shortcut_install_url"]["default"]
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"

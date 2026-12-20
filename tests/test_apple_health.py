@@ -41,8 +41,8 @@ TOOLS = {
     "health_sync_status",
 }
 pytestmark = pytest.mark.skipif(
-    version_key(HOST_VERSION) < version_key("0.8.0"),
-    reason="requires a >=0.8.0 host",
+    version_key(HOST_VERSION) < version_key("0.9.0"),
+    reason="requires a >=0.9.0 host",
 )
 
 
@@ -1483,8 +1483,13 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["min_pa_version"] == "0.8.0"
-    assert "bundled_skills" not in manifest
+    assert manifest["version"] == "0.5.0"
+    assert manifest["min_pa_version"] == "0.9.0"
+    assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
+    assert [s["slug"] for s in manifest["bundled_skills"]] == [
+        "health-daily-coach",
+        "health-weekly-review",
+    ]
 
     webdav_doc = (REPO / "plugins" / APPLE / "docs/webdav.md").read_text(
         encoding="utf8"
@@ -1501,3 +1506,309 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         meta = json.loads(first[5:-4])
         validate(meta["title"], meta["trigger"], meta["executor"], body)
         assert "非医疗" in body
+
+
+def test_v050_manifest_skills_and_host_loading(root):
+    from backend.plugins.manifest import load_manifest
+
+    pkg = REPO / "plugins" / APPLE
+    manifest = load_manifest(pkg)
+    assert manifest["version"] == "0.5.0"
+    assert manifest["min_pa_version"] == "0.9.0"
+    assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
+    assert "daily" in manifest["briefing"] and "weekly" in manifest["briefing"]
+    view_map = {v["id"]: v for v in manifest["views"]}
+    assert set(view_map) == {"daily_dashboard", "sleep_chronobiology"}
+    assert view_map["daily_dashboard"]["mode"] == "declarative"
+    assert view_map["daily_dashboard"]["default_live_render"] is True
+    assert view_map["daily_dashboard"]["quick_entry"]["enabled"] is True
+    assert view_map["sleep_chronobiology"]["mode"] == "sandbox_html"
+    assert view_map["sleep_chronobiology"]["default_live_render"] is False
+    assert view_map["sleep_chronobiology"]["quick_entry"] is False
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            await enable(host, APPLE)
+            await host.configure(
+                APPLE,
+                {
+                    "sync_mode": "webhook",
+                    "public_base_url": "https://health.example.test",
+                    "ingest_token": TOKEN,
+                },
+                [],
+            )
+            skills = host.skills()
+            assert f"{APPLE}:health-daily-coach" in skills
+            assert f"{APPLE}:health-weekly-review" in skills
+            views_meta = host.package_views_view(host.get(APPLE))
+            by_id = {v["id"]: v for v in views_meta}
+            assert by_id["daily_dashboard"]["live_render"] is True
+            assert by_id["daily_dashboard"]["quick_entry_active"] is True
+            assert by_id["sleep_chronobiology"]["live_render"] is False
+            assert by_id["sleep_chronobiology"]["quick_entry_active"] is False
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_v050_briefing_daily_and_weekly_empty_and_populated(root):
+    from datetime import date, timedelta
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            await host.configure(
+                APPLE,
+                {
+                    "sync_mode": "webhook",
+                    "public_base_url": "https://health.example.test",
+                    "ingest_token": TOKEN,
+                },
+                [],
+            )
+
+            # Empty state: must degrade cleanly without raising
+            daily_empty = await host.collect_briefing_sections(
+                period_type="daily",
+                period_key="2026-12-20",
+                start_date="2026-12-19",
+                end_date="2026-12-19",
+                timezone_name="Asia/Shanghai",
+                plugin_id=APPLE,
+            )
+            assert len(daily_empty) == 1
+            assert daily_empty[0]["status"] == "empty"
+            assert daily_empty[0]["detail_view"]["view_id"] == "daily_dashboard"
+
+            weekly_empty = await host.collect_briefing_sections(
+                period_type="weekly",
+                period_key="2026-W51",
+                start_date="2026-12-14",
+                end_date="2026-12-20",
+                timezone_name="Asia/Shanghai",
+                plugin_id=APPLE,
+            )
+            assert len(weekly_empty) == 1
+            assert weekly_empty[0]["status"] == "empty"
+
+            # Populate 25 days of realistic metrics, sleep & workouts + goals
+            plugin.store.goal("set", "weekly_workouts", 4)
+            plugin.store.goal("set", "weekly_running_km", 20)
+            end_day = date(2026, 12, 20)
+            for offset in range(24, -1, -1):
+                d = end_day - timedelta(days=offset)
+                day = d.isoformat()
+                prev_day = (d - timedelta(days=1)).isoformat()
+                payload = {
+                    "schema": "neko_simple_v1",
+                    "date": day,
+                    "timezone": "Asia/Shanghai",
+                    "metrics": {
+                        "steps": 8500 + (offset % 5) * 400,
+                        "resting_heart_rate": 55.0 + (offset % 3) * 0.5,
+                        "hrv_ms": 62.0 + (offset % 4) * 2.0,
+                        "respiratory_rate": 14.5,
+                    },
+                    "sleep": {
+                        "start_at": f"{prev_day}T23:20:00+08:00",
+                        "end_at": f"{day}T06:55:00+08:00",
+                        "total_hours": 7.3,
+                        "deep_hours": 1.5,
+                        "core_hours": 4.2,
+                        "rem_hours": 1.6,
+                        "awake_hours": 0.3,
+                    },
+                    "workouts": (
+                        [
+                            {
+                                "workout_type": "running",
+                                "start_at": f"{day}T07:30:00+08:00",
+                                "end_at": f"{day}T08:05:00+08:00",
+                                "duration_sec": 2100,
+                                "distance_km": 6.0,
+                                "active_energy_kcal": 410,
+                                "avg_heart_rate": 152,
+                            }
+                        ]
+                        if offset % 2 == 0
+                        else []
+                    ),
+                }
+                assert (await plugin.handle_webhook(req(payload)))["ok"]
+
+            # Populated daily briefing (yesterday = 2026-12-19)
+            daily = await host.collect_briefing_sections(
+                period_type="daily",
+                period_key="2026-12-20",
+                start_date="2026-12-19",
+                end_date="2026-12-19",
+                timezone_name="Asia/Shanghai",
+                plugin_id=APPLE,
+            )
+            assert len(daily) == 1
+            sec = daily[0]
+            assert sec["status"] == "ok"
+            assert sec["detail_view"]["view_id"] == "daily_dashboard"
+            assert sec["detail_view"]["params"]["date"] == "2026-12-19"
+            assert len(sec["metrics"]) >= 3
+            assert sec["sparkline"] is not None
+
+            # Populated weekly briefing
+            weekly = await host.collect_briefing_sections(
+                period_type="weekly",
+                period_key="2026-W51",
+                start_date="2026-12-14",
+                end_date="2026-12-20",
+                timezone_name="Asia/Shanghai",
+                plugin_id=APPLE,
+            )
+            assert len(weekly) == 1
+            wsec = weekly[0]
+            assert wsec["status"] == "ok"
+            assert "本周" in wsec["title"] or "每周" in wsec["title"]
+            assert any("目标进度" in h for h in wsec["highlights"])
+            assert any("下周建议" in h for h in wsec["highlights"])
+            assert wsec["detail_view"]["view_id"] == "daily_dashboard"
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_v050_views_render_and_tool_ui_view(root):
+    import re
+    from datetime import date, timedelta
+
+    from backend.plugins.manifest import MAX_VIEW_HTML_BYTES
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            await host.configure(
+                APPLE,
+                {
+                    "sync_mode": "webhook",
+                    "public_base_url": "https://health.example.test",
+                    "ingest_token": TOKEN,
+                },
+                [],
+            )
+
+            # Empty views return clean empty status
+            empty_dash = await host.render_view(
+                APPLE, "daily_dashboard", {"date": "2026-12-20", "days": 7}
+            )
+            assert empty_dash["status"] == "empty"
+            assert empty_dash["mode"] == "declarative"
+
+            empty_chrono = await host.render_view(
+                APPLE, "sleep_chronobiology", {"end_date": "2026-12-20", "days": 14}
+            )
+            assert empty_chrono["status"] == "empty"
+            assert empty_chrono["mode"] == "sandbox_html"
+
+            # Populate 18 days of sleep & metrics
+            end_day = date(2026, 12, 20)
+            for offset in range(17, -1, -1):
+                d = end_day - timedelta(days=offset)
+                day = d.isoformat()
+                prev_day = (d - timedelta(days=1)).isoformat()
+                payload = {
+                    "schema": "neko_simple_v1",
+                    "date": day,
+                    "timezone": "Asia/Shanghai",
+                    "metrics": {
+                        "steps": 9000 + offset * 100,
+                        "resting_heart_rate": 56.0,
+                        "hrv_ms": 65.0 + (offset % 5),
+                    },
+                    "sleep": {
+                        "start_at": f"{prev_day}T23:15:00+08:00",
+                        "end_at": f"{day}T06:50:00+08:00",
+                        "total_hours": 7.4,
+                        "deep_hours": 1.6,
+                        "core_hours": 4.1,
+                        "rem_hours": 1.7,
+                        "awake_hours": 0.2,
+                    },
+                }
+                assert (await plugin.handle_webhook(req(payload)))["ok"]
+
+            # Mode A: daily_dashboard declarative blocks
+            dash = await host.render_view(
+                APPLE,
+                "daily_dashboard",
+                {"date": "2026-12-20", "days": 7},
+                theme="dark",
+                viewport="desktop",
+                surface="chat_card",
+            )
+            assert dash["status"] == "ok"
+            assert dash["mode"] == "declarative"
+            block_types = [b["type"] for b in dash["spec"]["blocks"]]
+            assert "kpi_grid" in block_types
+            assert "stacked_bar" in block_types
+            assert "bar_line_chart" in block_types
+            assert "alert_list" in block_types
+            assert dash["fallback_markdown"]
+
+            # Mode B: sleep_chronobiology sandbox_html strict offline compliance
+            chrono = await host.render_view(
+                APPLE,
+                "sleep_chronobiology",
+                {"end_date": "2026-12-20", "days": 21},
+                theme="dark",
+                viewport="mobile",
+                surface="briefing_drawer",
+            )
+            assert chrono["status"] == "ok"
+            assert chrono["mode"] == "sandbox_html"
+            raw_html = chrono["html"]
+            assert 0 < len(raw_html.encode("utf-8")) < MAX_VIEW_HTML_BYTES
+            assert not re.search(
+                r"<\s*(?:meta|base|iframe|frame|frameset|object|embed|applet|link)\b",
+                raw_html,
+                re.IGNORECASE,
+            )
+            # Only the standard SVG XML namespace URI is allowed; zero external links/resources
+            stripped_ns = raw_html.replace("http://www.w3.org/2000/svg", "")
+            assert "http://" not in stripped_ns and "https://" not in stripped_ns
+            assert "var(--neko-" in raw_html
+            assert "neko:resize" in raw_html
+            assert chrono["fallback_markdown"]
+
+            # Tool returns attach _ui_view pointing to daily_dashboard
+            s_res = await plugin.invoke_tool(
+                "health_get_summary", {"days": 7, "end_date": "2026-12-20"}
+            )
+            assert s_res["ok"]
+            assert s_res["_ui_view"]["view_id"] == "daily_dashboard"
+            assert s_res["_ui_view"]["params"]["date"] == "2026-12-20"
+            assert s_res["_ui_view"]["params"]["days"] == 7
+
+            r_res = await plugin.invoke_tool(
+                "health_recovery_analysis", {"days": 7, "end_date": "2026-12-20"}
+            )
+            assert r_res["ok"]
+            assert r_res["_ui_view"]["view_id"] == "daily_dashboard"
+            assert r_res["_ui_view"]["params"]["date"] == "2026-12-20"
+
+            # Verify host resolves tool _ui_view into a rendered card (off event loop thread)
+            resolved = await asyncio.to_thread(
+                host.resolve_tool_ui_view_sync,
+                host.get(APPLE),
+                s_res["_ui_view"],
+            )
+            assert resolved is not None
+            assert resolved["view_id"] == "daily_dashboard"
+            assert resolved["rendered"] is True
+            assert resolved["status"] == "ok"
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())

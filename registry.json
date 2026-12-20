@@ -7,11 +7,11 @@
       "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.4.1",
-      "min_pa_version": "0.8.0",
+      "latest_version": "0.5.0",
+      "min_pa_version": "0.9.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-apple-health-0.4.1.tar.gz",
-      "sha256": "0cfc65e8cee317e77af4ab083593cc684a1e40522f2714cc911c69c229c2f5aa"
+      "download_url": "dist/neko-plugin-apple-health-0.5.0.tar.gz",
+      "sha256": "73c8daac555f1db1757bb6c20e121c462ff81f617d08bec4ebed2f6782b6e7b7"
     },
     {
       "id": "neko-plugin-bark",

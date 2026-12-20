@@ -1,21 +1,23 @@
 # Neko PA 插件仓库与开发规范
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Host Version](https://img.shields.io/badge/Neko%20PA-0.8.0-green)](#当前插件清单)
+[![Host Version](https://img.shields.io/badge/Neko%20PA-0.9.0-green)](#当前插件清单)
 
-本仓库是 Neko PA 的官方插件 monorepo 与发布索引，包含可独立安装的插件源码、可复现打包脚本、归档产物（`dist/`）和宿主可读索引（`registry.json`）。本文同时作为面向开发者与 AI 编码助手的**插件开发、配置体验与图文教程规范**。
+本仓库是 Neko PA 的官方插件 monorepo 与发布索引，包含可独立安装的插件源码、可复现打包脚本、归档产物（`dist/`）和宿主可读索引（`registry.json`）。本文同时作为面向开发者与 AI 编码助手的**通用插件平台开发、配置体验、内置技能、可视化看板与周期简报规范**。
+
+> **通用平台声明**：以下 `bundled_skills`、`views`、`briefing` 等扩展规范面向**任意垂直领域插件**（健康管理、股票持仓、个人记账、阅读笔记、服务器监控、日程习惯等）统一开放，宿主零领域硬编码。
 
 ---
 
 ## 当前插件清单
 
-当前适配的 Neko PA 宿主契约版本为 **0.8.0**（各插件的最低兼容版本见下表 `min_pa_version`）。
+当前适配的 Neko PA 宿主契约版本为 **0.9.0**（各插件的最低兼容版本见下表 `min_pa_version`）。
 
 | 插件 ID | 当前版本 | 最低宿主版本 | 能力（Capabilities） | 说明 |
 | --- | --- | --- | --- | --- |
 | [`neko-plugin-bark`](plugins/neko-plugin-bark/README.md) | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | Bark iOS 推送，支持待办、复盘、子任务状态、确认卡与安全审批分类提醒 |
 | [`neko-plugin-tunnel`](plugins/neko-plugin-tunnel/README.md) | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（Tailscale Serve / Cloudflare Tunnel），含健康自检与手机扫码 |
-| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.4.0` | `0.8.0` | `webhooks` `tools` `hooks` `ui_slots` | 苹果健康与体能训练本地同步（Health Auto Export 基础版坚果云 WebDAV / 高级版直连推送 / 历史归档导入）与只读健康分析 |
+| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.5.0` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 苹果健康与体能训练本地同步、只读确定性分析、内置日常/周度教练 Skill、双模式健康看板与每日/每周简报融合 |
 
 ---
 
@@ -41,6 +43,8 @@ neko-plugins/
 │       ├── plugin.py           # 入口模块（继承 PluginBase）
 │       ├── LICENSE             # 独立许可证
 │       ├── README.md           # 开发者向说明（架构、接口、联调、排错）
+│       ├── skills/             # 插件内置 Skill（可选，需声明 capabilities: ["skills"]）
+│       │   └── *.md
 │       └── docs/               # 用户向图文配置教程（可选，推荐）
 │           ├── guide.md        # 面向普通用户的最短上手教程
 │           └── assets/         # 教程配图（PNG / JPEG / WebP）
@@ -55,7 +59,7 @@ neko-plugins/
 
 ## 插件开发与体验规范
 
-以下规范由宿主 `backend/plugins/manifest.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染契约约束，开发新插件与迭代旧插件均须遵守。
+以下规范由宿主 `backend/plugins/manifest.py`、`views.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染契约约束，开发新插件与迭代旧插件均须遵守。
 
 ### 1. 插件结构与清单规范（`plugin.json`）
 
@@ -64,12 +68,12 @@ neko-plugins/
 - `id`：匹配 `^[a-z0-9][a-z0-9-]{2,47}$`，必须与 `plugins/<plugin-id>/` 目录名一致。
 - `name` / `description` / `license`：非空字符串，长度 `≤ 160`。
 - `author`：`{"name": "<作者名>"}`。
-- `version` / `min_pa_version`：合法 SemVer（预发布数字禁止前导零），且 `min_pa_version` 不得高于当前宿主版本（`0.8.0`）。
+- `version` / `min_pa_version`：合法 SemVer（预发布数字禁止前导零），且 `min_pa_version` 不得高于当前宿主版本（`0.9.0`）。
 - `runtime`：`{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时范围 `1–120` 秒，入口类继承 `backend.plugins.sdk.PluginBase`）。
-- `capabilities` / `permissions`：去重字符串数组；声明了某类扩展字段（`channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`）时，必须在 `capabilities` 中声明对应能力。
+- `capabilities` / `permissions`：去重字符串数组；声明了某类扩展字段（`channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing`）时，必须在 `capabilities` 中声明对应能力。
 
 #### 可选顶层字段
-`repository`（必须为 `https://`）、`config_schema`、`channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`i18n`、`docs`。
+`repository`（必须为 `https://`）、`config_schema`、`channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`briefing`、`views`、`i18n`、`docs`。
 
 #### 能力与最小权限原则
 只申请插件实际需要的权限，避免过度授权：
@@ -87,7 +91,7 @@ neko-plugins/
 #### Webhook 契约要点
 - 仅支持 `POST`，鉴权必须使用 `{"type": "bearer_secret", "secret_field": "<已声明 x-secret 的字段>"}`。
 - `max_body_bytes` 默认 `2 MiB`、上限 `10 MiB`；`rate_limit_per_min` 默认 `60`、上限 `600`。
-- `handler` 不得与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`）冲突。
+- `handler` 不得与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`、`build_briefing_section`、`render_view`）冲突。
 
 #### 工具声明与分级原则（`tools`）
 - **命名上限**：工具注册到宿主后的全名为 `plugin__<plugin-id>__<tool-name>`，总长度**不得超过 64 字符**，且 `tool-name` 须匹配 `^[a-z][a-z0-9_]{0,47}$`。
@@ -100,7 +104,7 @@ neko-plugins/
 
 #### 包体与安全红线
 - 单包大小上限 `48 MiB`（下载归档上限 `24 MiB`），文件总数上限 `4096`。
-- 包内严禁包含符号链接、隐藏目录或 `__pycache__`；密钥字段禁止声明 `default` / `enum` / `const`，且严禁将敏感值回显到日志或状态面板（宿主会对 `status_panel` 自动脱敏，插件自身也应避免拼接明文密钥）。
+- 包内严禁包含符号链接、隐藏目录或 `__pycache__`；密钥字段禁止声明 `default` / `enum` / `const`，且严禁将敏感值回显到日志或状态面板（宿主会对 `status_panel`、简报与视图返回体自动脱敏，插件自身也应避免拼接明文密钥）。
 
 ---
 
@@ -117,13 +121,13 @@ neko-plugins/
   - 配置页负责「填值、保存、执行动作、看状态」，完整操作步骤统一交给独立教程文档（`docs`）。
 
 > **可用的 `config_schema` 界面扩展属性**（均受 `manifest.py` 校验）：
-> `x-secret`、`x-widget`（`select` / `segmented` / `url` / `time` / `multiselect` / `textarea`）、`x-group`、`x-tier`（`primary` / `advanced`）、`x-collapsed`、`x-placeholder`、`x-enum-labels`、`x-visible-when`、`x-required-when`。注意字段名不能以 `_configured` 结尾，且 `x-required-when` 与 `docs`/`ui_slots` 的 `match_config`/`x-visible-when` 条件禁止引用 `x-secret` 字段。
+> `x-secret`、`x-widget`（`select` / `segmented` / `url` / `time` / `multiselect` / `textarea`）、`x-group`、`x-tier`（`primary` / `advanced`）、`x-collapsed`、`x-placeholder`、`x-enum-labels`、`x-visible-when`、`x-required-when`。注意字段名不能以 `_configured` 结尾，且 `x-required-when` 与 `docs`/`ui_slots`/`bundled_skills` 的 `match_config`/`x-visible-when` 条件禁止引用 `x-secret` 字段。
 
 ---
 
 ### 3. 图文教程（`docs/`）编写规范
 
-宿主 0.8.0 支持在插件详情页打开**内置图文配置教程抽屉**（通过 `plugin.json` 的 `docs` 字段声明，未声明时回退读取插件根目录 `README.md`）。
+宿主支持在插件详情页打开**内置图文配置教程抽屉**（通过 `plugin.json` 的 `docs` 字段声明，未声明时回退读取插件根目录 `README.md`）。
 
 #### 严格区分两类文档，职责不重叠
 | 文档位置 | 目标读者 | 应该写什么 | 不应该写什么 |
@@ -173,6 +177,168 @@ neko-plugins/
 
 ---
 
+### 4. 插件内置 Skill 规范（`bundled_skills`）
+
+自宿主 **0.9.0** 起，任意垂直领域插件均可随包携带专用方法论 Skill（例如健康分析教练、股票财报复盘、个人记账月结、服务器告警排障等），在插件启用且配置就绪时由宿主热加载进技能索引，停用或卸载时自动回收。
+
+#### 清单声明方式
+需在 `capabilities` 中包含 `"skills"`，并在顶层声明 `bundled_skills` 数组（支持简写字符串或对象形式）：
+
+```json
+"capabilities": ["tools", "skills"],
+"bundled_skills": [
+  {
+    "slug": "domain-daily-coach",
+    "path": "skills/domain-daily-coach.md",
+    "priority": 60,
+    "match_config": {}
+  }
+]
+```
+
+宿主 `manifest.py` 强制校验约束：
+- 单个插件最多声明 **4** 个内置 Skill；
+- `path` 必须位于 `skills/*.md`（仅允许一层目录，严禁路径穿越或符号链接），单文件大小上限 **16 KiB**；
+- `slug` 匹配 `^[A-Za-z0-9_-]{1,64}$` 且插件内唯一；`priority` 为 `0–100` 的整数（默认 `50`）；
+- `match_config`（可选）与 `config_schema` 严格匹配，禁止引用 `x-secret` 字段。
+
+#### 文件格式与编写准则
+- **元数据头**：首行使用 Neko 标准单行注释头 `<!-- {"title": "...", "trigger": "...", "executor": "main"} -->`（兼容标准 YAML Frontmatter）；`trigger` 应精准描述适用场景，避免宽泛词抢占其他领域对话。
+- **计算与推理分离**：所有确定性统计计算（均值、Z-score、收益率、最大回撤、预算结余、SLA 可用率等）必须由插件 `tools` 确定性输出；`SKILL.md` 只沉淀**工具调用编排、数据溯源核查、缺数据降级协议、异常交叉验证问题、结论模板与专业边界/免责声明**。
+- **工具发现与引用**：在 Skill 中指导模型先通过 `search_tools` 发现并调用插件二级工具（命名空间 `plugin__<plugin-id>__<tool-name>`）。
+- **只读与用户覆盖**：宿主以 `<plugin_id>:<slug>` 命名空间只读加载插件 Skill，用户可在个人 `memory/skills/` 中覆盖同名 Skill 或在插件页按项关闭；插件代码严禁直接读写宿主 `memory/skills/` 目录。
+- **高敏领域免责**：医疗健康、金融投资、税务法律等垂直领域的 Skill 必须明确包含非临床诊断 / 非投资建议等免责声明。
+
+---
+
+### 5. 主会话与抽屉可视化看板规范（`views`）
+
+自宿主 **0.9.0** 起，插件可声明结构化可视化看板，并统一复用于 **主会话消息卡片（`chat_card`）**、**简报下钻抽屉（`briefing_drawer`）**、**主会话快捷入口（`quick_entry`）** 与 **插件配置页即时预览（`plugin_preview`）**。
+
+#### 清单声明与按项实时渲染开关
+需在 `capabilities` 中包含 `"views"`，在顶层声明 `views` 数组（单插件最多 **8** 个视图），并在插件类中实现 `async def render_view(self, view_id, params, ctx: ViewRenderContext) -> ViewPayload | dict | None`：
+
+```json
+"capabilities": ["tools", "views"],
+"views": [
+  {
+    "id": "overview_dashboard",
+    "title": "领域概览看板",
+    "description": "核心 KPI、趋势图与异常提醒。",
+    "mode": "declarative",
+    "quick_entry": {
+      "enabled": true,
+      "label": "概览看板",
+      "icon": "bar-chart-3",
+      "default_params": { "days": 7 }
+    },
+    "default_live_render": true,
+    "enabled_by_default": true,
+    "default_params": { "days": 7 },
+    "params_schema": {
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "days": { "type": "integer", "minimum": 1, "maximum": 30 }
+      },
+      "additionalProperties": false
+    },
+    "surfaces": ["chat_card", "briefing_card", "briefing_drawer", "plugin_preview"]
+  }
+]
+```
+
+关键字段说明：
+- `mode`：`declarative`（首选，原生积木）或 `sandbox_html`（高级离线自定义 HTML）；
+- `quick_entry`：布尔值或配置对象，开启后出现在主会话快捷入口栏（建议只给 1 个最高频主看板开启）；
+- `default_live_render`：控制是否在工具返回时默认即时渲染。用户可在宿主插件设置页**按视图独立开关** `enabled` / `live_render` / `quick_entry`；当 `live_render=false` 时，主会话仅展示轻量占位卡，点击后再按需渲染，适合较重的高级分析看板；
+- `default_params` 必须满足 `params_schema`（Draft 2020-12）。
+
+#### 双渲染模式规范
+
+##### Mode A：`declarative`（首选，原生 6 种积木）
+返回 `ViewPayload(mode="declarative", spec={"blocks": [...], "empty_message": "...", "disclaimer": "..."})`，由宿主原生组件渲染，自动适配亮/暗主题、桌面/移动端与零 XSS 审查。支持的 6 种标准积木（`VIEW_DECLARATIVE_BLOCKS`，单视图最多 12 个积木）：
+
+| 积木 `type` | 适用场景（跨领域通用） | 核心字段 |
+| --- | --- | --- |
+| `kpi_grid` | 恢复度/步数、组合收益率/回撤、本月收支/结余、服务可用率 | `items: [{label, value, unit?, delta?, tone?, sparkline?}]`, `columns?` (1–4) |
+| `bar_line_chart` | 睡眠柱状+HRV 折线、收益柱状+基准折线、收支对比、QPS+延迟 | `labels`, `series: [{name, kind: "bar"\|"line"\|"area", values, unit?, tone?}]`, `reference_band?` |
+| `stacked_bar` | 睡眠四分期占比、资产配置比例、支出分类构成、磁盘/内存占比 | `segments: [{label, value, tone?, display?}]` 或多行 `rows` |
+| `heatmap_calendar` | 每日打卡/运动强度、交易盈亏热力、阅读时长、错误分布 | `cells: [{date, value, level? (0–4), note?}]`, `unit?` |
+| `alert_list` | 生理异常提醒、风控预警、预算超支提示、节点告警与建议 | `items: [{tone?, title?, text, suggestion?}]` |
+| `data_table` | 训练明细、持仓列表、大额账单明细、慢接口排行 | `columns: [{key, label, align?}]`, `rows`, `empty_text?` |
+
+> 合法语义色调 `tone`：`ok`、`warn`、`danger`、`info`、`neutral`。
+
+##### Mode B：`sandbox_html`（高级离线交互兜底与安全红线）
+当原生 6 积木无法表达特定领域可视化（如睡眠甘特图、K 线叠加图、自定义桑基/拓扑图）时，可使用 `mode="sandbox_html"`，但**必须严格遵守以下安全与体验红线**（由宿主 `backend/plugins/views.py` 与前端 `buildSandboxedSrcDoc` 双重强校验）：
+- **仅返回正文片段**：输出 HTML/SVG/内联 `<style>`/`<script>` 片段，**严禁**包含 `<meta>`、`<base>`、`<iframe>`、`<frame>`、`<frameset>`、`<object>`、`<embed>`、`<applet>`、`<link>` 标签；
+- **体积上限**：UTF-8 编码体积硬上限 **256 KiB**（推荐控制在 32 KiB 以内）；
+- **严格离线零外链**：宿主在 `sandbox="allow-scripts"`（绝不启用 `allow-same-origin`）下注入严格 CSP（`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'`），禁止任何外链 JS/CSS/字体/图片或 `fetch`/`XHR`；
+- **强制主题适配**：所有色彩必须使用宿主注入的 `--neko-*` CSS 变量（`--neko-bg`、`--neko-surface`、`--neko-elevated`、`--neko-text`、`--neko-text-muted`、`--neko-border`、`--neko-accent`、`--neko-ok`、`--neko-warn`、`--neko-danger`、`--neko-chart-1..6`），严禁写死纯白/纯黑底色；
+- **高度上报与轻量桥接**：宿主壳层会通过 `ResizeObserver` 与 `window.parent.postMessage({ type: "neko:resize", ... }, "*")` 自动同步高度，并提供 `window.nekoView.requestParams(params)`（切换时间窗/筛选重渲染）与 `window.nekoView.askChat(prompt)`（发起追问）；
+- **降级必填**：无论 Mode A 还是 Mode B，都应返回简洁可读的 `fallback_markdown`，供纯文本导出、LLM 摘要与无障碍场景使用；无数据时返回清晰的 `status="empty"` 提示态，禁止抛异常。
+
+#### 工具返回联动（`_ui_view`）
+插件工具可在返回字典中附带 `_ui_view` 引用，让对话查询自动呈现对应看板：
+
+```python
+return {
+    "ok": True,
+    **structured_data,
+    "_ui_view": {
+        "view_id": "overview_dashboard",
+        "params": {"date": end_date, "days": days},
+    },
+}
+```
+
+- 宿主会自动剥离 `_ui_view` 并转为持久化 `ui_cards`（单条消息上限 **2** 张，遵循每项视图的 `enabled` / `live_render` 偏好），**不会把整段看板 HTML 灌入 LLM 上下文**；
+- 工具返回体仍须保留精简结构化数据供模型准确回答，严禁把 HTML 字符串放进普通数据字段。
+
+---
+
+### 6. 每日简报 / 每周报告与历史回看规范（`briefing`）
+
+自宿主 **0.9.0** 起，任意插件均可接入宿主统一简报中心，提供 **每日简报（如昨日复盘）**、**每周报告（可配置周期调度）** 与 **任意历史日期回看**，用户可在插件设置页按项控制开关、信息密度（`compact`/`detailed`）与模块显隐。
+
+#### 清单声明方式
+需在 `capabilities` 中包含 `"briefing"`，在顶层声明 `briefing.daily` / `briefing.weekly`（至少其一），并在插件类中实现异步方法 `async def build_briefing_section(self, request: BriefingRequest) -> BriefingSection | None`：
+
+```json
+"capabilities": ["tools", "briefing"],
+"briefing": {
+  "daily": {
+    "enabled_by_default": true,
+    "title": "昨日领域总结",
+    "icon": "activity",
+    "target_offset_days": -1,
+    "supports_history": true,
+    "priority": 30
+  },
+  "weekly": {
+    "enabled_by_default": true,
+    "title": "每周趋势复盘",
+    "icon": "calendar",
+    "supports_history": true,
+    "priority": 30
+  }
+}
+```
+
+字段约束（`manifest.py` 强校验）：
+- `target_offset_days`（仅 `daily` 允许）：`-30` 至 `0` 的整数，默认 `-1`（昨日）；
+- `priority`：`0–100` 的整数，数值越小排序越靠前；
+- `supports_history`：是否支持用户在历史日期/历史周回看该插件板块。
+
+#### 契约与性能容错红线
+- **返回结构（`BriefingSection`）**：包含 `section_id`、`title`、`subtitle`、`status`（`ok` / `empty` / `stale` / `error`）、`badge`、`summary`、`metrics`（最多 **4** 项）、`highlights`（最多 **3** 条）、`alerts`（最多 **3** 条）、`sparkline`（可选迷你折线）、`detail_view`（`{"view_id", "params", "label"}`，点击直接下钻抽屉看板）、`ask_prompt`（一键「让 Neko 解读」提示词）与 `data_as_of`。
+- **只查本地快读**：简报构建运行在统一超时保护内，必须在 **≤ 3 秒**内完成，只读取插件本地数据库或轻量缓存，**严禁在 `build_briefing_section` 中阻塞发起慢速外网同步**。
+- **空数据与历史日期优雅处理**：目标日期或目标周无数据时，返回 `status="empty"` 的清晰提示态（或 `None`），严禁抛出未捕获异常影响宿主与其他插件的简报生成；非连续交易日类数据源若回退至最近有效日，须在 `subtitle` 与 `data_as_of` 中如实标注实际数据日期。
+- **主会话轻量、抽屉下钻**：简报卡片只放核心数字、亮点与提醒，复杂图表通过 `detail_view` 指向 `views` 中的看板渲染。
+
+---
+
 ## 本地调试、发布与验证闭环
 
 ### 1. 本地调试与安装源
@@ -207,7 +373,7 @@ export PA_HOST=<path-to-personal-agent>
    python3 scripts/build_registry.py
    ```
 3. **跑通验证**：执行 `ruff check` 与 `pytest -q`，确认清单校验、权限声明、打包产物与核心功能全部通过。
-4. **宿主端更新核验**：提交并推送后，在 Neko PA 宿主的插件详情页点击「**检查并更新**」（或卸载重装），核对新版本号与新代码指纹，重新启用并在界面中实测配置页、状态面板与图文教程显示无误。
+4. **宿主端更新核验**：提交并推送后，在 Neko PA 宿主的插件详情页点击「**检查并更新**」（或卸载重装），核对新版本号与新代码指纹，重新启用并在界面中实测配置页、状态面板、内置 Skill、看板预览与简报显示无误。
 
 > **为什么不能只改源码不重装？** Neko PA 运行的是安装时复制到宿主目录的独立快照；普通重载只重读已安装快照，不会自动同步你工作区中的源码改动。
 
@@ -221,4 +387,7 @@ export PA_HOST=<path-to-personal-agent>
 - [ ] 已遵循最小权限原则，工具全部为 `"exposure": "secondary"` 且全名 ≤ 64 字符；
 - [ ] 配置页仅保留主路径核心字段，高级/低频选项已折叠或归入 `advanced`，未在表单中塞入长教程或源码；
 - [ ] 如含 `docs/` 图文教程，已按模式拆分步骤，无占位截图，所有图片位于 `docs/assets/` 且满足纯 ASCII 命名与体积限制；
+- [ ] 如含 `bundled_skills`，文件位于 `skills/*.md`（≤ 16 KiB，≤ 4 个），计算与推理职责分离，且包含领域降级与免责声明；
+- [ ] 如含 `views`，优先使用 `declarative` 6 种积木；若使用 `sandbox_html`，确保严格离线零外链、无禁用标签、使用 `--neko-*` 主题变量、≤ 256 KiB 且提供 `fallback_markdown`；
+- [ ] 如含 `briefing`，已补充单测覆盖有数据、空数据、历史日期与周报边界，且仅查本地快读不阻塞外部同步；
 - [ ] 已运行 `python3 scripts/build_registry.py` 更新 `dist/` 与 `registry.json`，并补充对应的 `tests/` 用例通过 `ruff` 与 `pytest`。

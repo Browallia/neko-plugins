@@ -2,13 +2,13 @@
   "schema_version": "1.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "0.8.0",
+  "min_pa_version": "0.9.0",
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:AppleHealthPlugin",
@@ -18,7 +18,10 @@
     "webhooks",
     "tools",
     "hooks",
-    "ui_slots"
+    "ui_slots",
+    "skills",
+    "views",
+    "briefing"
   ],
   "permissions": [
     "secrets:own",
@@ -521,5 +524,108 @@
         }
       }
     ]
-  }
+  },
+  "bundled_skills": [
+    {
+      "slug": "health-daily-coach",
+      "path": "skills/health-daily-coach.md",
+      "priority": 60
+    },
+    {
+      "slug": "health-weekly-review",
+      "path": "skills/health-weekly-review.md",
+      "priority": 55
+    }
+  ],
+  "briefing": {
+    "daily": {
+      "enabled_by_default": true,
+      "title": "昨日健康与恢复总结",
+      "icon": "heart-pulse",
+      "target_offset_days": -1,
+      "supports_history": true,
+      "priority": 30
+    },
+    "weekly": {
+      "enabled_by_default": true,
+      "title": "每周健康与训练复盘",
+      "icon": "activity",
+      "supports_history": true,
+      "priority": 30
+    }
+  },
+  "views": [
+    {
+      "id": "daily_dashboard",
+      "title": "健康概览看板",
+      "description": "展示恢复度、睡眠分期、近7日步数与心率/HRV 趋势及异常提醒。",
+      "mode": "declarative",
+      "quick_entry": {
+        "enabled": true,
+        "label": "健康看板",
+        "icon": "heart-pulse",
+        "default_params": {
+          "days": 7
+        }
+      },
+      "default_live_render": true,
+      "enabled_by_default": true,
+      "default_params": {
+        "days": 7
+      },
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "additionalProperties": false
+      },
+      "surfaces": [
+        "chat_card",
+        "briefing_card",
+        "briefing_drawer",
+        "plugin_preview"
+      ]
+    },
+    {
+      "id": "sleep_chronobiology",
+      "title": "睡眠节律时间轴",
+      "description": "展示近 14–21 晚睡眠时间轴甘特图、入睡/起床波动与恢复趋势（离线交互看板）。",
+      "mode": "sandbox_html",
+      "quick_entry": false,
+      "default_live_render": false,
+      "enabled_by_default": true,
+      "default_params": {
+        "days": 21
+      },
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "end_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 7,
+            "maximum": 30
+          }
+        },
+        "additionalProperties": false
+      },
+      "surfaces": [
+        "chat_card",
+        "briefing_drawer",
+        "plugin_preview"
+      ]
+    }
+  ]
 }

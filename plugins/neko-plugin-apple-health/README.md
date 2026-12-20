@@ -1,8 +1,8 @@
 # 苹果健康与健身记录
 
-将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 0.8.0，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
+将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 0.9.0，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
-## 同步模式概览（0.4.1）
+## 同步模式概览（0.5.0）
 
 插件面向 **Health Auto Export** 提供两种同步方式，用户按所购版本在插件设置页二选一（完整用户向教程见 [docs/index.md](docs/index.md)）：
 
@@ -10,6 +10,14 @@
 - **高级版（直连推送，`webhook`）**：适合 Health Auto Export 高级版（订阅制或终身买断，支持 App 内置后台定时自动化）。在 App 内配置 REST API 自动化直接 POST 到 Neko 公网 HTTPS 入口，无需写快捷指令、零中转。
 
 > 升级提示：从 0.3.0 的旧同步方式升级到 0.4.0 时，建议先在 0.3.0 插件页将「同步方式」切为「坚果云」或「直连 Webhook」并保存后再升级；运行时若检测到未识别的旧 `sync_mode` 值会安全回退为 `webdav`。
+
+## 0.5.0 通用插件平台能力（需 Neko PA ≥ 0.9.0）
+
+- **内置 Skill（`bundled_skills`）**：随包提供 `skills/health-daily-coach.md`（日常恢复与训练指导）与 `skills/health-weekly-review.md`（周度/月度趋势复盘），启用后由宿主自动热加载，计算与推理分离并内置非医疗免责与缺数据降级协议。
+- **双模式可视化看板（`views`）**：
+  - `daily_dashboard`（`declarative`，默认开启主会话快捷入口与实时渲染）：使用宿主原生 `kpi_grid`、`stacked_bar`、`bar_line_chart` 与 `alert_list` 展示恢复度、睡眠四分期、近 7 日睡眠与 HRV 趋势及异常建议，并随 `health_get_summary` / `health_recovery_analysis` 的 `_ui_view` 自动呈现于主会话。
+  - `sleep_chronobiology`（`sandbox_html`，默认按需点击渲染）：离线零外链的近 14–21 晚睡眠时间轴甘特图与 HRV/静息心率趋势交互看板，适配宿主明暗主题 CSS Token 并支持时间窗切换。
+- **每日简报与每周复盘（`briefing`）**：实现 `build_briefing_section`，支持 `daily`（昨日睡眠、步数、HRV/RHR 基线偏离、恢复度、锻炼与预警，一键下钻 `daily_dashboard`）与 `weekly`（本周均睡、睡眠债务、训练目标达成率、ACWR 负荷趋势与下周建议），支持历史日期回看与空数据优雅降级。
 
 ## 安装与设置
 
@@ -93,10 +101,10 @@ unset health_token
 
 | 工具 | 返回信息 |
 | --- | --- |
-| `health_get_summary` | 最多 90 天的每日指标、总量、日均值及区间前 30 天基线 |
+| `health_get_summary` | 最多 90 天的每日指标、总量、日均值及区间前 30 天基线（附带 `_ui_view` 指向 `daily_dashboard`） |
 | `health_list_workouts` | 近期训练明细，可按日期与类型筛选 |
 | `health_training_trends` | 按周或月统计训练次数、距离、时长、消耗、TRIMP 与 7d/28d EWMA ACWR 训练负荷（不足 21 天降级 7 日时长），周视图含目标进度 |
-| `health_recovery_analysis` | 睡眠分期、30 日基线 Z-score（lnHRV/RHR/呼吸率）、4 因子可解释恢复度、7 日睡眠债务与入睡波动、TRIMP/ACWR 与 3 信号早期异常预警 |
+| `health_recovery_analysis` | 睡眠分期、30 日基线 Z-score（lnHRV/RHR/呼吸率）、4 因子可解释恢复度、7 日睡眠债务与入睡波动、TRIMP/ACWR 与 3 信号早期异常预警（附带 `_ui_view` 指向 `daily_dashboard`） |
 | `health_manage_goals` | 健身目标、数值和启用状态 |
 | `health_sync_status` | 上次同步、各来源统计、历史覆盖和本次导入状态 |
 

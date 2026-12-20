@@ -15,9 +15,14 @@ from threading import Event
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from backend.plugins.sdk import ActionResult, PluginBase
+from backend.plugins.sdk import (
+    ActionResult,
+    BriefingRequest,
+    PluginBase,
+    ViewRenderContext,
+)
 
-from . import analytics
+from . import analytics, views
 from .adapters import InputError, parse_payload, timezone_of
 from .apple_export import import_history
 from .db import Store
@@ -381,9 +386,58 @@ class AppleHealthPlugin(PluginBase):
                 data = await asyncio.to_thread(
                     result, self.store, args, datetime.now(self.zone).date()
                 )
+                if name in ("health_get_summary", "health_recovery_analysis"):
+                    view_params = {}
+                    if isinstance(data.get("end_date"), str):
+                        view_params["date"] = data["end_date"]
+                    if type(args.get("days")) is int:
+                        view_params["days"] = max(1, min(30, args["days"]))
+                    elif (
+                        isinstance(data.get("start_date"), str)
+                        and isinstance(data.get("end_date"), str)
+                    ):
+                        span = (
+                            datetime.fromisoformat(data["end_date"]).date()
+                            - datetime.fromisoformat(data["start_date"]).date()
+                        ).days + 1
+                        view_params["days"] = max(1, min(30, span))
+                    data["_ui_view"] = {
+                        "view_id": "daily_dashboard",
+                        "params": view_params,
+                    }
             return {"ok": True, **data}
         except InputError as exc:
             return {"ok": False, "error": str(exc), "skipped": "invalid_input"}
+
+    async def build_briefing_section(self, request: BriefingRequest):
+        today = datetime.now(self.zone).date()
+        if request.period_type == "daily":
+            return await asyncio.to_thread(
+                views.build_daily_briefing, self.store, request, today
+            )
+        if request.period_type == "weekly":
+            return await asyncio.to_thread(
+                views.build_weekly_briefing, self.store, request, today
+            )
+        return None
+
+    async def render_view(self, view_id, params, ctx: ViewRenderContext):
+        today = datetime.now(self.zone).date()
+        clean_params = dict(params) if isinstance(params, dict) else {}
+        if view_id == "daily_dashboard":
+            return await asyncio.to_thread(
+                views.render_daily_dashboard, self.store, clean_params, ctx, today
+            )
+        if view_id == "sleep_chronobiology":
+            return await asyncio.to_thread(
+                views.render_sleep_chronobiology,
+                self.store,
+                clean_params,
+                ctx,
+                today,
+                self.zone,
+            )
+        return None
 
     async def on_dreaming(self, event, data):
         # Refresh the local status summary without sending health data over any channel.
