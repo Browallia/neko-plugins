@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 
@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS ingest_batches (
 CREATE INDEX IF NOT EXISTS idx_ingest_batches_sha ON ingest_batches(payload_sha256, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ingest_recent_success ON ingest_batches(received_at DESC)
     WHERE status IN ('ok', 'partial');
+CREATE TABLE IF NOT EXISTS remote_cursors (
+    source_key TEXT NOT NULL, item_key TEXT NOT NULL, etag TEXT NOT NULL,
+    last_modified TEXT NOT NULL, content_sha256 TEXT NOT NULL, status TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0, synced_at TEXT NOT NULL,
+    PRIMARY KEY (source_key, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_cursors_synced ON remote_cursors(source_key, synced_at DESC);
 """
 
 
@@ -102,7 +109,9 @@ class Store:
         finally:
             connection.close()
 
-    def ingest(self, payload_hash, batch, cancelled, *, chunk_size=None):
+    def ingest(
+        self, payload_hash, batch, cancelled, *, chunk_size=None, connection=None
+    ):
         source, stamp = batch.source, now()
         updated = stamp.isoformat()
         priority = PRIORITY[source]
@@ -173,7 +182,12 @@ class Store:
         check_cancelled(cancelled)
         if chunk_size is None:
             # Keep the webhook atomic and report writer contention promptly.
-            with self.connect(write=True, timeout=0.25) as connection:
+            writer = (
+                nullcontext(connection)
+                if connection is not None
+                else self.connect(write=True, timeout=0.25)
+            )
+            with writer as connection:
                 if already_ingested(connection):
                     return duplicate
                 apply_rows(connection, pending)
@@ -189,6 +203,93 @@ class Store:
                 apply_rows(connection, chunk)
         with self.connect(write=True) as connection:
             return finish(connection)
+
+    def remote_cursor(self, source, item):
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM remote_cursors WHERE source_key=? AND item_key=?",
+                (source, item),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def last_remote_success(self, source):
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT synced_at FROM remote_cursors WHERE source_key=?
+                   AND status IN ('ok','duplicate') ORDER BY synced_at DESC LIMIT 1""",
+                (source,),
+            ).fetchone()
+            return row["synced_at"] if row else None
+
+    def remote_cursors(self, source):
+        with self.connect() as connection:
+            return {
+                row["item_key"]: dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM remote_cursors WHERE source_key=?", (source,)
+                )
+            }
+
+    def ingest_remote(self, source, item, etag, modified, digest, batch, cancelled):
+        with self.connect(write=True, timeout=0.25) as connection:
+            check_cancelled(cancelled)
+            previous = connection.execute(
+                "SELECT * FROM remote_cursors WHERE source_key=? AND item_key=?",
+                (source, item),
+            ).fetchone()
+            if previous and (
+                previous["content_sha256"] == digest
+                or (previous["etag"] and previous["etag"] == etag)
+            ):
+                status = "error" if previous["status"] == "error" else "duplicate"
+            elif batch is None:
+                status = "error"
+                connection.execute(
+                    """INSERT INTO ingest_batches (payload_sha256,source_type,received_at,
+                       metrics_upserted,workouts_upserted,sleep_upserted,skipped_count,status,error_summary)
+                       VALUES (?,?,?,0,0,0,1,'error','远端健康数据格式无效')""",
+                    (digest, source.split(":", 1)[0], now().isoformat()),
+                )
+            else:
+                result = self.ingest(digest, batch, cancelled, connection=connection)
+                status = (
+                    ("duplicate" if result["duplicate"] else "ok")
+                    if result["ok"]
+                    else "error"
+                )
+            check_cancelled(cancelled)
+            connection.execute(
+                """INSERT INTO remote_cursors VALUES (?,?,?,?,?,?,0,?)
+                   ON CONFLICT(source_key,item_key) DO UPDATE SET etag=excluded.etag,
+                   last_modified=excluded.last_modified, content_sha256=excluded.content_sha256,
+                   status=excluded.status, archived=0, synced_at=excluded.synced_at""",
+                (source, item, etag, modified, digest, status, now().isoformat()),
+            )
+            return status
+
+    def mark_archived(self, source, item):
+        with self.connect(write=True, timeout=0.25) as connection:
+            connection.execute(
+                "UPDATE remote_cursors SET archived=1 WHERE source_key=? AND item_key=?",
+                (source, item),
+            )
+
+    def trim_remote(self, source):
+        # Relay IDs can be redelivered through the full KV lifetime. Keep all
+        # live IDs even during bursts, and expire their cursors after eight days.
+        with self.connect(write=True, timeout=0.25) as connection:
+            if source.startswith("reverse_bark:"):
+                connection.execute(
+                    "DELETE FROM remote_cursors WHERE source_key=? AND synced_at<?",
+                    (source, (now() - timedelta(days=8)).isoformat()),
+                )
+            else:
+                connection.execute(
+                    """DELETE FROM remote_cursors WHERE rowid IN
+                       (SELECT rowid FROM remote_cursors WHERE source_key=?
+                        ORDER BY synced_at DESC, rowid DESC LIMIT -1 OFFSET 5000)""",
+                    (source,),
+                )
 
     def goal(self, action, key, value):
         with self.connect(write=action != "list") as connection:
