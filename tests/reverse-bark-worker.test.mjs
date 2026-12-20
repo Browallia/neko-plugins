@@ -96,3 +96,45 @@ test("body limits and byte-capped pagination preserve subsequent messages", asyn
   assert.equal(second.has_more, false);
   assert.equal(new Set([...first.items, ...second.items].map(({ id }) => id)).size, 4);
 });
+
+test("malformed requests, corrupt KV records and inbox errors are handled", async () => {
+  const { request, values, env } = fixture();
+  for (const body of ["[]", '"text"', "null"]) {
+    assert.equal((await request("POST", "/push", PUSH, body)).status, 400);
+  }
+  assert.equal((await request("POST", "/push?format=wrong", PUSH, "{}")).status, 400);
+  for (const limit of ["0", "-1", "1.5", "abc"]) {
+    assert.equal((await request("GET", "/pull?limit=" + limit, PULL)).status, 400);
+  }
+  const id = "msg:1797552000000:00000000";
+  for (const ids of [[], Array(51).fill(id)]) {
+    assert.equal((await request("POST", "/ack", PULL, JSON.stringify({ ids }))).status, 400);
+  }
+  values.set(id, "{");
+  assert.deepEqual((await (await request("GET", "/pull", PULL)).json()).items,
+    [{ id, format: "auto", payload: null }]);
+  assert.equal(values.size, 1);
+  env.HEALTH_INBOX.list = async () => { throw Error("KV offline"); };
+  const unavailable = await request("GET", "/pull", PULL);
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(await unavailable.json(), { ok: false, error: "inbox_unavailable" });
+});
+
+test("push and pull limits count UTF-8 bytes including the page envelope", async () => {
+  const { request, values } = fixture();
+  // Eleven JSON framing bytes and one ASCII byte make the UTF-8 payload exactly 2 MiB.
+  const payload = JSON.stringify({ text: "😀".repeat((2 * 1024 * 1024 - 12) / 4) + "a" });
+  assert.equal(Buffer.byteLength(payload), 2 * 1024 * 1024);
+  assert.equal((await request("POST", "/push", PUSH, payload)).status, 201);
+  assert.equal((await request("POST", "/push", PUSH, payload + " ")).status, 413);
+  assert.equal((await request("POST", "/push", PUSH, payload)).status, 201);
+  const first = await request("GET", "/pull", PULL);
+  const raw = await first.text();
+  assert.ok(Buffer.byteLength(raw) <= 4 * 1024 * 1024);
+  const page = JSON.parse(raw);
+  assert.equal(page.items.length, 1);
+  assert.equal(page.has_more, true);
+  const next = await request("GET", "/pull?cursor=" + encodeURIComponent(page.cursor), PULL);
+  assert.equal((await next.json()).items.length, 1);
+  assert.equal(values.size, 2);
+});

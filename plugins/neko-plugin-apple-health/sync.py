@@ -46,49 +46,48 @@ def relay_payload(item):
             ensure_ascii=False,
             separators=(",", ":"),
             allow_nan=False,
-        ).encode()
+        ).encode("utf-8")
     except (ValueError, RecursionError):
         return b""
 
 
 async def sync_relay(puller, store, source, zone, report):
     cursor = ""
-    seen = set()
-    confirmed = set()
-    for _ in range(MAX_PULL_PAGES):
-        items, more, next_cursor = await puller.pull(cursor)
-        ids = []
-        fresh = False
-        for item in items:
-            key = item["id"]
-            if key in ids:
-                continue
-            if key not in seen:
-                fresh = True
-                seen.add(key)
-                try:
-                    previous = await asyncio.to_thread(store.remote_cursor, source, key)
-                    if not previous:
-                        status = await persist(
-                            store,
-                            source,
-                            key,
-                            relay_payload(item),
-                            item.get("format", "auto"),
-                            zone,
+    durable = set()
+    failed = set()
+    try:
+        for _ in range(MAX_PULL_PAGES):
+            items, more, next_cursor = await puller.pull(cursor)
+            ids = []
+            for key, item in {item["id"]: item for item in items}.items():
+                if key not in durable:
+                    try:
+                        previous = await asyncio.to_thread(
+                            store.remote_cursor, source, key
                         )
-                        report.record(status)
-                except sqlite3.Error:
-                    report.warn("本地数据库写入失败，未确认该中继消息")
-                    continue
-            elif key not in confirmed:
-                continue
-            ids.append(key)
-        await puller.ack(ids)
-        confirmed.update(ids)
-        if not more or (not fresh and next_cursor == cursor):
-            break
-        cursor = next_cursor
+                        if not previous:
+                            status = await persist(
+                                store,
+                                source,
+                                key,
+                                relay_payload(item),
+                                item.get("format", "auto"),
+                                zone,
+                            )
+                            report.record(status)
+                    except sqlite3.Error:
+                        failed.add(key)
+                        continue
+                    failed.discard(key)
+                    durable.add(key)
+                ids.append(key)
+            await puller.ack(ids)
+            if not more or next_cursor == cursor:
+                break
+            cursor = next_cursor
+    finally:
+        if failed:
+            report.warn("本地数据库写入失败，未确认该中继消息")
 
 
 async def sync_webdav(puller, store, source, zone, archive, report, position):
@@ -131,6 +130,9 @@ async def sync_webdav(puller, store, source, zone, archive, report, position):
                 )
                 report.record(status)
             if archive and status in {"ok", "duplicate"}:
+                if not file.etag.startswith('"'):
+                    report.warn("远端未提供强 ETag，已保留原文件")
+                    continue
                 if archive_ready is None:
                     try:
                         await puller.prepare_archive()

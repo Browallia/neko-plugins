@@ -8,13 +8,15 @@ import re
 import socket
 import time
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from dataclasses import dataclass
+from threading import Timer
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from backend.core.public_network import is_public_address
 
 MAX_PAYLOAD = 2 * 1024 * 1024
-MAX_PULL_RESPONSE = 8 * 1024 * 1024
+MAX_PULL_RESPONSE = 4 * 1024 * 1024
 MESSAGE_ID = re.compile(r"msg:[0-9]{13}:[0-9a-f]{8}\Z")
 DAV = "{DAV:}"
 PROPERTIES = b"""<d:propfind xmlns:d="DAV:"><d:prop>
@@ -77,9 +79,18 @@ class SafeOutboundClient:
         host, port = target.hostname, target.port or 443
         try:
             async with asyncio.timeout(8):
+                deadline = time.monotonic() + 7
                 addresses = await public_addresses(host, port)
                 return await asyncio.to_thread(
-                    self.exchange, method, target, port, addresses, headers, body, limit
+                    self.exchange,
+                    method,
+                    target,
+                    port,
+                    addresses,
+                    headers,
+                    body,
+                    limit,
+                    deadline,
                 )
         except (OSError, http.client.HTTPException, ValueError, TimeoutError) as exc:
             if isinstance(exc, PullError):
@@ -89,33 +100,59 @@ class SafeOutboundClient:
             ) from None
 
     @staticmethod
-    def exchange(method, target, port, addresses, headers, body, limit):
-        deadline = time.monotonic() + 7
+    def exchange(method, target, port, addresses, headers, body, limit, deadline):
+        def remaining_time():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            return remaining
 
         def connect(_address, _timeout, source_address):
             for address in addresses:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+                remaining = remaining_time()
                 try:
-                    return socket.create_connection(
+                    sock = socket.create_connection(
                         (address, port), min(2, remaining), source_address
                     )
                 except OSError:
                     continue
+                try:
+                    sock.settimeout(min(2, remaining_time()))
+                except OSError:
+                    sock.close()
+                    raise
+                return sock
             raise OSError("connection unavailable")
 
-        connection = http.client.HTTPSConnection(target.hostname, port, timeout=7)
+        connection = http.client.HTTPSConnection(
+            target.hostname, port, timeout=remaining_time()
+        )
         # Retain the original origin for Host, TLS SNI and certificate validation.
         connection._create_connection = connect
+        response = timer = None
         try:
             path = target.path or "/"
             if target.query:
                 path += "?" + target.query
+            connection.connect()
+            # getresponse() can detach this socket for a Connection: close response.
+            sock = connection.sock
+
+            def stop_reading():
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+            # A single HTTP operation may perform several socket calls.
+            timer = Timer(remaining_time(), stop_reading)
+            timer.daemon = True
+            timer.start()
+            sock.settimeout(remaining_time())
             connection.request(
                 method, path, body, {"Accept-Encoding": "identity", **(headers or {})}
             )
+            sock.settimeout(remaining_time())
             response = connection.getresponse()
+            remaining_time()
             if 300 <= response.status < 400:
                 raise PullError("同步服务返回了重定向，请直接填写最终 HTTPS 地址")
             if response.status >= 400 or limit == 0:
@@ -125,15 +162,19 @@ class SafeOutboundClient:
                 raise PullError("同步响应超过大小限制")
             data = bytearray()
             while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
+                sock.settimeout(remaining_time())
                 chunk = response.read1(min(65536, limit + 1 - len(data)))
+                remaining_time()
                 if not chunk:
                     return response.status, response.headers, bytes(data)
                 data.extend(chunk)
                 if len(data) > limit:
                     raise PullError("同步响应超过大小限制")
         finally:
+            if timer is not None:
+                timer.cancel()
+            if response is not None:
+                response.close()
             connection.close()
 
 
@@ -229,6 +270,13 @@ class WebDAVFile:
     modified: str
 
 
+def normalize_etag(value):
+    value = value.strip(" \t")
+    if not re.fullmatch(r'(?:[Ww]/)?"[\x21\x23-\x7e\x80-\xff]{0,512}"', value):
+        return ""
+    return "W/" + value[2:] if value.startswith("w/") else value
+
+
 class WebDAVPuller:
     def __init__(self, client, base, username, password):
         self.client = client
@@ -321,10 +369,8 @@ class WebDAVPuller:
                 or not 0 < int(size) <= MAX_PAYLOAD
             ):
                 continue
-            etag = values.get(DAV + "getetag", "")
+            etag = normalize_etag(values.get(DAV + "getetag", ""))
             modified = values.get(DAV + "getlastmodified", "")
-            if etag and not re.fullmatch(r'(?:W/)?"[\x21\x23-\x7e]{0,512}"', etag):
-                etag = ""
             files[name] = WebDAVFile(url, name, etag, modified[:128])
         return sorted(files.values(), key=lambda file: file.name)
 
@@ -334,8 +380,15 @@ class WebDAVPuller:
     async def read(self, file):
         headers = {"If-Match": file.etag} if file.etag.startswith('"') else {}
         response, raw = await self.request("GET", file.url, {200}, headers=headers)
-        if response.get("ETag") and file.etag and response["ETag"] != file.etag:
-            raise PullError("远端文件已变化，下次同步将重新检查")
+        response_etag = response.get("ETag")
+        if response_etag is not None and file.etag:
+            actual = normalize_etag(response_etag)
+            expected = file.etag
+            if expected.startswith("W/"):
+                actual = actual.removeprefix("W/")
+                expected = expected.removeprefix("W/")
+            if actual != expected:
+                raise PullError("远端文件已变化，下次同步将重新检查")
         return raw
 
     async def prepare_archive(self):

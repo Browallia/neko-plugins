@@ -1,6 +1,9 @@
 const TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_PULL_BYTES = 4 * 1024 * 1024;
+const MAX_CURSOR_LENGTH = 2048;
+// Allow for JSON escaping of every cursor code unit plus the response fields.
+const MAX_PAGE_ITEMS_BYTES = MAX_PULL_BYTES - (6 * MAX_CURSOR_LENGTH + 128);
 const MESSAGE_ID = /^msg:[0-9]{13}:[0-9a-f]{8}$/;
 const encoder = new TextEncoder();
 
@@ -97,6 +100,7 @@ export default {
       const requested = url.searchParams.get("limit") ?? "20";
       if (!health && !/^[1-9][0-9]*$/.test(requested)) return fail("invalid_limit", 400);
       const cursor = url.searchParams.get("cursor");
+      if (!health && cursor && cursor.length > MAX_CURSOR_LENGTH) return fail("invalid_cursor", 400);
       const options = {
         prefix: "msg:",
         limit: health ? 1 : Math.min(Number(requested), 50),
@@ -121,8 +125,12 @@ export default {
         } catch {
           envelope = JSON.stringify({ id: name, format: "auto", payload: null });
         }
-        const bytes = encoder.encode(envelope).byteLength + 1;
-        if (size + bytes > MAX_PULL_BYTES && items.length) {
+        let bytes = encoder.encode(envelope).byteLength + 1;
+        if (bytes > MAX_PAGE_ITEMS_BYTES) {
+          envelope = JSON.stringify({ id: name, format: "auto", payload: null });
+          bytes = encoder.encode(envelope).byteLength + 1;
+        }
+        if (size + bytes > MAX_PAGE_ITEMS_BYTES) {
           truncated = true;
           break;
         }
@@ -134,6 +142,7 @@ export default {
       const next = truncated
         ? (await HEALTH_INBOX.list({ ...options, limit: scanned - 1 })).cursor
         : page.cursor;
+      if (next && next.length > MAX_CURSOR_LENGTH) return fail("inbox_unavailable", 503);
       const paging = JSON.stringify({
         ok: true,
         has_more: truncated || !page.list_complete,

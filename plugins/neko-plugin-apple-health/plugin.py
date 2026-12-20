@@ -68,6 +68,18 @@ SOURCES = {
     "webhook": (),
 }
 
+RELAY_TOKEN = re.compile(r"[A-Za-z0-9_-]{24,128}")
+WEBDAV_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def validate_webdav_credentials(username, password):
+    if WEBDAV_CONTROL.search(username) or WEBDAV_CONTROL.search(password):
+        raise InputError("WebDAV 账号和应用专用密码不能包含控制字符")
+    if username and not username.strip():
+        raise InputError("WebDAV 账号不能只包含空白")
+    if ":" in username:
+        raise InputError("WebDAV 账号不能包含冒号")
+
 
 @dataclass
 class PullReport:
@@ -105,8 +117,10 @@ class AppleHealthPlugin(PluginBase):
                 or url.port not in {None, 443}
             ):
                 raise InputError("快捷指令共享链接须为 iCloud 的 /shortcuts/ 地址")
-        if ":" in config.get("webdav_username", ""):
-            raise InputError("WebDAV 账号不能包含冒号")
+        validate_webdav_credentials(
+            config.get("webdav_username", ""),
+            config.get("webdav_password", self.ctx.secrets.get("webdav_password", "")),
+        )
         path = config["import_path"]
         if path and not Path(path).expanduser().is_absolute():
             raise InputError("历史导入须使用主机绝对路径")
@@ -168,15 +182,18 @@ class AppleHealthPlugin(PluginBase):
             if source == "reverse_bark":
                 result[source] = bool(
                     config["relay_base_url"]
-                    and re.fullmatch(
-                        r"[A-Za-z0-9_-]{24,128}", values.get("relay_pull_token", "")
-                    )
+                    and RELAY_TOKEN.fullmatch(values.get("relay_pull_token", ""))
                 )
             else:
+                username = config["webdav_username"]
+                password = values.get("webdav_password", "")
+                try:
+                    validate_webdav_credentials(username, password)
+                except InputError:
+                    result[source] = False
+                    continue
                 result[source] = bool(
-                    config["webdav_url"]
-                    and config["webdav_username"].strip()
-                    and values.get("webdav_password")
+                    config["webdav_url"] and username and len(password) >= 8
                 )
         return result
 
@@ -279,7 +296,13 @@ class AppleHealthPlugin(PluginBase):
                                 report,
                                 self.webdav_position,
                             )
-                        if not test:
+                        if (
+                            not test
+                            and not report.errors
+                            and (
+                                report.imported or report.duplicates or report.rejected
+                            )
+                        ):
                             await asyncio.to_thread(self.store.trim_remote, namespace)
                 except PullError as exc:
                     report.warn(str(exc))
@@ -406,7 +429,9 @@ class AppleHealthPlugin(PluginBase):
             if name == "health_sync_status":
                 data = await asyncio.to_thread(self.store.status)
                 data["import"] = dict(self.import_state)
-                data["pullers"] = self.pull_state
+                data["pullers"] = {
+                    source: dict(state) for source, state in self.pull_state.items()
+                }
             elif name == "health_manage_goals":
                 if args.get("action", "list") != "list":
                     raise InputError("此工具仅支持列出目标")
