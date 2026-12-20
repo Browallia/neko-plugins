@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
@@ -540,7 +540,7 @@
   "briefing": {
     "daily": {
       "enabled_by_default": true,
-      "title": "昨日健康与恢复总结",
+      "title": "每日健康与恢复总结",
       "icon": "heart-pulse",
       "target_offset_days": -1,
       "supports_history": true,

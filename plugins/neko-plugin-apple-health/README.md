@@ -2,7 +2,7 @@
 
 将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 0.9.0，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
-## 同步模式概览（0.5.0）
+## 同步模式概览
 
 插件面向 **Health Auto Export** 提供两种同步方式，用户按所购版本在插件设置页二选一（完整用户向教程见 [docs/index.md](docs/index.md)）：
 

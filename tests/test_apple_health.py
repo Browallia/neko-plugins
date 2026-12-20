@@ -1483,7 +1483,7 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["version"] == "0.5.0"
+    assert manifest["version"] == "0.5.1"
     assert manifest["min_pa_version"] == "0.9.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
@@ -1508,12 +1508,12 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         assert "非医疗" in body
 
 
-def test_v050_manifest_skills_and_host_loading(root):
+def test_manifest_skills_and_host_loading(root):
     from backend.plugins.manifest import load_manifest
 
     pkg = REPO / "plugins" / APPLE
     manifest = load_manifest(pkg)
-    assert manifest["version"] == "0.5.0"
+    assert manifest["version"] == "0.5.1"
     assert manifest["min_pa_version"] == "0.9.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert "daily" in manifest["briefing"] and "weekly" in manifest["briefing"]
@@ -1554,7 +1554,7 @@ def test_v050_manifest_skills_and_host_loading(root):
     asyncio.run(scenario())
 
 
-def test_v050_briefing_daily_and_weekly_empty_and_populated(root):
+def test_briefing_daily_and_weekly_empty_and_populated(root):
     from datetime import date, timedelta
 
     async def scenario():
@@ -1571,15 +1571,18 @@ def test_v050_briefing_daily_and_weekly_empty_and_populated(root):
                 [],
             )
 
-            # Empty state: must degrade cleanly without raising
-            daily_empty = await host.collect_briefing_sections(
-                period_type="daily",
-                period_key="2026-12-20",
-                start_date="2026-12-19",
-                end_date="2026-12-19",
-                timezone_name="Asia/Shanghai",
-                plugin_id=APPLE,
-            )
+            async def daily_sections():
+                return await host.collect_briefing_sections(
+                    period_type="daily",
+                    period_key="2026-12-20",
+                    start_date="2026-12-19",
+                    end_date="2026-12-19",
+                    timezone_name="Asia/Shanghai",
+                    plugin_id=APPLE,
+                    base_date="2026-12-20",
+                )
+
+            daily_empty = await daily_sections()
             assert len(daily_empty) == 1
             assert daily_empty[0]["status"] == "empty"
             assert daily_empty[0]["detail_view"]["view_id"] == "daily_dashboard"
@@ -1610,13 +1613,13 @@ def test_v050_briefing_daily_and_weekly_empty_and_populated(root):
                     "metrics": {
                         "steps": 8500 + (offset % 5) * 400,
                         "resting_heart_rate": 55.0 + (offset % 3) * 0.5,
-                        "hrv_ms": 62.0 + (offset % 4) * 2.0,
+                        "hrv_ms": 72.0 if offset == 0 else 62.0 + (offset % 4) * 2.0,
                         "respiratory_rate": 14.5,
                     },
                     "sleep": {
                         "start_at": f"{prev_day}T23:20:00+08:00",
                         "end_at": f"{day}T06:55:00+08:00",
-                        "total_hours": 7.3,
+                        "total_hours": {0: 6.8, 1: 10.2}.get(offset, 7.3),
                         "deep_hours": 1.5,
                         "core_hours": 4.2,
                         "rem_hours": 1.6,
@@ -1628,34 +1631,53 @@ def test_v050_briefing_daily_and_weekly_empty_and_populated(root):
                                 "workout_type": "running",
                                 "start_at": f"{day}T07:30:00+08:00",
                                 "end_at": f"{day}T08:05:00+08:00",
-                                "duration_sec": 2100,
+                                "duration_sec": 2520 if offset == 1 else 2100,
                                 "distance_km": 6.0,
                                 "active_energy_kcal": 410,
                                 "avg_heart_rate": 152,
                             }
                         ]
-                        if offset % 2 == 0
+                        if offset % 2 == 0 or offset == 1
                         else []
                     ),
                 }
+                if offset == 0:
+                    morning_sleep = payload.pop("sleep")
                 assert (await plugin.handle_webhook(req(payload)))["ok"]
 
-            # Populated daily briefing (yesterday = 2026-12-19)
-            daily = await host.collect_briefing_sections(
-                period_type="daily",
-                period_key="2026-12-20",
-                start_date="2026-12-19",
-                end_date="2026-12-19",
-                timezone_name="Asia/Shanghai",
-                plugin_id=APPLE,
-            )
-            assert len(daily) == 1
-            sec = daily[0]
+            fallback, = await daily_sections()
+            assert fallback["status"] == "ok"
+            assert "昨晚睡眠待同步" in fallback["subtitle"]
+            assert "上次睡眠（12-19 醒来）" in fallback["subtitle"]
+            assert "恢复回顾（12-19）" in fallback["subtitle"]
+            assert "昨日活动（12-19）" in fallback["subtitle"]
+            assert fallback["detail_view"]["params"]["date"] == "2026-12-19"
+            fallback_metrics = {metric["label"]: metric["value"] for metric in fallback["metrics"]}
+            assert fallback_metrics["睡眠"] == "10.2h"
+            assert fallback_metrics["HRV"] == "64 ms"
+            assert any("静息心率 56 bpm" in h for h in fallback["highlights"])
+            assert fallback["sparkline"]["values"][-1] == 10.2
+
+            assert (await plugin.handle_webhook(req({**payload, "sleep": morning_sleep})))["ok"]
+            sec, = await daily_sections()
             assert sec["status"] == "ok"
+            assert "昨晚睡眠（12-20 醒来）" in sec["subtitle"]
+            assert "今晨恢复（12-20）" in sec["subtitle"]
+            assert "昨日活动（12-19）" in sec["subtitle"]
             assert sec["detail_view"]["view_id"] == "daily_dashboard"
-            assert sec["detail_view"]["params"]["date"] == "2026-12-19"
-            assert len(sec["metrics"]) >= 3
-            assert sec["sparkline"] is not None
+            assert sec["detail_view"]["params"]["date"] == "2026-12-20"
+            metrics = {metric["label"]: metric["value"] for metric in sec["metrics"]}
+            assert metrics["睡眠"] == "6.8h"
+            assert metrics["HRV"] == "72 ms"
+            assert metrics["步数"] == fallback_metrics["步数"] == "8,900"
+            assert any("静息心率 55 bpm" in h for h in sec["highlights"])
+            assert any("合计 42 分钟" in h for h in sec["highlights"])
+            assert sec["sparkline"]["values"][-2:] == [10.2, 6.8]
+            for day, values in (("2026-12-19", fallback_metrics), ("2026-12-20", metrics)):
+                recovery = await plugin.invoke_tool(
+                    "health_recovery_analysis", {"days": 1, "end_date": day}
+                )
+                assert values["恢复度"] == f"{recovery['recovery_score']} 分"
 
             # Populated weekly briefing
             weekly = await host.collect_briefing_sections(

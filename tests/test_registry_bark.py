@@ -275,7 +275,7 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     from backend.plugins.manifest import markdown_path
 
     entries = installer.registry_entries(source_registry.read_bytes())
-    assert entries[APPLE]["latest_version"] == "0.5.0"
+    assert entries[APPLE]["latest_version"] == "0.5.1"
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])

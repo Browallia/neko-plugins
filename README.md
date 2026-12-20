@@ -17,7 +17,7 @@
 | --- | --- | --- | --- | --- |
 | [`neko-plugin-bark`](plugins/neko-plugin-bark/README.md) | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | Bark iOS 推送，支持待办、复盘、子任务状态、确认卡与安全审批分类提醒 |
 | [`neko-plugin-tunnel`](plugins/neko-plugin-tunnel/README.md) | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（Tailscale Serve / Cloudflare Tunnel），含健康自检与手机扫码 |
-| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.5.0` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 苹果健康与体能训练本地同步、只读确定性分析、内置日常/周度教练 Skill、双模式健康看板与每日/每周简报融合 |
+| [`neko-plugin-apple-health`](plugins/neko-plugin-apple-health/README.md) | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 苹果健康与体能训练本地同步、只读确定性分析、内置日常/周度教练 Skill、双模式健康看板与每日/每周简报融合 |
 
 ---
 

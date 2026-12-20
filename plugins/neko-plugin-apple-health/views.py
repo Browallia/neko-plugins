@@ -261,56 +261,76 @@ def _extract_alerts(
 def build_daily_briefing(
     store, request: BriefingRequest, today: date
 ) -> BriefingSection:
-    target = _safe_date(request.end_date or request.start_date, today - ONE_DAY)
-    target_iso = target.isoformat()
+    # The host offsets the request range to yesterday and keeps the briefing date in period_key.
+    requested_day = _safe_date(request.end_date or request.start_date, today - ONE_DAY)
+    briefing_day = _safe_date(request.period_key, requested_day + ONE_DAY)
+    activity_day = briefing_day - ONE_DAY
+    activity_iso = activity_day.isoformat()
+    briefing_iso = briefing_day.isoformat()
+    activity_label = f"昨日活动（{activity_day:%m-%d}）"
     last_sync = store.last_success() or ""
 
     day_summary = analytics.summary(
-        store, {"start_date": target_iso, "end_date": target_iso}, target
+        store, {"end_date": activity_iso, "days": 1}, activity_day
     )
-    week_summary = analytics.summary(
-        store,
-        {"start_date": (target - 6 * ONE_DAY).isoformat(), "end_date": target_iso},
-        target,
-    )
-    rec = analytics.recovery(store, {"days": 7, "end_date": target_iso}, target)
+    day_row = day_summary["daily"][0] if day_summary["daily"] else {}
+    with store.connect() as connection:
+        morning_rows = analytics.series(connection, briefing_day, briefing_day)
+        morning_row = morning_rows[0] if morning_rows else {}
+        if morning_row.get("total_sleep_hours") is not None:
+            recovery_day, recovery_row = briefing_day, morning_row
+        else:
+            recovery_day, recovery_row = activity_day, day_row
+        sleep_rows = analytics.sleep_series(connection, recovery_day - 6 * ONE_DAY, recovery_day)
+
     workouts_resp = analytics.list_workouts(
         store,
-        {"start_date": target_iso, "end_date": target_iso, "limit": 20},
-        target,
+        {"start_date": activity_iso, "end_date": activity_iso, "limit": 20},
+        activity_day,
     )
     day_workouts = workouts_resp.get("workouts") or []
-    day_row = day_summary["daily"][0] if day_summary["daily"] else {}
 
-    if not day_row and not day_workouts:
+    if not (recovery_row or day_workouts):
         return BriefingSection(
             section_id="apple_health_daily",
-            title="昨日健康与恢复总结",
-            subtitle=f"{target_iso} · 暂无健康记录",
+            title="每日健康与恢复总结",
+            subtitle=f"昨晚睡眠（{briefing_day:%m-%d} 醒来）待同步 · {activity_label}暂无记录",
             status="empty",
             badge={"label": "待同步", "tone": "neutral"},
-            summary=(
-                f"{target_iso} 尚未同步到苹果健康数据，请在手机端执行快捷指令或等待自动同步。"
-            ),
+            summary="尚未同步到苹果健康数据，请在手机端执行快捷指令或等待自动同步。",
             highlights=["可在插件设置页点击「立即拉取同步」或检查手机端同步配置。"],
             detail_view={
                 "view_id": "daily_dashboard",
-                "params": {"date": target_iso, "days": 7},
+                "params": {"date": briefing_iso, "days": 7},
                 "label": "打开健康看板",
             },
             ask_prompt="帮我检查苹果健康同步状态和最近可用数据的恢复情况",
             data_as_of=last_sync,
         )
 
+    recovery_iso = recovery_day.isoformat()
+    sleep_h = recovery_row.get("total_sleep_hours")
+    if recovery_day == briefing_day:
+        sleep_label = f"昨晚睡眠（{briefing_day:%m-%d} 醒来）"
+        recovery_label = f"今晨恢复（{briefing_day:%m-%d}）"
+    else:
+        sleep_label = (
+            f"上次睡眠（{recovery_day:%m-%d} 醒来）" if sleep_h is not None else "昨晚睡眠待同步"
+        )
+        recovery_label = f"恢复回顾（{recovery_day:%m-%d}）"
+    subtitle = f"{sleep_label} · {recovery_label} · {activity_label}"
+    if recovery_day != briefing_day and sleep_h is not None:
+        subtitle = f"昨晚睡眠待同步 · {subtitle}"
+
+    rec = analytics.recovery(store, {"days": 1, "end_date": recovery_iso}, recovery_day)
     readiness = rec.get("readiness") or {}
     score = readiness.get("score")
     band = readiness.get("band", "insufficient_data")
     band_label, band_tone = _BAND_META.get(band, ("参考中", "neutral"))
 
-    sleep_h = day_row.get("total_sleep_hours")
     steps = day_row.get("steps")
-    hrv = day_row.get("hrv_ms")
-    rhr = day_row.get("resting_heart_rate")
+    hrv = recovery_row.get("hrv_ms")
+    rhr = recovery_row.get("resting_heart_rate")
 
     bz = (rec.get("baseline_zscores") or {}).get("metrics") or {}
     hrv_z = bz.get("ln_hrv")
@@ -405,18 +425,14 @@ def build_daily_briefing(
     if score is not None:
         summary_parts.append(f"恢复度 {score} 分（{band_label}）")
     if sleep_h is not None:
-        summary_parts.append(f"睡眠 {sleep_h:.1f}h")
+        summary_parts.append(f"{sleep_label} {sleep_h:.1f}h")
     if steps is not None:
         summary_parts.append(f"步数 {_fmt_steps(steps)}")
     if day_workouts:
         summary_parts.append(f"训练 {len(day_workouts)} 次")
-    summary_text = "，".join(summary_parts) + "。" if summary_parts else f"{target_iso} 已同步健康记录。"
+    summary_text = "，".join(summary_parts) + "。" if summary_parts else "已同步健康记录。"
 
-    spark_vals = [
-        float(r["total_sleep_hours"])
-        for r in week_summary.get("daily") or []
-        if r.get("total_sleep_hours") is not None
-    ]
+    spark_vals = [float(row["total_sleep_hours"]) for row in sleep_rows]
     sparkline = (
         {"label": "近7日睡眠", "values": spark_vals, "unit": "h"}
         if len(spark_vals) >= 2
@@ -426,8 +442,8 @@ def build_daily_briefing(
     badge_label = f"恢复 {score}" if score is not None else band_label
     return BriefingSection(
         section_id="apple_health_daily",
-        title="昨日健康与恢复总结",
-        subtitle=target_iso,
+        title="每日健康与恢复总结",
+        subtitle=subtitle,
         status="ok",
         badge={"label": badge_label, "tone": band_tone},
         summary=summary_text,
@@ -437,11 +453,11 @@ def build_daily_briefing(
         sparkline=sparkline,
         detail_view={
             "view_id": "daily_dashboard",
-            "params": {"date": target_iso, "days": 7},
+            "params": {"date": recovery_iso, "days": 7},
             "label": "查看健康看板",
         },
-        ask_prompt=f"结合 {target_iso} 的睡眠、HRV 和训练负荷，告诉我今天状态怎么样以及训练建议",
-        data_as_of=last_sync or target_iso,
+        ask_prompt=f"结合 {recovery_iso} 的睡眠与 HRV，以及 {activity_iso} 的活动，分析恢复情况并给出训练建议",
+        data_as_of=last_sync or recovery_iso,
     )
 
 
