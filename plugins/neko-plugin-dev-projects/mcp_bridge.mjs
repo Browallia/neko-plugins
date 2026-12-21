@@ -17,7 +17,7 @@ function route(name, method, path, fields = {}, required = [], description = nam
   const ids = [...path.matchAll(/:(\w+)/g)].map(match => match[1]);
   const properties = { ...Object.fromEntries(ids.map(id => [id, text])), ...fields };
   const inputSchema = { type: "object", properties, required: [...ids, ...required], additionalProperties: false };
-  const tool = { name: "mycodex.squad_" + name, description, inputSchema };
+  const tool = { name: "neko_projects.squad_" + name, description, inputSchema };
   tools.set(tool.name, { tool, method, path, ids });
 }
 
@@ -63,7 +63,7 @@ async function call(spec, args) {
     endpoint = endpoint.replace(":" + id, body[id]);
     delete body[id];
   }
-  if (tool.name === "mycodex.squad_close") body.archive = true;
+  if (tool.name === "neko_projects.squad_close") body.archive = true;
   const base = new URL(process.env.NEKO_AGENT_URL || "http://127.0.0.1:8000");
   if (!["127.0.0.1", "localhost", "[::1]"].includes(base.hostname) ||
       !["http:", "https:"].includes(base.protocol) || base.username || base.password ||

@@ -352,7 +352,7 @@ def violations(slot, names):
 
 
 def is_relay(name):
-    return name == ".mycodex" or name.startswith(".mycodex/")
+    return name == ".codex-squad" or name.startswith(".codex-squad/")
 
 
 def stats(path, base, target=()):

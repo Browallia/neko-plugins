@@ -208,6 +208,7 @@ def project_attention(project):
             **common,
             decision=dict(
                 title=gate["title"],
+                allow_custom=False,
                 question=gate["question"] or gate["title"],
                 options=options
                 or [

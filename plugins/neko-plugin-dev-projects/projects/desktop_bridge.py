@@ -104,13 +104,14 @@ async def send_anchor_turn(
     )
 
     timeout = httpx.Timeout(12.0, connect=1.5)
+    auth_headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         try:
-            pre = await client.get(feed_url, params={"token": token})
+            pre = await client.get(feed_url, headers=auth_headers)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return None
         except httpx.HTTPError as exc:
-            return RunnerResult(text=None, error=f"读取桌面主会话状态失败：{exc}")
+            return RunnerResult(text=None, error=f"读取桌面主会话状态失败（{type(exc).__name__}）")
 
         if pre.status_code in (403, 404):
             return None
@@ -128,14 +129,13 @@ async def send_anchor_turn(
         try:
             resp = await client.post(
                 send_url,
-                params={"token": token},
-                headers={"x-mycodex-client": "vanish-bridge"},
+                headers={**auth_headers, "X-Neko-Bridge": "desktop-anchor"},
                 json={"text": user_text, "requestId": row["request_id"]},
             )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return None
         except httpx.HTTPError as exc:
-            return RunnerResult(text=None, error=f"发送至桌面主会话失败：{exc}")
+            return RunnerResult(text=None, error=f"发送至桌面主会话失败（{type(exc).__name__}）")
 
         if not resp.is_success:
             detail = ""
@@ -162,14 +162,20 @@ async def send_anchor_turn(
         saw_running = False
         saw_new_user = False
         seen_step_states: dict[str, tuple[str, str]] = {}
-        deadline = asyncio.get_running_loop().time() + max(60.0, float(config.SUBTASK_TIMEOUT))
+        loop = asyncio.get_running_loop()
+        configured_timeout = float(config.SUBTASK_TIMEOUT)
+        deadline = (
+            None
+            if configured_timeout <= 0
+            else loop.time() + max(60.0, configured_timeout)
+        )
 
-        while not cancel_event.is_set() and asyncio.get_running_loop().time() < deadline:
+        while not cancel_event.is_set() and (deadline is None or loop.time() < deadline):
             await asyncio.sleep(0.45)
             if cancel_event.is_set():
                 break
             try:
-                poll = await client.get(feed_url, params={"token": token})
+                poll = await client.get(feed_url, headers=auth_headers)
                 if not poll.is_success:
                     continue
                 feed = poll.json()

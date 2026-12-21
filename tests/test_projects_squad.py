@@ -47,7 +47,7 @@ def commit(path):
 @pytest.fixture(autouse=True)
 def isolated_sources(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
-    monkeypatch.setenv("MYCODEX_SQUADS_DIR", str(tmp_path / ".mycodex/squads-v2"))
+    monkeypatch.setenv("NEKO_CODEX_SQUADS_DIR", str(tmp_path / ".codex-squad/squads-v2"))
 
 
 @pytest.fixture
@@ -946,12 +946,12 @@ def test_overlapping_writers_rejected_before_checkout(client, room, repo):
 
 @pytest.fixture
 def codex_dirs(tmp_path, monkeypatch):
-    squads = tmp_path / ".mycodex/squads-v2"
+    squads = tmp_path / ".codex-squad/squads-v2"
     home = tmp_path / ".codex"
     squads.mkdir(parents=True)
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
-    monkeypatch.setenv("MYCODEX_SQUADS_DIR", str(squads))
+    monkeypatch.setenv("NEKO_CODEX_SQUADS_DIR", str(squads))
     return squads, home
 
 
@@ -1252,7 +1252,7 @@ def test_candidates_selection_archive_fallback_and_idempotency(
     ).json()["items"][0]["archived_at"]
     assert len(client.get(BASE).json()["items"]) == 1
     assert len(client.get(BASE + "?include_archived=true").json()["items"]) == 4
-    monkeypatch.delenv("MYCODEX_SQUADS_DIR")
+    monkeypatch.delenv("NEKO_CODEX_SQUADS_DIR")
     monkeypatch.setenv("HOME", str(tmp_path))
     assert all(
         i["already_imported"]
@@ -1300,7 +1300,7 @@ def test_import_squad_and_integrate_checked_out_target(
                 branch="role/" + name,
                 threadId="native-" + name,
                 touches=["initial"],
-                forbid=["other", ".mycodex/**"],
+                forbid=["other", ".codex-squad/**"],
                 rounds=[
                     dict(stage="running", goal="old"),
                     dict(
@@ -1323,9 +1323,9 @@ def test_import_squad_and_integrate_checked_out_target(
     (role / "initial").write_text("changed\n")
     tip = commit(role)
     for path in (role, target):
-        (path / ".mycodex").mkdir()
-        (path / ".mycodex/brief.md").write_text("brief")
-        (path / ".mycodex/result.md").write_text("result")
+        (path / ".codex-squad").mkdir()
+        (path / ".codex-squad/brief.md").write_text("brief")
+        (path / ".codex-squad/result.md").write_text("result")
     original = (role.stat().st_ino, target.stat().st_ino)
     assert client.get(BASE + "/codex-candidates").json()["items"][0]["slot_count"] == 2
     for iteration in range(2):
@@ -1414,7 +1414,7 @@ def test_import_squad_and_integrate_checked_out_target(
             == 409
         )
     assert git(target, "rev-parse", "HEAD") == git(web, "rev-parse", "main")
-    assert git(target, "status", "--porcelain") == "?? .mycodex/"
+    assert git(target, "status", "--porcelain") == "?? .codex-squad/"
     assert (target / "initial").read_text() == "base\n"
     merged = client.post(slot + "/integrate", json=dict(expected_revision=13))
     assert merged.is_success, merged.text
@@ -1424,14 +1424,14 @@ def test_import_squad_and_integrate_checked_out_target(
         and (target / "initial").read_text() == "changed\n"
     )
     assert git(api, "rev-parse", "integration") == git(api, "rev-parse", "main") != tip
-    assert git(target, "status", "--porcelain") == "?? .mycodex/"
+    assert git(target, "status", "--porcelain") == "?? .codex-squad/"
     before = source.read_bytes()
     assert json.loads(before)["state"]["title"] == "updated"
     assert client.delete(room).json() == {"ok": True, "deleted_id": pid}
     for path in (role, target):
         assert git(path, "rev-parse", "HEAD") == tip
-        assert (path / ".mycodex/brief.md").read_text() == "brief"
-        assert (path / ".mycodex/result.md").read_text() == "result"
+        assert (path / ".codex-squad/brief.md").read_text() == "brief"
+        assert (path / ".codex-squad/result.md").read_text() == "result"
     assert (
         source.read_bytes() == before
         and (role.stat().st_ino, target.stat().st_ino) == original
@@ -1473,11 +1473,11 @@ def test_settled_slots_do_not_drive_pulse_or_attention(client, room):
     dev = project["slots"][-1]
     dev.update(
         activity="quiescent",
-        outside_touches=[".mycodex/brief.md"],
-        forbid_violations=[".mycodex/result.md"],
+        outside_touches=[".codex-squad/brief.md"],
+        forbid_violations=[".codex-squad/result.md"],
     )
     assert module("store").summary(project)["lifecycle"] == "idle"
-    dev["outside_touches"].append("src/.mycodex/file")
+    dev["outside_touches"].append("src/.codex-squad/file")
     assert module("store").summary(project)["lifecycle"] == "needs_you"
     project["slots"].pop()
     project["state"]["open_blockers"] = [dict(summary="decision")]
@@ -1492,27 +1492,27 @@ def test_relay_exclusion_and_accepted_slot_still_integrates(client, room, repo):
             slot_id="dev",
             task="x",
             touches=["initial"],
-            forbid=[".mycodex", ".mycodex/**"],
+            forbid=[".codex-squad", ".codex-squad/**"],
         ),
     )
     path = Path(slot["worktree_path"])
-    (path / ".mycodex").write_text("relay")
+    (path / ".codex-squad").write_text("relay")
     assert not module("git_workspace").status(path)
-    (path / ".mycodex").unlink()
-    (path / ".mycodex").mkdir()
-    (path / ".mycodex/result.md").write_text("relay")
-    git(path, "add", ".mycodex")
+    (path / ".codex-squad").unlink()
+    (path / ".codex-squad").mkdir()
+    (path / ".codex-squad/result.md").write_text("relay")
+    git(path, "add", ".codex-squad")
     assert not module("git_workspace").stats(path, "HEAD")
     assert not module("git_workspace").status(path)
-    git(path, "restore", "--staged", ".mycodex")
+    git(path, "restore", "--staged", ".codex-squad")
     (path / "initial").write_text("updated")
     git(path, "add", "initial")
     git(path, "commit", "-qm", "work")
-    (path / ".mycodex-extra").write_text("real")
-    assert module("git_workspace").status(path) == ["?? .mycodex-extra"]
+    (path / ".codex-squad-extra").write_text("real")
+    assert module("git_workspace").status(path) == ["?? .codex-squad-extra"]
     dirty = client.get(room).json()
     assert dirty["slots"][0]["dirty_count"] == 1
-    assert dirty["slots"][0]["outside_touches"] == [".mycodex-extra"]
+    assert dirty["slots"][0]["outside_touches"] == [".codex-squad-extra"]
     url = room + "/slots/dev/integrate"
     assert (
         client.post(
@@ -1520,7 +1520,7 @@ def test_relay_exclusion_and_accepted_slot_still_integrates(client, room, repo):
         ).status_code
         == 409
     )
-    (path / ".mycodex-extra").unlink()
+    (path / ".codex-squad-extra").unlink()
     rev = client.get(room).json()["state"]["revision"]
     accepted = client.patch(
         room + "/state", json=dict(expected_revision=rev, accept_slots=["dev"])
@@ -1533,7 +1533,7 @@ def test_relay_exclusion_and_accepted_slot_still_integrates(client, room, repo):
     assert result.is_success, result.text
     assert result.json()["changed_files"] == ["initial"]
     assert git(repo, "show", "neko/proj/squad:initial") == "updated"
-    assert (path / ".mycodex/result.md").read_text() == "relay"
+    assert (path / ".codex-squad/result.md").read_text() == "relay"
 
 
 @pytest.mark.parametrize("slot", [False, True])
@@ -1626,7 +1626,7 @@ def test_delete_removes_only_managed_assets_and_messages(client, room, repo):
 def test_delete_protects_external_checkout_and_replaced_managed_path(
     client, room, repo, tmp_path
 ):
-    external = tmp_path / ".mycodex/roles/adopted"
+    external = tmp_path / ".codex-squad/roles/adopted"
     branch = "neko/slot/squad/adopted"
     git(repo, "worktree", "add", "-qb", branch, str(external), "main")
     (external / "mine").write_text("keep")
@@ -2730,7 +2730,7 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or "0")
             payload = json.loads(self.rfile.read(length).decode())
-            calls.append({"header": self.headers.get("x-mycodex-client"), **payload})
+            calls.append({"header": self.headers.get("X-Neko-Bridge"), **payload})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -2772,7 +2772,7 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
         assert feed["messages"][-1]["text"] == "桌面原会话已直接回复。"
         assert calls == [
             {
-                "header": "vanish-bridge",
+                "header": "desktop-anchor",
                 "text": "总结一下",
                 "requestId": "11111111-1111-4111-8111-111111111111",
             }
@@ -2782,12 +2782,17 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
         server.shutdown()
 
 
-def test_legacy_sqlite_migration_from_main_db_and_prev_plugin(tmp_path, monkeypatch):
+def test_isolated_sqlite_never_touches_main_db_and_migrates_prev_plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     storage.init()
     with storage.database() as db:
+        db.execute("CREATE TABLE projects(id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO projects VALUES('host_owned')")
+    prev_dir = tmp_path / "plugin_data/dev-projects"
+    prev_dir.mkdir(parents=True)
+    with sqlite3.connect(prev_dir / "projects.sqlite3") as db:
         db.executescript("""
             CREATE TABLE projects(id TEXT PRIMARY KEY,slug TEXT,document TEXT,updated_at TEXT);
             CREATE TABLE project_messages(id INTEGER PRIMARY KEY,project_id TEXT,slot_id TEXT,
@@ -2830,8 +2835,6 @@ def test_legacy_sqlite_migration_from_main_db_and_prev_plugin(tmp_path, monkeypa
         assert api.post(PLUGIN + "/enable").json()["status"] == "active"
         assert api.get(BASE + "/old/messages").json()["messages"][0]["id"] == 23
         with storage.database() as db:
-            assert not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name LIKE 'project%'"
-            ).fetchall()
+            assert db.execute("SELECT id FROM projects").fetchone()[0] == "host_owned"
         with sqlite3.connect(tmp_path / f"plugin_data/{ID}/projects.sqlite3") as db:
             assert db.execute("SELECT id FROM project_tombstones").fetchone()[0] == "gone"

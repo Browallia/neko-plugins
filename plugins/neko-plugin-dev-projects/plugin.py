@@ -46,14 +46,8 @@ def register(path, provider):
 
 
 def default_catalog():
-    for candidate in (
-        "~/.codex-copilot/models.json",
-        "~/.mycodex/development/copilot-provider/models.json",
-    ):
-        path = Path(candidate).expanduser()
-        if path.is_file() and not path.is_symlink():
-            return str(path)
-    return "~/.codex-copilot/models.json"
+    path = Path("~/.codex-copilot/models.json").expanduser()
+    return str(path)
 
 
 class Companion(PluginBase):
@@ -115,7 +109,7 @@ class Companion(PluginBase):
             return ActionResult(False, error=self.bridge)
         provider = config.validate_codex_provider(
             {
-                "name": "mycodex-copilot",
+                "name": "codex-copilot",
                 "base_url": cfg.get("copilot_base_url") or "http://127.0.0.1:22690",
                 "model_catalog_json": cfg.get("copilot_model_catalog_json")
                 or default_catalog(),
@@ -207,7 +201,7 @@ class Companion(PluginBase):
         gate = project["state"]["active_gate"]
         if not gate or gate["status"] != "open":
             raise HTTPException(409, "待决事项已处理")
-        changes = mode in ("dismiss", "cancel") or (
+        changes = mode != "option" or (
             not gate["options"] and option_id == "changes"
         )
         if gate["options"] and option_id:

@@ -34,7 +34,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setenv("PERSONAL_AGENT_CODEX_HOME", str(tmp_path))
-    monkeypatch.setenv("MYCODEX_SQUADS_DIR", str(tmp_path / "squads"))
+    monkeypatch.setenv("NEKO_CODEX_SQUADS_DIR", str(tmp_path / "squads"))
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     (tmp_path / "models.json").write_text(
         json.dumps(
@@ -56,7 +56,7 @@ def home(tmp_path, monkeypatch):
 def test_routing(home):
     (home / "config.toml").write_text("""
 [runtimes.codex.provider]
-name = "mycodex-copilot"
+name = "codex-copilot"
 base_url = "http://127.0.0.1:22690"
 model_catalog_json = "models.json"
 http_headers = {"X-Codex-Copilot-Surface" = "codex"}
@@ -71,9 +71,9 @@ http_headers = {"X-Codex-Copilot-Surface" = "codex"}
     ) == {"main": ("codex", MODEL), "code": ("codex", "gemini-pro")}
     command = CodexAppServerAdapter()._command
     argv = command(model=MODEL)
-    prefix = "model_providers.mycodex-copilot."
+    prefix = "model_providers.codex-copilot."
     assert set(argv) >= {
-        'model_provider="mycodex-copilot"',
+        'model_provider="codex-copilot"',
         prefix + 'base_url="http://127.0.0.1:22690"',
         prefix + 'wire_api="responses"',
         prefix + "requires_openai_auth=false",
@@ -84,7 +84,7 @@ http_headers = {"X-Codex-Copilot-Surface" = "codex"}
     raw_toml = (home / "config.toml").read_text()
     (home / "config.toml").write_text(f'model = "{MODEL}"\n' + raw_toml)
     assert set(command(model="default")) >= {
-        'model_provider="mycodex-copilot"',
+        'model_provider="codex-copilot"',
         prefix + 'base_url="http://127.0.0.1:22690"',
     }
     (home / "config.toml").write_text(raw_toml)
@@ -118,6 +118,7 @@ def test_permissions(home):
         name="bridge",
         base_url="https://example.org/v1",
         model_catalog_json="models.json",
+        host_pid=os.getpid(),
     )
     source.write_text(json.dumps(provider))
     source.chmod(0o600)
@@ -263,7 +264,7 @@ def test_node_to_projects(home, gateway):
         return [json.loads(line)["result"] for line in output.splitlines()]
 
     def call(tool, **args):
-        return "tools/call", dict(name="mycodex.squad_" + tool, arguments=args)
+        return "tools/call", dict(name="neko_projects.squad_" + tool, arguments=args)
 
     init, listing, created = rpc(
         ("initialize", {}),
@@ -273,7 +274,7 @@ def test_node_to_projects(home, gateway):
     assert init["serverInfo"]["name"] == ID
     names = {t["name"] for t in listing["tools"]}
     assert all(
-        "mycodex.squad_" + name in names
+        "neko_projects.squad_" + name in names
         for name in (
             "init",
             "state",

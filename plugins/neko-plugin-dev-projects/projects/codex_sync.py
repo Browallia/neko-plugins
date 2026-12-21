@@ -352,15 +352,16 @@ def sync(pid, *, anchor_only=False, preindexed_paths=None):
 
 
 def source_dirs():
-    override = os.getenv("MYCODEX_SQUADS_DIR")
-    base = Path.home() / ".mycodex"
+    configured = (
+        (host.ctx.config.get("codex_squads_dir") or "").strip()
+        if getattr(host, "ctx", None) is not None
+        else ""
+    )
+    override = configured or os.getenv("NEKO_CODEX_SQUADS_DIR")
     paths = (
         [Path(override).expanduser()]
         if override
-        else [
-            base / "development/instances/current-mac/.mycodex/squads-v2",
-            base / "squads-v2",
-        ]
+        else [Path.home() / ".codex/squads-v2"]
     )
     return [path.resolve() for path in paths if path.is_dir()]
 
@@ -950,7 +951,8 @@ def auto_sync():
     try:
         key = (
             host.ctx.data_dir,
-            os.getenv("MYCODEX_SQUADS_DIR"),
+            host.ctx.config.get("codex_squads_dir"),
+            os.getenv("NEKO_CODEX_SQUADS_DIR"),
             os.getenv("HOME"),
             os.getenv("CODEX_HOME"),
         )

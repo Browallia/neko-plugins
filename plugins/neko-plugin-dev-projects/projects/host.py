@@ -16,18 +16,11 @@ def initialize(context):
     root = ctx.data_dir
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     prev_plugin = root.parent / "dev-projects" / "projects.sqlite3"
-    main = root.parents[1] / "agent.sqlite3"
-    if (
-        main.is_symlink()
-        or prev_plugin.is_symlink()
-        or (root / "projects.sqlite3").is_symlink()
-    ):
+    if prev_plugin.is_symlink() or (root / "projects.sqlite3").is_symlink():
         raise ValueError("数据库路径禁止符号链接")
-    legacy_source = prev_plugin if prev_plugin.is_file() else main
-    drop_legacy = legacy_source == main
-    with database(legacy_source) as db:
+    with database(prev_plugin if prev_plugin.is_file() else None) as db:
         ensure_schema(db)
-        if db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+        if not prev_plugin.is_file() or db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
             return
         tables = {
             r[0]
@@ -47,9 +40,6 @@ def initialize(context):
             db.execute(
                 f"INSERT INTO main.{table}({columns}) SELECT {columns} FROM legacy.{table}"
             )
-        if drop_legacy:
-            for table in ("project_messages", "project_tombstones", "projects"):
-                db.execute(f"DROP TABLE IF EXISTS legacy.{table}")
 
 
 @contextmanager

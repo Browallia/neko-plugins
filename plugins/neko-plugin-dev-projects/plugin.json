@@ -12,12 +12,12 @@
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
-    "entry": "plugin:Companion"
+    "entry": "plugin:Companion",
+    "timeout_sec": 60
   },
   "capabilities": [
     "api",
     "attention",
-    "service",
     "ui_slots",
     "tools",
     "skills",
@@ -28,8 +28,7 @@
     "storage:own",
     "secrets:own",
     "runtime:invoke",
-    "attention:publish",
-    "process:spawn:node"
+    "attention:publish"
   ],
   "docs": {
     "entry": "docs/guide.md",
@@ -53,6 +52,12 @@
       "copilot_model_catalog_json": {
         "type": "string",
         "title": "模型目录文件",
+        "default": "",
+        "x-tier": "advanced"
+      },
+      "codex_squads_dir": {
+        "type": "string",
+        "title": "桌面小队目录",
         "default": "",
         "x-tier": "advanced"
       },

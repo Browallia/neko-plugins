@@ -4,4 +4,4 @@
 2. **新建或迁入小队**：在「项目」页新建本地 Git 仓库项目，或点击「导入 Codex 小队」一键接管本机活跃小队。
 3. **主会话关注与拍板**：在主会话告诉 Neko 关注指定项目，遇到架构拍板（Gate）或阻塞时可直接在主会话确认卡处理。
 4. **桌面端连续会话**：保持本机 Codex Desktop 打开对应会话时，战情室主聊会自动复用同一原生线程，不会分叉新聊天。
-5. **可选 MCP 桥配置**：如需在 Codex Desktop 内直接调用 `mycodex.squad_*` 工具，可在 `~/.codex/config.toml` 挂载插件目录下的 `mcp_bridge.mjs`。
+5. **可选 MCP 桥配置**：如需在 Codex Desktop 内直接调用 `neko_projects.squad_*` 工具，可在 `~/.codex/config.toml` 挂载插件目录下的 `mcp_bridge.mjs`。

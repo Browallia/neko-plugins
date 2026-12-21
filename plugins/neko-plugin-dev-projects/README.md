@@ -16,7 +16,7 @@
 
 ```toml
 [runtimes.codex.provider]
-name = "mycodex-copilot"
+name = "codex-copilot"
 base_url = "http://127.0.0.1:22690"
 model_catalog_json = "~/.codex-copilot/models.json"
 http_headers = { "X-Codex-Copilot-Surface" = "codex" }
@@ -37,4 +37,4 @@ env_vars = ["NEKO_AGENT_URL", "NEKO_AGENT_TOKEN"]
 
 默认连接 `http://127.0.0.1:8000`，仅接受回环源。若宿主开启鉴权，通过进程环境传入 Bearer 令牌，避免放进参数或提交配置。桥仅在客户端启动后处理逐行 JSON-RPC，不保存项目副本，不重试写请求。
 
-调用 `tools/list` 查看 `mycodex.squad_*` 参数。使用 Neko 原生 snake_case 字段。先用 `squad_list` 或 `squad_init` 获取项目 ID，再用 `squad_status(project_id)` 读取版本。修改状态、派单、合流和归档均须提供 `expected_revision`。HTTP 409 时重新读取项目并核对变更。消息和引导请求需提供客户端生成的 UUID `request_id`，重试同一请求时复用它。`squad_inspect` 读取指定槽位的文件 diff。`squad_close` 归档，只有用户明确授权移除记录时才用 `squad_delete`。
+调用 `tools/list` 查看 `neko_projects.squad_*` 参数。使用 Neko 原生 snake_case 字段。先用 `squad_list` 或 `squad_init` 获取项目 ID，再用 `squad_status(project_id)` 读取版本。修改状态、派单、合流和归档均须提供 `expected_revision`。HTTP 409 时重新读取项目并核对变更。消息和引导请求需提供客户端生成的 UUID `request_id`，重试同一请求时复用它。`squad_inspect` 读取指定槽位的文件 diff。`squad_close` 归档，只有用户明确授权移除记录时才用 `squad_delete`。

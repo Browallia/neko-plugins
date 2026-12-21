@@ -35,7 +35,7 @@
       "min_pa_version": "0.9.3",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.0.0.tar.gz",
-      "sha256": "d5f98b537da1b5b940bcf9919e5613371494acf73fce8878362bf2fe1ab5bdf7"
+      "sha256": "a0062830e629492e262215448bf6991417c752ee3b85d05b387f3584038598ec"
     },
     {
       "id": "neko-plugin-tunnel",
