@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from conftest import APPLE, BARK, REPO, TUNNEL, enable, new_host
+from conftest import APPLE, BARK, DEV_PROJECTS, REPO, TUNNEL, enable, new_host
 
 from backend.core import storage
 from backend.plugins import installer
@@ -21,7 +21,7 @@ def test_registry_integrity_and_reproducibility(source_registry):
     spec.loader.exec_module(builder)
     raw = source_registry.read_bytes()
     entries = installer.registry_entries(raw)
-    assert set(entries) == {BARK, TUNNEL, APPLE}
+    assert set(entries) == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
     for key, item in entries.items():
         package = REPO / "plugins" / key
         manifest = (
@@ -48,7 +48,7 @@ def test_registry_integrity_and_reproducibility(source_registry):
 
 def test_published_registry_references_valid_archives():
     entries = installer.registry_entries((REPO / "registry.json").read_bytes())
-    assert set(entries) == {BARK, TUNNEL, APPLE}
+    assert set(entries) == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
     for key, item in entries.items():
         data = (REPO / item["download_url"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
@@ -70,7 +70,7 @@ def test_host_installation_for_both_plugins(root, kind):
         try:
             assert {
                 item["id"] for item in await host.registry(str(REPO / "registry.json"))
-            } == {BARK, TUNNEL, APPLE}
+            } == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
             await enable(host, BARK, kind)
             tunnel = await enable(host, TUNNEL, kind)
             assert len(tunnel.get_status_panel()["checklist"]) == 6

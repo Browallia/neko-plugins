@@ -1,0 +1,225 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-plugin-dev-projects",
+  "name": "研发项目与桌面伴侣",
+  "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥。",
+  "version": "1.0.0",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "0.9.3",
+  "repository": "https://github.com/Browallia/neko-plugins",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:Companion"
+  },
+  "capabilities": [
+    "api",
+    "attention",
+    "service",
+    "ui_slots",
+    "tools",
+    "skills",
+    "briefing"
+  ],
+  "permissions": [
+    "host:info",
+    "storage:own",
+    "secrets:own",
+    "runtime:invoke",
+    "attention:publish",
+    "process:spawn:node"
+  ],
+  "docs": {
+    "entry": "docs/guide.md",
+    "title": "快速上手与桌面伴侣"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "app_path": {
+        "type": "string",
+        "title": "ChatGPT.app 路径",
+        "default": "/Applications/ChatGPT.app",
+        "x-tier": "advanced"
+      },
+      "copilot_base_url": {
+        "type": "string",
+        "title": "Copilot 桥地址",
+        "default": "http://127.0.0.1:22690",
+        "x-tier": "advanced"
+      },
+      "copilot_model_catalog_json": {
+        "type": "string",
+        "title": "模型目录文件",
+        "default": "",
+        "x-tier": "advanced"
+      },
+      "codex_desktop_sync": {
+        "type": "boolean",
+        "title": "自动同步桌面小队",
+        "default": true,
+        "x-tier": "primary"
+      },
+      "copilot_bridge_enabled": {
+        "type": "boolean",
+        "title": "启用 Copilot 桥",
+        "default": true,
+        "x-tier": "primary"
+      }
+    }
+  },
+  "ui_slots": [
+    {
+      "slot": "workspace.nav",
+      "id": "projects",
+      "label": "项目",
+      "icon": "folder-git-2",
+      "route_hash": "#projects",
+      "entry": "ui/workbench.js",
+      "style": "ui/workbench.css",
+      "order": 10
+    },
+    {
+      "slot": "settings.status_card",
+      "renderer": "status_panel",
+      "actions": [
+        {
+          "id": "probe_desktop",
+          "label": "检测桌面端"
+        },
+        {
+          "id": "sync_copilot_bridge",
+          "label": "同步 Copilot 桥"
+        },
+        {
+          "id": "sync_codex_squads",
+          "label": "同步 Codex Squad"
+        }
+      ]
+    }
+  ],
+  "bundled_skills": [
+    "skills/dev-projects.md"
+  ],
+  "briefing": {
+    "supports_daily": true,
+    "supports_weekly": true,
+    "title": "研发项目",
+    "enabled_by_default": true
+  },
+  "tools": [
+    {
+      "name": "list_projects",
+      "description": "列出项目进度与待拍板事项",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "include_archived": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "risk_level": "L0",
+      "exposure": "secondary"
+    },
+    {
+      "name": "inspect_project",
+      "description": "读取项目当前版本、Gate 选项、阻塞、验收证据和成员回执",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L0",
+      "exposure": "secondary"
+    },
+    {
+      "name": "watch_project",
+      "description": "按用户要求设置关注级别，decisions 关注拍板和阻塞，milestones 还关注完成",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "watch_level": {
+            "type": "string",
+            "enum": [
+              "off",
+              "decisions",
+              "milestones"
+            ]
+          },
+          "origin_message_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "project_id",
+          "expected_revision",
+          "watch_level"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "exposure": "secondary"
+    },
+    {
+      "name": "resolve_project_gate",
+      "description": "仅按用户明确决定处理当前 Gate，冲突请重新获取状态并询问用户",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "gate_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "approved",
+              "changes_requested"
+            ]
+          },
+          "option_id": {
+            "type": "string"
+          },
+          "resolution_text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "expected_revision",
+          "gate_id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "exposure": "secondary"
+    }
+  ]
+}

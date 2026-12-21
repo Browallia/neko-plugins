@@ -1,0 +1,311 @@
+import asyncio
+import json
+import os
+import plistlib
+import socket
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+import uvicorn
+from fastapi import FastAPI
+
+from backend.agent import preferences
+from backend.api.plugins import router
+from backend.core import config, storage
+from backend.plugins import manager
+from backend.plugins.manager import PluginManager
+from backend.plugins.manifest import load_manifest
+from backend.runtime import codex_catalog
+from backend.runtime.adapters.codex import CodexAppServerAdapter
+
+REPO = Path(__file__).resolve().parents[1]
+ID = "neko-plugin-dev-projects"
+PACKAGE = REPO / "plugins" / ID
+MODEL = "copilot/gemini-pro"
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setenv("PERSONAL_AGENT_CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("MYCODEX_SQUADS_DIR", str(tmp_path / "squads"))
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    (tmp_path / "models.json").write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": MODEL,
+                        "visibility": "list",
+                        "supported_reasoning_levels": [{"effort": "high"}],
+                    },
+                    {"slug": "hidden", "visibility": "hide"},
+                ]
+            }
+        )
+    )
+    return tmp_path
+
+
+def test_routing(home):
+    (home / "config.toml").write_text("""
+[runtimes.codex.provider]
+name = "mycodex-copilot"
+base_url = "http://127.0.0.1:22690"
+model_catalog_json = "models.json"
+http_headers = {"X-Codex-Copilot-Surface" = "codex"}
+""")
+    (home / "models_cache.json").write_text(
+        '{"models":[{"slug":"native","visibility":"list"}]}'
+    )
+    assert codex_catalog.visible() == {"native": (), MODEL: ("high",)}
+    assert codex_catalog.resolve_effort("codex", MODEL, "xhigh") == "high"
+    assert preferences.parse(
+        "主模型用 codex copilot/gemini-pro，写代码用 codex gemini-pro"
+    ) == {"main": ("codex", MODEL), "code": ("codex", "gemini-pro")}
+    command = CodexAppServerAdapter()._command
+    argv = command(model=MODEL)
+    prefix = "model_providers.mycodex-copilot."
+    assert set(argv) >= {
+        'model_provider="mycodex-copilot"',
+        prefix + 'base_url="http://127.0.0.1:22690"',
+        prefix + 'wire_api="responses"',
+        prefix + "requires_openai_auth=false",
+        prefix + 'http_headers.X-Codex-Copilot-Surface="codex"',
+        f'model_catalog_json="{home / "models.json"}"',
+    }
+    assert command(model="native") == command()
+    raw_toml = (home / "config.toml").read_text()
+    (home / "config.toml").write_text(f'model = "{MODEL}"\n' + raw_toml)
+    assert set(command(model="default")) >= {
+        'model_provider="mycodex-copilot"',
+        prefix + 'base_url="http://127.0.0.1:22690"',
+    }
+    (home / "config.toml").write_text(raw_toml)
+    (home / "models.json").write_text("invalid")
+    assert command(model=MODEL) == command()
+    assert codex_catalog.visible() == {"native": ()}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.org",
+        "http://localhost.example.org",
+        "https://u:key@example.org",
+        "https://host/?key=secret",
+        "https://host/sk-1234abcdefGH567890XYZ",
+        "http://127.0.0.1:bad",
+    ],
+)
+def test_invalid_provider(url):
+    assert not config.validate_codex_provider(
+        dict(name="bridge", base_url=url, model_catalog_json="models.json")
+    )
+
+
+def test_permissions(home):
+    path = home / "runtime/codex_provider.json"
+    path.parent.mkdir()
+    source = home / "provider"
+    provider = dict(
+        name="bridge",
+        base_url="https://example.org/v1",
+        model_catalog_json="models.json",
+    )
+    source.write_text(json.dumps(provider))
+    source.chmod(0o600)
+    path.symlink_to(source)
+    assert not config.codex_provider()
+    path.unlink()
+    source.rename(path)
+    path.chmod(0o644)
+    assert not config.codex_provider()
+    path.chmod(0o600)
+    assert codex_catalog.provider_for(MODEL)
+    provider["http_headers"] = {"Authorization": "Bearer secret"}
+    path.write_text(json.dumps(provider))
+    assert not config.codex_provider()
+    assert "secret" not in str(CodexAppServerAdapter()._command(model=MODEL))
+
+
+@pytest.fixture
+def gateway(home):
+    storage.init()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        service = PluginManager(home, builtins=REPO / "plugins")
+        await service.start()
+        manager.set_host(service)
+        try:
+            yield
+        finally:
+            await service.close()
+            manager.set_host(None)
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(router)
+
+    @app.get("/health")
+    def health():
+        return {"bridge": "codex-copilot", "status": "ok"}
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [sock]}, daemon=True
+        )
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(5)
+
+
+def test_lifecycle(home, gateway):
+    assert load_manifest(PACKAGE)["name"] == "研发项目与桌面伴侣"
+    app = home / "ChatGPT.app"
+    (app / "Contents").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "1.23"})
+    )
+
+    async def run():
+        host = PluginManager(home, builtins=REPO / "plugins")
+        await host.start()
+        try:
+            assert not host.get(ID).enabled
+            await host.configure(
+                ID,
+                dict(
+                    app_path=str(app),
+                    copilot_base_url=gateway,
+                    copilot_model_catalog_json=str(home / "models.json"),
+                ),
+                [],
+            )
+            await host.enable(ID, True)
+            panel = host.get(ID).instance.get_status_panel()
+            assert "1.23" in panel["summary"] and "已连接" in panel["summary"]
+            for action in ("probe_desktop", "sync_copilot_bridge", "sync_codex_squads"):
+                assert (await host.action(ID, action))["ok"]
+            assert codex_catalog.provider_for(MODEL)["base_url"] == gateway
+            await host.configure(
+                ID, {"copilot_model_catalog_json": str(home / "missing.json")}, []
+            )
+            assert not config.codex_provider()
+            assert not (await host.action(ID, "sync_copilot_bridge"))["ok"]
+            await host.configure(
+                ID, {"copilot_model_catalog_json": str(home / "models.json")}, []
+            )
+            assert config.codex_provider()
+            await host.enable(ID, False)
+            assert not (home / "runtime/codex_provider.json").exists()
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+
+
+def test_node_to_projects(home, gateway):
+    import httpx
+
+    plugin = f"{gateway}/api/plugins/{ID}"
+    httpx.patch(
+        plugin + "/config", json={"config": {"copilot_bridge_enabled": False}}
+    ).raise_for_status()
+    assert httpx.post(plugin + "/enable").json()["status"] == "active"
+    repo = home / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+        cwd=repo,
+        check=True,
+    )
+
+    def rpc(*calls):
+        frames = [
+            dict(jsonrpc="2.0", id=i, method=method, params=params)
+            for i, (method, params) in enumerate(calls)
+        ]
+        output = subprocess.check_output(
+            ["node", str(PACKAGE / "mcp_bridge.mjs")],
+            text=True,
+            input="".join(json.dumps(f) + "\n" for f in frames),
+            timeout=10,
+            env={"PATH": os.environ["PATH"], "NEKO_AGENT_URL": gateway},
+        )
+        return [json.loads(line)["result"] for line in output.splitlines()]
+
+    def call(tool, **args):
+        return "tools/call", dict(name="mycodex.squad_" + tool, arguments=args)
+
+    init, listing, created = rpc(
+        ("initialize", {}),
+        ("tools/list", {}),
+        call("init", title="Test", repo_path=str(repo)),
+    )
+    assert init["serverInfo"]["name"] == ID
+    names = {t["name"] for t in listing["tools"]}
+    assert all(
+        "mycodex.squad_" + name in names
+        for name in (
+            "init",
+            "state",
+            "dispatch",
+            "status",
+            "integrate",
+            "inspect",
+            "close",
+            "by_thread",
+            "messages",
+            "steer",
+            "message",
+            "list",
+            "delete",
+            "sync",
+            "import",
+            "candidates",
+            "desktop_sidebar",
+        )
+    )
+    assert not created["isError"], created
+    pid = created["structuredContent"]["summary"]["id"]
+    updated, conflict, read, invalid, closed, active = rpc(
+        call("state", project_id=pid, expected_revision=1, patch={"intent": "test"}),
+        call("state", project_id=pid, expected_revision=1, patch={"intent": "stale"}),
+        call("status", project_id=pid),
+        call("status", project_id="../settings"),
+        call("close", project_id=pid, expected_revision=2),
+        call("list"),
+    )
+    assert not updated["isError"]
+    assert conflict["isError"] and "409" in str(conflict)
+    assert read["structuredContent"]["state"]["intent"] == "test"
+    assert invalid["isError"] and not closed["isError"]
+    assert active["structuredContent"]["items"] == []
