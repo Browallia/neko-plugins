@@ -94,6 +94,9 @@ const delta = {
   message_id: 2, seq: 1, delta: "开始",
 };
 const json = (data: unknown) => Response.json(data);
+const snapshotPath = "plugins/neko-plugin-dev-projects/api/projects/alpha?refresh=false";
+const scanPath = "plugins/neko-plugin-dev-projects/api/projects/alpha?refresh=true";
+const isDetail = (path: string) => path === snapshotPath || path === scanPath;
 
 test("inbox keeps backend ordering, grouping idle with active", () => {
   const items = [summary("a"), summary("b", "archived"), summary("c", "needs_you"), summary("d", "idle"), summary("e", "exception")];
@@ -226,10 +229,10 @@ test("overview resolves a Gate with the displayed revision and fetches archived 
       project.state.active_gate = null;
       return json(project);
     }
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(project);
+    if (isDetail(path)) return json(project);
     return json({ items: [summary("idle", "idle"), project.summary, ...(path.endsWith("true") ? [summary("history", "archived")] : [])] });
   });
-  assert.deepEqual(calls, ["plugins/neko-plugin-dev-projects/api/projects?include_archived=false", "plugins/neko-plugin-dev-projects/api/projects/alpha"]);
+  assert.deepEqual(calls, ["plugins/neko-plugin-dev-projects/api/projects?include_archived=false", snapshotPath]);
   assert.match(ui.host.textContent, /Needs You.*批准方案 A.*推进中/s);
   assert.equal(ui.host.querySelector(".pr-gate .dc-card .recommended .dc-rec-badge")?.textContent, "推荐");
   assert.equal(ui.host.querySelector(".pr-gate .dc-option-desc")?.textContent, "说明");
@@ -247,7 +250,7 @@ test("mounted chat renders before POST settles, retries same UUID, excludes slot
   let messages: ProjectMessage[] = [];
   const ui = await mount(t, async (path, options) => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha/messages") {
       const body = JSON.parse(String(options?.body));
       sends.push(body);
@@ -316,10 +319,14 @@ test("Squad previews only the requested file, prevents unsafe merges and retains
   });
   project.slots.push(member);
   const diffPaths: string[] = [], steers: { request_id: string; text: string; mode: string }[] = [];
+  const reads: string[] = [];
   let integration;
   const ui = await mount(t, async (path, options) => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [project.summary] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(project);
+    if (isDetail(path)) {
+      reads.push(path);
+      return json(project);
+    }
     if (path.includes("/messages?")) return json({ project_id: "alpha", messages: [], run_state: "idle", next_cursor: null });
     if (path.endsWith("/steer")) {
       steers.push(JSON.parse(String(options?.body)));
@@ -356,7 +363,9 @@ test("Squad previews only the requested file, prevents unsafe merges and retains
   member.dirty_count = 0;
   member.outside_touches = [];
   member.forbid_violations = [];
+  reads.length = 0;
   await ui.click("刷新");
+  assert.deepEqual(reads, [scanPath]);
   assert.equal(mergeButton()?.disabled, false);
   await ui.click("合流至");
   assert.deepEqual(integration, { expected_revision: 3 });
@@ -371,7 +380,7 @@ test("create form posts trimmed criteria and opens the new room; older pages pre
       created = JSON.parse(String(options?.body));
       return json(room());
     }
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     const older = path.includes("cursor=prev");
     return json({ project_id: "alpha", run_state: "idle", next_cursor: older ? null : "prev",
       messages: older ? [{ ...base, id: 0, request_id: "first", text: "之前" }, base] : [base] });
@@ -389,6 +398,33 @@ test("create form posts trimmed criteria and opens the new room; older pages pre
   assert.doesNotMatch(ui.host.textContent, /查看更早/);
 });
 
+test("room renders before Git finishes and a same-revision update keeps the Gate editable", async t => {
+  const project = room();
+  project.state.active_gate = {
+    id: "g", status: "open", options: [], question: "是否继续？", kind: "plan", title: "计划",
+    recommended_option_id: null, resolution_text: null, opened_at: "today", resolved_at: null,
+  };
+  const scan = Promise.withResolvers<Response>();
+  const original = json(project);
+  const reads: string[] = [];
+  const ui = await mount(t, async path => {
+    if (path.includes("/messages?")) return json({ messages: [], run_state: "idle", next_cursor: null });
+    reads.push(path);
+    return path === scanPath ? scan.promise : json(project);
+  }, "#projects/alpha");
+  assert.deepEqual(reads, [snapshotPath, scanPath]);
+  assert.ok(ui.host.querySelector(".dc-option:not(:disabled)"));
+  await ui.type(".pr-gate textarea", "保留意见");
+  project.summary.updated_at = "tomorrow";
+  project.summary.title = "新标题";
+  await ui.publish({ type: "project_updated", project_id: "alpha", slot_id: null, revision: 3, lifecycle: "needs_you" });
+  assert.ok(ui.host.querySelector(".dc-option:not(:disabled)"));
+  await act(async () => { scan.resolve(original); });
+  assert.equal(ui.host.querySelector(".pr-room-head h2")!.textContent, "新标题");
+  assert.equal(ui.host.querySelector(".pr-gate textarea")!.value, "保留意见");
+  assert.deepEqual(reads, [snapshotPath, scanPath, snapshotPath]);
+});
+
 test("a stale gate uses the 409 snapshot and requires a fresh user decision", async t => {
   const project = room();
   project.state.active_gate = {
@@ -398,7 +434,7 @@ test("a stale gate uses the 409 snapshot and requires a fresh user decision", as
   const writes: number[] = [];
   const ui = await mount(t, async (path, options) => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [project.summary] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(project);
+    if (isDetail(path)) return json(project);
     if (path.endsWith("/state")) {
       writes.push(JSON.parse(String(options?.body)).expected_revision);
       if (writes.length === 1) {
@@ -426,11 +462,12 @@ test("early SSE chunks wait for the anchor feed and survive a running snapshot w
   const firstPage = Promise.withResolvers<Response>();
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     return firstPage.promise;
   });
   await ui.click("alpha");
-  await ui.publish(delta);
+  const tool = { id: "a", kind: "tool", name: "exec", title: "命令", summary: "执行测试", ok: null, pending: true };
+  await ui.publish({ ...delta, activities: [tool] });
   await ui.publish(delta);
   await ui.publish({ ...delta, seq: 2, delta: "执行" });
   assert.doesNotMatch(ui.host.textContent, /开始/);
@@ -442,7 +479,10 @@ test("early SSE chunks wait for the anchor feed and survive a running snapshot w
   assert.match(ui.host.textContent, /开工.*开始执行/s);
   assert.equal(ui.host.querySelectorAll(".pr-message").length, 2);
   await ui.publish({ ...delta, seq: 2, delta: "执行" });
-  assert.equal(ui.host.querySelector(".pr-message[data-role=assistant] .pr-bubble div")?.textContent, "开始执行");
+  assert.ok(ui.host.querySelector(".tool-trace.pending"));
+  await ui.publish({ ...delta, seq: 3, delta: "", activities: [{ ...tool, ok: true, pending: false }] });
+  assert.ok(ui.host.querySelector(".tool-trace.ok"));
+  assert.equal(ui.host.textContent.match(/开始执行/g)?.length, 1);
 });
 
 test("archive and restore use the current integer revision even when shell api flattens a conflict", async t => {
@@ -478,7 +518,8 @@ test("anchor history does not wait for worktree detail; archived rooms remain re
   const detail = Promise.withResolvers<Response>();
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: path.endsWith("true") ? [summary("alpha", "archived")] : [] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return detail.promise;
+    if (path === snapshotPath) return detail.promise;
+    if (path === scanPath) return json({ ...room(), summary: summary("alpha", "archived") });
     return json({ project_id: "alpha", run_state: "archived", next_cursor: null, messages: [base] });
   });
   await ui.click("已归档");
@@ -498,7 +539,7 @@ test("sync replaces disconnected history and uses the new cursor without retaini
   const cursors: string[] = [];
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     const cursor = new URL(path, "http://localhost").searchParams.get("cursor");
     if (cursor) cursors.push(cursor);
     const messages = !reconnected ? rows(1, 12) : cursor === "17" ? rows(5, 16) :
@@ -525,7 +566,7 @@ test("reconnecting an initially empty chat adopts the first history cursor", asy
   let reconnected = false;
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     const older = path.includes("cursor=17");
     const messages = reconnected ? [older ? base : { ...base, id: 17, request_id: "new", text: "新消息" }] : [];
     return json({ run_state: "idle", messages, next_cursor: reconnected && !older ? "17" : null });
@@ -644,7 +685,7 @@ test("umbrella workspace hides blank branches and labels each member with its ow
   ];
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [project.summary] });
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(project);
+    if (isDetail(path)) return json(project);
     return json({ project_id: "alpha", messages: [], run_state: "idle", next_cursor: null });
   });
   assert.equal(ui.host.querySelector(".pr-project-link small")?.textContent, "MixCode");
@@ -872,11 +913,12 @@ test("cold slot link waits for detail and changing tabs, closing and returning t
   const detail = Promise.withResolvers<Response>();
   const ui = await mount(t, async path => {
     paths.push(path);
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return detail.promise;
+    if (path === snapshotPath) return detail.promise;
+    if (path === scanPath) return json(team("alpha"));
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
     return json({ project_id: "alpha", run_state: "idle", next_cursor: null, messages: [] });
   }, "#projects/alpha?slot=core");
-  assert.deepEqual(paths.slice().sort(), ["plugins/neko-plugin-dev-projects/api/projects/alpha", "plugins/neko-plugin-dev-projects/api/projects/alpha/messages?limit=12"]);
+  assert.deepEqual(paths.slice().sort(), ["plugins/neko-plugin-dev-projects/api/projects/alpha/messages?limit=12", snapshotPath]);
   assert.ok(!ui.host.querySelector("dialog"));
   await act(async () => { detail.resolve(json(team("alpha"))); });
   const sheet = ui.host.querySelector("dialog[open]")!;
@@ -893,7 +935,8 @@ test("cold slot link waits for detail and changing tabs, closing and returning t
   await ui.click("关闭抽屉");
   assert.equal(window.location.hash, "#projects/alpha");
   assert.ok(!ui.host.querySelector("dialog"));
-  assert.equal(paths.length, 2);
+  assert.equal(paths.length, 3);
+  assert.equal(paths.at(-1), scanPath);
   await ui.click("返回项目列表");
   assert.equal(window.location.hash, "#projects");
   assert.ok(ui.host.querySelector(".pr-inbox"));
@@ -905,7 +948,7 @@ test("cold slot link waits for detail and changing tabs, closing and returning t
 test("back, forward and hash edits follow member and room changes without remounting the same chat", async t => {
   const ui = await mount(t, async path => {
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [summary("alpha")] });
-    const id = path.split("/")[4];
+    const id = path.split("?")[0].split("/")[4];
     return path.includes("/messages?") ? json({ project_id: id, run_state: "idle", next_cursor: null, messages: [] }) : json(team(id));
   }, "#projects?from=desktop");
   await ui.click("alpha");
@@ -939,7 +982,7 @@ test("late create response cannot take over a project link opened while the requ
     if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: [] });
     if (path === "plugins/neko-plugin-dev-projects/api/projects") return created.promise;
     if (path.includes("/messages?")) return json({ messages: [], run_state: "idle", next_cursor: null });
-    return json(team(path.split("/")[4]));
+    return json(team(path.split("?")[0].split("/")[4]));
   });
   await ui.click("新建项目");
   await ui.type("input[name=title]", "alpha");
@@ -968,7 +1011,7 @@ test("project Markdown shares code controls, tool trace and the shell's local ar
     ],
   };
   const opened: string[] = [];
-  const ui = await mount(t, async path => path === "plugins/neko-plugin-dev-projects/api/projects/alpha" ? json(room()) :
+  const ui = await mount(t, async path => isDetail(path) ? json(room()) :
     json({ messages: [reply], run_state: "idle", next_cursor: null }), "#projects/alpha", async path => {
     opened.push(path);
     return { path, name: "report v2.md", content: "# 详细报告", size: 12, updated_at: "", truncated: false };
@@ -1003,7 +1046,7 @@ test("reply selection, cancel, optimistic bubble and retry retain the quoted mes
   const first = Promise.withResolvers<Response>();
   const sends: unknown[] = [];
   const ui = await mount(t, async (path, options) => {
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return json(room());
+    if (isDetail(path)) return json(room());
     if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha/messages") {
       const body = JSON.parse(String(options?.body));
       sends.push(body);
@@ -1045,7 +1088,8 @@ test("an incoming revision locks Gate choices until refreshed and notes bind to 
   let reads = 0;
   const writes: unknown[] = [];
   const ui = await mount(t, async (path, options) => {
-    if (path === "plugins/neko-plugin-dev-projects/api/projects/alpha") return ++reads === 1 ? json(project) : latest.promise;
+    if (path === scanPath) return json(project);
+    if (path === snapshotPath) return ++reads === 1 ? json(project) : latest.promise;
     if (path.endsWith("/state")) {
       writes.push(JSON.parse(String(options?.body)));
       return written.promise;
@@ -1082,7 +1126,7 @@ test("Squad shows native task mode, receipt details and evidence without marking
     { id: "c1", text: "走查", verification_kind: "manual", verified_at: null, verified_by: null },
     { id: "c2", text: "合流", evidence: "abc123", verified_at: "today", verified_by: "core" },
   ];
-  const ui = await mount(t, async path => path === "plugins/neko-plugin-dev-projects/api/projects/alpha" ? json(project) :
+  const ui = await mount(t, async path => isDetail(path) ? json(project) :
     json({ messages: [], run_state: "idle", next_cursor: null }), "#projects/alpha?slot=ui");
   const sheet = ui.host.querySelector("dialog")!;
   assert.match(sheet.textContent, /design.*验证记录.*类型检查通过.*额外设定.*仅预览 25 行.*交付物.*report.*设计稿.*design.md.*草案/s);

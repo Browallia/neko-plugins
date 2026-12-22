@@ -2,8 +2,10 @@
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from itertools import repeat
 from threading import Lock
 from uuid import uuid4
 
@@ -386,15 +388,20 @@ def workspace_state(project, slot):
 def refresh(pid, slot_id=None):
     # Never hold the gateway's SQLite writer lock during status scans.
     project = read(pid)
-    updates = {}
-    for s in project["slots"]:
-        if slot_id and slot_id != s["slot_id"]:
-            continue
-        if s["workspace"] != "worktree" or s["stage"] in CLOSED:
-            continue
-        info = workspace_state(project, s)
-        if any(s.get(k) != v for k, v in info.items()):
-            updates[s["slot_id"]] = info
+    slots = [
+        s for s in project["slots"]
+        if (not slot_id or slot_id == s["slot_id"])
+        and s["workspace"] == "worktree" and s["stage"] not in CLOSED
+    ]
+    if len(slots) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(workspace_state, repeat(project), slots))
+    else:
+        results = [workspace_state(project, s) for s in slots]
+    updates = {
+        s["slot_id"]: info for s, info in zip(slots, results, strict=True)
+        if any(s.get(k) != v for k, v in info.items())
+    }
     if updates:
         with database(True) as db:
             current = load(db, pid)

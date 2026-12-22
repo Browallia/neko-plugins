@@ -92,35 +92,47 @@ export function GateCard({ gate, revision, busy, resolve }: {
   </div>;
 }
 
-export function useProjectDetail(client: ProjectsClient, id: string, revision?: number) {
+export function useProjectDetail(client: ProjectsClient, id: string, revision: number, scanOnOpen = false) {
   const [room, setRoom] = useState<ProjectRoomDetail>();
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(true);
   const [version, reload] = useReducer(v => v + 1, 0);
+  const [manualScan, requestScan] = useReducer(v => v + 1, 0);
   function refresh() {
-    setRefreshing(true);
     setActionError("");
-    reload();
+    requestScan();
   }
   const accept = useCallback((next: ProjectRoomDetail) => {
-    setRoom(prev => prev && prev.state.revision > next.state.revision ? prev : next);
+    setRoom(prev => {
+      if (prev && (prev.state.revision > next.state.revision ||
+          (prev.state.revision === next.state.revision && prev.summary.updated_at > next.summary.updated_at))) return prev;
+      return next;
+    });
     setError("");
+    setRefreshing(false);
   }, []);
-  useEffect(() => {
-    setRefreshing(true);
+
+  const read = useCallback((refresh: boolean) => {
     const controller = new AbortController();
     const { signal } = controller;
-    client.detail(id, signal).then(next => {
-      if (signal.aborted) return;
-      accept(next);
-      setRefreshing(false);
+    client.detail(id, signal, refresh).then(next => {
+      if (!signal.aborted) accept(next);
     }, e => {
       if (!signal.aborted) setError(errorText(e));
     });
     return () => controller.abort();
-  }, [client, id, revision, version, accept]);
+  }, [client, id, accept]);
+
+  // Server events (including Git scan updates) only read the snapshot.
+  useEffect(() => read(false), [read, revision, version]);
+
+  // Scan once after the room renders. Manual refresh supersedes that scan.
+  const scan = manualScan > 0 || (scanOnOpen && !!room);
+  useEffect(() => {
+    if (scan) return read(true);
+  }, [read, scan, manualScan]);
 
   async function mutate(write: () => Promise<ProjectRoomDetail>, onChange?: () => void) {
     if (busy) return;
@@ -141,14 +153,14 @@ export function useProjectDetail(client: ProjectsClient, id: string, revision?: 
     }
   }
 
-  const behind = !!room && room.state.revision < (revision ?? 0);
+  const behind = !!room && room.state.revision < revision;
   const stale = refreshing || behind;
   function resolveGate(resolve_gate: GateResolution, onChange?: () => void) {
     if (room && !stale) void mutate(() => client.update(id, { expected_revision: room.state.revision, resolve_gate }), onChange);
   }
 
   return {
-    room, busy, stale, refresh, mutate, resolveGate,
+    room, busy, stale, refresh, reload, mutate, resolveGate,
     error: error || actionError || (behind && !refreshing ? "项目详情版本落后，请刷新后再拍板" : ""),
   };
 }

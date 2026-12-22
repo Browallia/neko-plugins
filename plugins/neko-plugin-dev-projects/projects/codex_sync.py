@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,7 +41,32 @@ def codex_home():
     return Path(os.getenv("CODEX_HOME") or "~/.codex").expanduser().resolve()
 
 
+_rollout_cache = OrderedDict()
+_rollout_lock = Lock()
+
+
 def rollout_files(home, threads, *, active_only=False):
+    # Cache discovery only. File contents, inode and offsets are still checked
+    # on every read, and rotation must immediately fall back to the archive.
+    key = (home, frozenset(threads), active_only)
+    if not key[1]:
+        return {}
+    with _rollout_lock:
+        cached = _rollout_cache.get(key)
+    if cached and monotonic() < cached[0]:
+        paths = cached[1]
+        if all(path.is_file() and path.resolve() == path for path in paths.values()):
+            return paths.copy()
+    found = _find_rollouts(home, key[1], active_only)
+    with _rollout_lock:
+        _rollout_cache[key] = (monotonic() + 3, found.copy())
+        _rollout_cache.move_to_end(key)
+        if len(_rollout_cache) > 64:
+            _rollout_cache.popitem(last=False)
+    return found
+
+
+def _find_rollouts(home, threads, active_only):
     """Scan each session tree at most once, preferring the active tree."""
     missing = set(threads)
     found = {}

@@ -190,7 +190,7 @@ type Turn = { message_id: number; request_id: string };
 export type ProjectEvent = { project_id: string; slot_id: string | null } & (
   | { type: "project_updated"; revision: number; lifecycle: ProjectLifecycle }
   | (Turn & { type: "project_turn_started" })
-  | (Turn & { type: "project_message_delta"; seq: number; delta: string })
+  | (Turn & { type: "project_message_delta"; seq: number; delta: string; activities?: ProjectActivity[] })
   | (Turn & { type: "project_turn_done"; status: "done" | "failed" })
 );
 
@@ -260,7 +260,8 @@ export function createProjectsClient(api: ProjectApi) {
       request<{ source_dir: string | null; items: CodexImportCandidate[] }>("/codex-candidates", { signal }),
     importCodexSquads: (payload: CodexImportPayload) => write<CodexImportResult>("/codex-import", payload),
     create: (body: ProjectCreate) => write<ProjectRoomDetail>("", body),
-    detail: (id: string, signal?: AbortSignal) => request<ProjectRoomDetail>(room(id), { signal }),
+    detail: (id: string, signal?: AbortSignal, refresh = false) =>
+      request<ProjectRoomDetail>(room(id) + "?refresh=" + refresh, { signal }),
     remove: (id: string) => request<{ ok: boolean; deleted_id: string }>(room(id), { method: "DELETE" }),
     update: (id: string, body: ProjectUpdate) => write<ProjectRoomDetail>(room(id) + "/state", body, "PATCH"),
     dispatch: (id: string, body: { expected_revision: number; slots: SlotTask[] }) =>
@@ -353,7 +354,7 @@ export function reconcileMessages(
         ...old,
         id: item.message_id, request_id: item.request_id, role: "assistant", status: "running",
         text: (old?.text ?? "") + item.delta, lastSeq: item.seq,
-        created_at: old?.created_at ?? new Date().toISOString(), activities: old?.activities ?? [],
+        created_at: old?.created_at ?? new Date().toISOString(), activities: item.activities ?? old?.activities ?? [],
       };
     } else {
       if (old && typeof old.id === "number") {
@@ -362,7 +363,8 @@ export function reconcileMessages(
       }
       next = item;
       if (old && "lastSeq" in old && !terminal(item) && typeof item.id === "number") {
-        next = { ...item, text: old.text.startsWith(item.text) ? old.text : item.text, lastSeq: old.lastSeq };
+        next = { ...item, text: old.text.startsWith(item.text) ? old.text : item.text,
+          activities: old.activities.length ? old.activities : item.activities, lastSeq: old.lastSeq };
       }
     }
     if (index < 0) result.push(next);

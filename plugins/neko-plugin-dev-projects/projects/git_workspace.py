@@ -5,10 +5,12 @@ import os
 import re
 import subprocess
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from pathlib import Path
-from threading import Timer
+from threading import Lock, Timer
+from time import monotonic
 
 from fastapi import HTTPException
 
@@ -152,7 +154,7 @@ def integration(project, slot):
     return name
 
 
-def registered(repo):
+def _list_worktrees(repo):
     # Use NUL separation so quoted paths and embedded newlines stay unambiguous.
     for entry in git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0"):
         fields = dict(line.partition(" ")[::2] for line in entry.split("\0") if line)
@@ -160,10 +162,38 @@ def registered(repo):
             yield fields["worktree"], fields["branch"]
 
 
-def external_path(repo, name, branch):
+@dataclass
+class _Registration:
+    lock: Lock = field(default_factory=Lock)
+    expires: float = 0
+    entries: tuple = ()
+
+
+@lru_cache(maxsize=64)
+def _registration(repo, mtime_ns):
+    # Parallel slots in one repository share a single cold lookup.
+    return _Registration()
+
+
+def registered(repo):
+    worktrees = Path(repo) / ".git" / "worktrees"
+    try:
+        cached = _registration(repo, worktrees.stat().st_mtime_ns)
+    except OSError:
+        # A linked checkout may have a .git file instead of a directory.
+        return tuple(_list_worktrees(repo))
+    with cached.lock:
+        if monotonic() >= cached.expires:
+            cached.entries = tuple(_list_worktrees(repo))
+            cached.expires = monotonic() + 1
+        return cached.entries
+
+
+def external_path(repo, name, branch, *, fresh=False):
     path = local_directory(name)
     require(str(path) == name and path != repo, "工作树路径无效")
-    refs = [ref for cwd, ref in registered(repo) if cwd == name]
+    entries = _list_worktrees(repo) if fresh else registered(repo)
+    refs = [ref for cwd, ref in entries if cwd == name]
     require(
         len(refs) == 1 and refs[0].startswith("refs/heads/"), "工作树未在目标仓库注册"
     )
@@ -264,7 +294,8 @@ def workdir(project, slot):
 def _drop_ref(repo, branch, sha):
     ref = "refs/heads/" + branch
     # Never detach a user's checkout or follow a symbolic ref into another branch.
-    require(all(other != ref for _, other in registered(repo)))
+    # Branch switches need not change the worktrees directory timestamp.
+    require(all(other != ref for _, other in _list_worktrees(repo)))
     git(repo, "update-ref", "--no-deref", "-d", ref, sha)
 
 
@@ -275,7 +306,7 @@ def _remove_owned_tree(project, slot, path):
     branch = f"neko/slot/{project['slug']}/{slot['slot_id']}"
     require(slot["workspace"] == "worktree" and slot["branch"] == branch)
     repo = slot_repo(project, slot)
-    external_path(repo, str(path), branch)
+    external_path(repo, str(path), branch, fresh=True)
     # The checkout can contain untracked artifacts. A nested repository,
     # however, is never part of the managed checkout.
     for parent, dirs, files in os.walk(path, onerror=unreadable):
@@ -391,7 +422,9 @@ def snapshot(project, slot):
     sha = head(path, slot["branch"])
     git(path, "merge-base", "--is-ancestor", slot["_base"], sha)
     dirty = status(path)
-    files = stats(path, slot["_base"], () if dirty else (sha,))
+    files = {}
+    if dirty or sha != slot["_base"]:
+        files = stats(path, slot["_base"], () if dirty else (sha,))
     for item in dirty:
         name = item[3:]
         files.setdefault(
@@ -455,7 +488,7 @@ def integrate(project, slot, plan, cleanup):
     repo = slot_repo(project, slot)
     ref = "refs/heads/" + integration(project, slot)
     checkout = None
-    for name, branch in registered(repo):
+    for name, branch in _list_worktrees(repo):
         if branch == ref:
             require(
                 name == slot.get("_integration_path") and checkout is None,

@@ -97,7 +97,9 @@ def by_thread(thread_id: str):
 
 
 @router.get("/{project_id}")
-def detail(project_id: str):
+def detail(project_id: str, refresh: bool = True):
+    if not refresh:
+        return store.detail(store.read(project_id))
     return store.refresh(project_id)
 
 

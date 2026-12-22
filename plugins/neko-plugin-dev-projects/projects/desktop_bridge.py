@@ -168,7 +168,7 @@ async def send_anchor_turn(
         )
 
         while not cancel_event.is_set() and (deadline is None or loop.time() < deadline):
-            await asyncio.sleep(0.45)
+            await asyncio.sleep(0.18)
             if cancel_event.is_set():
                 break
             try:

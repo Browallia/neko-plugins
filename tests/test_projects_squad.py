@@ -413,6 +413,7 @@ def test_messages_idempotency_stream_and_cursor(client, room):
     stream = [e for e in client.published if e["type"] != "project_updated"]
     assert [e["type"] for e in stream] == [
         "project_turn_started",
+        "project_message_delta",  # live, redacted activity
         "project_message_delta",
         "project_message_delta",
         "project_turn_done",
@@ -420,8 +421,9 @@ def test_messages_idempotency_stream_and_cursor(client, room):
     assert all(
         e["message_id"] == assistant["id"] and e["request_id"] == rid for e in stream
     )
-    assert [e["seq"] for e in stream[1:3]] == [1, 2]
-    assert "".join(e["delta"] for e in stream[1:3]) == assistant["text"]
+    assert [e["seq"] for e in stream[1:-1]] == [1, 2, 3]
+    assert stream[1]["activities"] == assistant["activities"]
+    assert "".join(e["delta"] for e in stream[1:-1]) == assistant["text"]
     assert SECRET not in str(client.published) + str(results) + str(page)
     with module("host").database() as db:
         assert SECRET not in str(

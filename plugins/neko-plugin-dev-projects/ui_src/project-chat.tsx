@@ -49,7 +49,8 @@ function reduceFeed(feed: Feed, action: Action): Feed {
   if (action.type === "project_message_delta") {
     const previous = pending.get(action.message_id);
     if (previous && action.seq <= previous.seq) return feed;
-    pending.set(action.message_id, { ...action, delta: (previous?.delta ?? "") + action.delta });
+    pending.set(action.message_id, { ...action, delta: (previous?.delta ?? "") + action.delta,
+      activities: action.activities ?? previous?.activities });
     return { ...feed, pending };
   }
   if (action.type === "project_turn_done") {

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from uuid import uuid4
 
@@ -294,6 +295,65 @@ def finish(pid, sid, rid, status, text, activities, brief_revision):
     ]
 
 
+# Keep partial markers too: the runner may split "sk-" after just "s".
+_LABELS = (
+    "api_key api-key apikey password passwd passphrase secret token cookie "
+    "access_key access-key accesskey private_key private-key privatekey 密码 口令 "
+    "验证码 授权码 设备码"
+).split() + ["api key"]
+_LABELS.extend(
+    name + sep + "code"
+    for name in ("auth", "device", "user", "verification")
+    for sep in ("_", "-", " ", "")
+)
+_URL_SCHEMES = (
+    "http https ftp postgres postgresql mysql redis mongodb mongodb+srv amqp ssh"
+).split()
+_TOKENS = (
+    "sk- ghp_ gho_ ghs_ ghu_ ghr_ github_pat_ glpat- akia asia "
+    "xoxb- xoxa- xoxp- xoxr- xoxs- eyj"
+).split()
+_MARKERS = [
+    *_TOKENS, *_LABELS, "bearer ", "basic ", "authorization:",
+    *(scheme + "://" for scheme in _URL_SCHEMES),
+]
+_MAX_MARKER = max(map(len, _MARKERS))
+_PARTIAL_MARKER = re.compile(
+    r"(?i)(?<![a-z0-9])(?:"
+    + "|".join(sorted({re.escape(m[:i]) for m in _MARKERS for i in range(1, len(m))}))
+    + r")\Z"
+)
+_CREDENTIAL_TAIL = re.compile(
+    rf"""(?ix)(?<![a-z0-9])
+    (?:
+        (?:{"|".join(_TOKENS)}|(?:bearer|basic)[ \t]+)
+        [a-z0-9._~+/=-]*
+        |(?:--[a-z][a-z0-9_-]*|{"|".join(map(re.escape, _LABELS))})
+         ["'\x60]?(?:(?:[ \t]*[:=：是为][ \t]*|[ \t]+)
+         ["'\x60]?[a-z0-9._~+/=!@\#$%^&*-]*(?::[0-9]*[a-z]*)?)?
+        |authorization["'\x60]?[ \t]*[:=][^\r\n]*
+        |(?:{"|".join(map(re.escape, _URL_SCHEMES))})://[^/\s]*
+    )\Z"""
+)
+_PEM_START = "-----BEGIN "
+_PUNCTUATION = re.compile(r"[，。！？、：；,.!?:;\r\n]")
+
+
+def _safe_prefix(text):
+    start = text.find(_PEM_START)
+    if start < 0:
+        start = len(text)
+        for size in range(min(len(text), len(_PEM_START) - 1), 0, -1):
+            if text.endswith(_PEM_START[:size]):
+                start -= size
+                break
+    if match := _CREDENTIAL_TAIL.search(text, 0, start):
+        start = match.start()
+    if match := _PARTIAL_MARKER.search(text, max(0, start - _MAX_MARKER), start):
+        start = match.start()
+    return start
+
+
 class Conversation:
     def __init__(self, pid, sid, executor):
         self.pid, self.sid = pid, sid
@@ -349,6 +409,10 @@ class Conversation:
     async def step(self, step):
         if self.active:
             activities.record(self.activities, step)
+            self.seq += 1
+            self.emit(
+                "message_delta", seq=self.seq, delta="", activities=self.activities.copy()
+            )
 
     async def progress(self, title):
         await self.step(dict(kind="progress", title=title))
@@ -362,12 +426,14 @@ class Conversation:
     async def delta(self, chunk):
         if not self.active:
             return
-        # A credential may span arbitrarily many runner chunks. Keep unfinished
-        # lines private, including the entire tail of a possible PEM block.
         self.buffer += chunk
-        if "\n" in chunk and "-----BEGIN " not in self.buffer:
-            lines, self.buffer = self.buffer.rsplit("\n", 1)
-            self.flush(redact_secrets(lines + "\n"))
+        split = _safe_prefix(self.buffer)
+        if split >= 8 or _PUNCTUATION.search(self.buffer, 0, split):
+            prefix, self.buffer = self.buffer[:split], self.buffer[split:]
+            # If "service" was already sent, the leading separator in
+            # "_token=..." would prevent the field detector from matching.
+            offset = 1 if re.match(r"[_-](?=[a-zA-Z])", prefix) else 0
+            self.flush(prefix[:offset] + redact_secrets(prefix[offset:]))
 
     async def complete(self, uid, text, status):
         if not self.active or uid != self.row["id"]:

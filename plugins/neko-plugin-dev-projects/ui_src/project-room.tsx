@@ -16,7 +16,7 @@ type RoomProps = {
 
 export function ProjectRoom({ client, id, subscribeEvents, slotId, selectSlot, back }: RoomProps) {
   const [revision, setRevision] = useState(0);
-  const detail = useProjectDetail(client, id, revision);
+  const detail = useProjectDetail(client, id, revision, true);
   const { room, error, refresh, busy } = detail;
   // Only the contract tab is local. A member tab follows the hash, even on back/forward.
   const [contractOpen, setContractOpen] = useState(false);
@@ -27,10 +27,10 @@ export function ProjectRoom({ client, id, subscribeEvents, slotId, selectSlot, b
     if (slotId) selectSlot(undefined);
   }
   useProjectEvents(subscribeEvents, event => {
-    if (event.type === "sync") refresh();
+    if (event.type === "sync") detail.reload();
     else if (event.project_id === id && event.type === "project_updated") {
       if (event.revision > revision) setRevision(previous => Math.max(previous, event.revision));
-      else refresh();
+      else detail.reload();
     }
   });
   const progress = room?.summary.criteria_progress;
