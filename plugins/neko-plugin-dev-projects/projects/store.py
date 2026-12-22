@@ -74,7 +74,7 @@ def running(project):
     )
 
 
-def _attention(state, active, *, notify=False):
+def _attention(state, active):
     gate = state["active_gate"]
     if gate and gate["status"] == "open":
         return "待拍板：" + gate["title"]
@@ -87,10 +87,14 @@ def _attention(state, active, *, notify=False):
             for name in slot["outside_touches"] + slot["forbid_violations"]
         ):
             return slot["handle"] + " 有越界改动"
-        if notify and slot["stage"] == "waiting" and slot["activity"] == "waiting":
+        if slot["stage"] == "waiting" and slot["activity"] == "waiting":
             continue  # Dependency queues do not require human intervention.
         if slot["activity"] in ("failed", "waiting"):
-            return slot["handle"] + " 需要处理"
+            reason = {"blocked": "受阻", "escalated": "已上报"}.get(slot["stage"], "等待中")
+            if slot["activity"] == "failed":
+                reason = "执行失败"
+            receipt = (slot.get("receipt_summary") or "").strip()
+            return slot["handle"] + " " + reason + (" · " + receipt[:160] if receipt else "")
     return ""
 
 
@@ -102,10 +106,13 @@ def summary(project):
     state = project["state"]
     active = active_slots(project)
     attention = _attention(state, active)
+    gate = state["active_gate"]
     lifecycle = (
         "archived"
         if project["archived_at"]
         else "needs_you"
+        if gate and gate["status"] == "open"
+        else "exception"
         if attention
         else "active"
         if running(project)
@@ -174,6 +181,10 @@ def gate_options(gate):
     return {f"choice_{i}": o for i, o in enumerate(options)}
 
 
+def needs_notification(info):
+    return info["lifecycle"] == "needs_you" and info["watch_level"] != "off"
+
+
 def project_attention(project):
     state = project["state"]
     pid = project["id"]
@@ -182,16 +193,14 @@ def project_attention(project):
     inbox = host.ctx.attention
     link = "#projects/" + pid
     gate = state["active_gate"]
-    watched = not project["archived_at"] and level != "off"
-    active = active_slots(project)
-    summary = _attention(state, active, notify=True)
+    info = summary(project)
     common = dict(
         revision=revision,
         title=project["title"],
         origin_message_id=project["origin_message_id"],
         deep_link=link,
     )
-    if watched and gate and gate["status"] == "open":
+    if needs_notification(info):
         options = [
             dict(
                 id=key,
@@ -204,7 +213,7 @@ def project_attention(project):
         inbox.upsert(
             "gate:" + pid,
             level="decision",
-            summary=summary,
+            summary=info["attention_summary"],
             **common,
             decision=dict(
                 title=gate["title"],
@@ -219,30 +228,12 @@ def project_attention(project):
         )
     else:
         inbox.resolve("gate:" + pid, revision=revision)
-    blocker = _attention(dict(state, active_gate=None), active, notify=True)
-    if watched and blocker:
-        inbox.upsert(
-            "blocked:" + pid,
-            level="followup",
-            summary=blocker,
-            **common,
-            facts=dict(
-                blockers=state["open_blockers"],
-                receipts=[
-                    s["receipt_summary"]
-                    for s in active
-                    if s["stage"] in ("blocked", "escalated")
-                ],
-            ),
-        )
-    else:
-        inbox.resolve("blocked:" + pid, revision=revision)
+    # Retire legacy inbox entries even if the project revision has not changed.
+    inbox.resolve("blocked:" + pid, revision=revision)
     if (
-        watched
-        and level == "milestones"
-        and not summary
-        and not running(project)
-        and not any(s["stage"] == "waiting" for s in active)
+        level == "milestones"
+        and info["lifecycle"] == "idle"
+        and not any(s["stage"] == "waiting" for s in info["slot_pulse"])
         and state["criteria"]
         and all(c["verified_at"] for c in state["criteria"])
     ):
@@ -258,7 +249,7 @@ def project_attention(project):
 
 
 def update_badge(items):
-    host.ctx.set_nav_badge(sum(summary(p)["lifecycle"] == "needs_you" for p in items))
+    host.ctx.set_nav_badge(sum(needs_notification(summary(p)) for p in items))
 
 
 def save(db, project):

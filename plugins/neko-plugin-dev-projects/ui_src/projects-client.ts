@@ -2,7 +2,7 @@ import type { Quote } from "./host-types";
 
 export const PROJECT_PLUGIN_ID = "neko-plugin-dev-projects";
 
-export type ProjectLifecycle = "needs_you" | "active" | "idle" | "archived";
+export type ProjectLifecycle = "needs_you" | "exception" | "active" | "idle" | "archived";
 export type SlotPulse = { slot_id: string; handle: string; stage: string; activity: string };
 export type ProjectSummary = {
   id: string;
@@ -288,13 +288,14 @@ export function createProjectsClient(api: ProjectApi) {
 export type ProjectsClient = ReturnType<typeof createProjectsClient>;
 
 export function groupProjectsForInbox(items: readonly ProjectSummary[]) {
-  const needsYou: ProjectSummary[] = [], active: ProjectSummary[] = [], archived: ProjectSummary[] = [];
+  const needsYou: ProjectSummary[] = [], exceptions: ProjectSummary[] = [], active: ProjectSummary[] = [], archived: ProjectSummary[] = [];
   for (const item of items) {
     if (item.lifecycle === "archived") archived.push(item);
     else if (item.lifecycle === "needs_you") needsYou.push(item);
+    else if (item.lifecycle === "exception") exceptions.push(item);
     else active.push(item);
   }
-  return { needsYou, active, archived };
+  return { needsYou, exceptions, active, archived };
 }
 
 // randomUUID is unavailable over plain HTTP on a LAN.

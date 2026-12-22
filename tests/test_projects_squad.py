@@ -272,7 +272,7 @@ def test_dirty_outside_forbid_and_rename(client, room, repo):
     dirty = client.get(room).json()
     assert dirty["slots"][0]["dirty_count"] == 1
     assert dirty["slots"][0]["forbid_violations"] == ["src/private/x"]
-    assert dirty["summary"]["lifecycle"] == "needs_you"
+    assert dirty["summary"]["lifecycle"] == "exception"
     commit(path)
     payload["expected_revision"] = client.get(room).json()["state"]["revision"]
     assert (
@@ -1469,7 +1469,7 @@ def test_settled_slots_do_not_drive_pulse_or_attention(client, room):
         )
     )
     summary = module("store").summary(project)
-    assert summary["lifecycle"] == "needs_you" and "dev" in summary["attention_summary"]
+    assert summary["lifecycle"] == "exception" and "dev" in summary["attention_summary"]
     assert [s["slot_id"] for s in summary["slot_pulse"]] == ["dev"]
     dev = project["slots"][-1]
     dev.update(
@@ -1479,7 +1479,7 @@ def test_settled_slots_do_not_drive_pulse_or_attention(client, room):
     )
     assert module("store").summary(project)["lifecycle"] == "idle"
     dev["outside_touches"].append("src/.codex-squad/file")
-    assert module("store").summary(project)["lifecycle"] == "needs_you"
+    assert module("store").summary(project)["lifecycle"] == "exception"
     project["slots"].pop()
     project["state"]["open_blockers"] = [dict(summary="decision")]
     assert module("store").summary(project)["attention_summary"] == "decision"
@@ -2326,7 +2326,7 @@ summary: missing API
     assert slot["deliverables"] == [
         dict(kind="report", label="check", target="./review.md")
     ]
-    assert client.get(room).json()["summary"]["lifecycle"] == "needs_you"
+    assert client.get(room).json()["summary"]["lifecycle"] == "exception"
 
 
 def test_native_receipt(client):
@@ -2557,7 +2557,6 @@ def test_controlled_project_tools_and_attention(client, room):
     ).is_success
     assert [(row["level"], row["status"]) for row in items()] == [
         ("decision", "resolved"),
-        ("followup", "resolved"),
         ("followup", "resolved"),
     ]
     assert all(row["origin_message_id"] == 17 for row in items())
@@ -2988,3 +2987,49 @@ def test_desktop_turns_resume_and_redact(client, repo, monkeypatch):
     response = client.post(turns, json=body)
     assert SECRET not in response.text
     assert json.loads(list(response.iter_lines())[-1])["status"] == "failed"
+
+
+def test_exception_badge_and_legacy_inbox_cleanup(client, room):
+    store = module("store")
+    project = store.read(room.split("/")[-1])
+    package = manager.host().get(ID)
+    state = project["state"]
+    key = "blocked:" + project["id"]
+    with storage.database() as db:
+        db.execute(
+            """INSERT INTO attention_items
+            (plugin_id,item_key,revision,level,title,created_at,updated_at)
+            VALUES(?,?,?,'followup','legacy','now','now')""",
+            (ID, key, state["revision"]),
+        )
+    state["open_blockers"] = [dict(summary="waiting for SDK")]
+    store.project_attention(project)
+    store.update_badge([project])
+    assert store.summary(project)["lifecycle"] == "exception"
+    assert package.badge["badge_count"] == 0
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT status FROM attention_items WHERE item_key=?", (key,)
+            ).fetchone()[0]
+            == "resolved"
+        )
+    state["active_gate"] = dict(status="open", title="ship?")
+    assert store.summary(project)["lifecycle"] == "needs_you"
+    store.update_badge([project])
+    assert package.badge["badge_count"] == 1
+    project["watch_level"] = "off"
+    store.update_badge([project])
+    assert package.badge["badge_count"] == 0
+    state.update(active_gate=None, open_blockers=[])
+    project["slots"] = [
+        dict(
+            slot_id="test",
+            handle="test",
+            stage="waiting",
+            activity="waiting",
+            outside_touches=[],
+            forbid_violations=[],
+        )
+    ]
+    assert store.summary(project)["lifecycle"] == "idle"

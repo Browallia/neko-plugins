@@ -96,9 +96,9 @@ const delta = {
 const json = (data: unknown) => Response.json(data);
 
 test("inbox keeps backend ordering, grouping idle with active", () => {
-  const items = [summary("a"), summary("b", "archived"), summary("c", "needs_you"), summary("d", "idle")];
+  const items = [summary("a"), summary("b", "archived"), summary("c", "needs_you"), summary("d", "idle"), summary("e", "exception")];
   assert.deepEqual(groupProjectsForInbox(items), {
-    needsYou: [items[2]], active: [items[0], items[3]], archived: [items[1]],
+    needsYou: [items[2]], exceptions: [items[4]], active: [items[0], items[3]], archived: [items[1]],
   });
 });
 
@@ -1124,4 +1124,15 @@ test("inbox locks an outdated Gate during list refresh and lets the user retry l
   await ui.type(".pr-gate textarea", "仅限内测");
   await ui.click("批准");
   assert.deepEqual(writes, [{ expected_revision: 4, resolve_gate: { id: "plan", status: "approved", resolution_text: "仅限内测" } }]);
+});
+
+test("an exception is visible without a decision card or a detail request", async t => {
+  const item = { ...summary("review", "exception"), attention_summary: "Review 受阻" };
+  const ui = await mount(t, async path => {
+    assert.ok(path.startsWith("plugins/neko-plugin-dev-projects/api/projects?"));
+    return json({ items: [item] });
+  });
+  assert.match(ui.host.textContent, /存在异常/);
+  assert.match(ui.host.querySelector('[data-lifecycle="exception"]')!.textContent, /Review 受阻/);
+  assert.doesNotMatch(ui.host.textContent, /等你处理|还没有进行中的项目/);
 });

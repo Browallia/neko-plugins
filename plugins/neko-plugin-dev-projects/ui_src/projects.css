@@ -119,6 +119,8 @@
   background: linear-gradient(115deg, var(--accent-soft), var(--bg-surface) 65%);
   border-color: var(--accent-ring);
 }
+.pr-card[data-lifecycle="exception"] { border-inline-start: 3px solid #ce882f; }
+.pr-card[data-lifecycle="exception"] p { margin: 4px 0; color: var(--text-secondary); white-space: pre-line; }
 .pr-card[data-selected="true"] { border-color: var(--accent-primary); box-shadow: 0 0 0 2px var(--accent-ring); }
 .pr-card label.pr-project-link {
   display: flex;

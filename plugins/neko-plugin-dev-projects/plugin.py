@@ -230,7 +230,7 @@ class Companion(PluginBase):
 
     async def build_briefing_section(self, request):
         items = [store.summary(p) for p in await asyncio.to_thread(store.projects)]
-        pending = [s for s in items if s["lifecycle"] == "needs_you"]
+        pending = [s for s in items if store.needs_notification(s)]
         return BriefingSection(
             section_id="projects",
             title="研发项目",

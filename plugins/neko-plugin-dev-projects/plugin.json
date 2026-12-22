@@ -149,7 +149,7 @@
     },
     {
       "name": "watch_project",
-      "description": "按用户要求设置关注级别，decisions 关注拍板和阻塞，milestones 还关注完成",
+      "description": "按用户要求设置关注级别，off 静默，decisions 仅提醒待拍板事项，milestones 还提醒全部验收完成。普通异常保留在项目页",
       "parameters": {
         "type": "object",
         "properties": {

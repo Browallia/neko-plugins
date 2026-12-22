@@ -64,8 +64,8 @@ export function ProjectInbox({ client, subscribeEvents, open }: InboxProps) {
     return () => controller.abort();
   }, [client, version, expanded]);
 
-  const { needsYou, active, archived } = groupProjectsForInbox(page?.items ?? []);
-  const visible = expanded ? [...needsYou, ...active, ...archived] : [...needsYou, ...active];
+  const { needsYou, exceptions, active, archived } = groupProjectsForInbox(page?.items ?? []);
+  const visible = [...needsYou, ...exceptions, ...active, ...(expanded ? archived : [])];
   const selected = visible.filter(item => selection?.has(item.id));
   const toArchive = selected.filter(item => item.lifecycle !== "archived");
   const all = visible.length > 0 && selected.length === visible.length;
@@ -186,8 +186,9 @@ export function ProjectInbox({ client, subscribeEvents, open }: InboxProps) {
         <h2 className="pr-attention"><Sparkles aria-hidden />等你处理 <small>Needs You · {needsYou.length}</small></h2>
         {cards(needsYou)}
       </>}
+      {!!exceptions.length && <><h2>存在异常 <small>{exceptions.length}</small></h2>{cards(exceptions)}</>}
       {!!active.length && <><h2>推进中 <small>{active.length}</small></h2>{cards(active)}</>}
-      {!selection && page && !active.length && !needsYou.length && <div className="pr-empty">
+      {!selection && page && !exceptions.length && !active.length && !needsYou.length && <div className="pr-empty">
         <FolderGit2 aria-hidden /><h2>还没有进行中的项目</h2><p>从 Codex 继续已有的小队，或新建一个项目。</p>
         {importButton}
       </div>}
@@ -349,6 +350,7 @@ function ProjectCard({ item, client, open, refresh, refreshing, checked, toggle,
       </> : <button disabled={busy} onClick={() => change("archive")}><Archive aria-hidden />归档</button>)}
     </div>
     {error && <Notice text={error} />}
+    {item.lifecycle === "exception" && <p>{item.attention_summary}</p>}
     {item.lifecycle === "needs_you" && (checked === undefined
       ? <Attention item={item} client={client} refresh={refresh} busy={busy || refreshing} />
       : <small>{item.attention_summary}</small>)}
