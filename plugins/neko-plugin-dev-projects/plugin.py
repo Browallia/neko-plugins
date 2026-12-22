@@ -201,18 +201,25 @@ class Companion(PluginBase):
         gate = project["state"]["active_gate"]
         if not gate or gate["status"] != "open":
             raise HTTPException(409, "待决事项已处理")
-        changes = mode != "option" or (
-            not gate["options"] and option_id == "changes"
-        )
-        if gate["options"] and option_id:
+        changes = mode != "option"
+        if changes:
+            option_id = None
+        elif not isinstance(option_id, str) or not option_id:
+            raise HTTPException(409, "选项已失效")
+        elif gate["options"]:
             choice = store.gate_options(gate).get(option_id)
             if not choice:
                 raise HTTPException(409, "选项已失效")
             option_id = choice["id"]
+        elif option_id in ("approve", "changes"):
+            changes = option_id == "changes"
+            option_id = None
+        else:
+            raise HTTPException(409, "选项已失效")
         resolution = models.Resolution(
             id=gate["id"],
             status="changes_requested" if changes else "approved",
-            option_id=option_id if gate["options"] else None,
+            option_id=option_id,
             resolution_text=resolution_text or ("已关闭" if changes else ""),
         )
         return await asyncio.to_thread(

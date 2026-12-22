@@ -2,7 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useId, useReducer, useState, ty
 import { CircleAlert, RefreshCw } from "lucide-react";
 import type { DecisionOption, SubscribeEvents } from "./host-types";
 import {
-  ProjectRequestError, type GateResolution, type ProjectEvent, type ProjectGate,
+  PROJECT_PLUGIN_ID, ProjectRequestError, type GateResolution, type ProjectEvent, type ProjectGate,
   type ProjectRoomDetail, type ProjectsClient, type SlotPulse,
 } from "./projects-client";
 import { DecisionCard, DialogClose, ModalDialog, SheetHandle } from "@neko/host-ui";
@@ -13,7 +13,7 @@ export function useProjectEvents(subscribe: ProjectEvents, onEvent: (event: Proj
   const receive = useEffectEvent(onEvent);
   useEffect(() => subscribe(event => {
     if (event.type === "sync") return receive({ type: "sync" });
-    if (event.type !== "plugin_event" || event.plugin_id !== "neko-plugin-dev-projects") return;
+    if (event.type !== "plugin_event" || event.plugin_id !== PROJECT_PLUGIN_ID) return;
     const { event: type, payload } = event;
     if (!payload || typeof payload.project_id !== "string" || (payload.type && payload.type !== type)) return;
     if (type === "project_updated" || type === "project_turn_started" ||

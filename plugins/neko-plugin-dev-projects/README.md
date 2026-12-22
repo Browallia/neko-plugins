@@ -1,14 +1,33 @@
 # 研发项目与桌面伴侣
 
-在 Neko 插件设置中启用。插件不启动桌面应用、Copilot 服务或常驻 Node 进程。请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
+在 Neko 0.9.4 或更高版本的插件设置中启用。插件不启动桌面应用、Copilot 服务或常驻 Node 进程。如需 Copilot 模型，请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
 
-启用后在「项目」工作台查看会话、工作树与验收进度，也可以在主聊处理关注项目的决策卡。首次启用会将旧版或旧主库的项目数据迁入 `$AGENT_HOME/plugin_data/neko-plugin-dev-projects/projects.sqlite3`。前端工作台源码位于 `ui_src/`，由 `node scripts/build_dev_projects_ui.mjs` 确定性打包为 `ui/workbench.js` 与 `ui/workbench.css`。停用后保留插件数据，项目 API 返回 404。
+启用后在「项目」工作台查看会话、工作树与验收进度，也可以在主聊处理关注项目的决策卡。首次启用时，如果插件项目表为空，会从旧版 `dev-projects/projects.sqlite3` 迁入项目数据到 `$AGENT_HOME/plugin_data/neko-plugin-dev-projects/projects.sqlite3`。前端工作台源码位于 `ui_src/`，将 `PA_HOST` 指向已安装前端依赖的宿主，或设置 `NEKO_FRONTEND_NODE_MODULES` 后，由 `node scripts/build_dev_projects_ui.mjs` 确定性打包为 `ui/workbench.js` 与 `ui/workbench.css`。停用后保留插件数据，项目 API 返回 404。
+
+## ChatGPT Desktop 协议桥
+
+桌面客户端通过 `CODEX_CLI_PATH` 启动 `desktop_app_server.mjs`。需要 Node 24，无需安装 npm 包。以下变量须传给桌面应用进程，已启动的进程需要重新启动才会读取。请使用可信插件目录的绝对路径。
+
+```sh
+export CODEX_CLI_PATH="/absolute/path/plugins/neko-plugin-dev-projects/desktop_app_server.mjs"
+export NEKO_REAL_CODEX_BIN="/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+export NEKO_AGENT_URL="http://127.0.0.1:8000"
+# 如果安装器未保留可执行位
+test -x "$CODEX_CLI_PATH" || chmod u+x "$CODEX_CLI_PATH"
+"$CODEX_CLI_PATH" --version
+```
+
+- 确保桌面进程的 `PATH` 包含 Node。原生 CLI 依次从 `NEKO_REAL_CODEX_BIN`、`PATH`、上述应用内路径寻找，跳过代理自身。宿主的 `CODEX_BIN` 仍须指向真实 CLI。非 `app-server` 命令直接交给原生 CLI。
+- 默认连接本机 8000 端口，仅接受回环源。启用鉴权后通过环境变量 `NEKO_AGENT_TOKEN` 传入 Bearer 令牌，避免写入命令参数或仓库。插件离线时仍可使用原生模型。若启动时未连接，恢复服务后重启桌面应用。外部请求失败会返回错误，避免重复投递或把消息转发给其他引擎。
+- 新建会话时从原生模型列表选择 `neko/<引擎>/<模型>`。草稿选模仅在当前窗口生效，保留原生 `config.toml`。临时标题由原生模型生成。外部会话支持文本输入，调用宿主的只读评审模式，切换引擎请新建会话。
+- 侧栏读取会遵循自动同步设置，自动隐藏已同步项目中标记隐藏的后台成员。主会话、等待处理或失败的成员保持可见。隐藏不影响按 ID 读取原生线程。
+- 插件 API 位于 `/api/plugins/neko-plugin-dev-projects/api/projects`。通过 `GET /desktop-models` 和 `GET /desktop-sidebar` 获取模型和隐藏线程 ID。用 `POST /desktop-threads` 新建外部会话、`GET /desktop-threads` 列出会话、`GET /desktop-threads/{id}` 读取记录。向 `POST /desktop-turns` 提交 `thread_id` 和 `text`，按行读取 JSON 回执、增量和最终状态。历史记录保存在插件自有 SQLite。
 
 ## 诊断和同步
 
 - **检测桌面端**读取 `/Applications/ChatGPT.app/Contents/Info.plist` 的版本。可在设置修改应用路径。
 - **同步 Copilot 桥**检查本地模型目录（默认 `~/.codex-copilot/models.json`）和桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。若使用独立的 bridgeHome，请将目录文件改为其下的 `models.json`。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。启用或更改配置时也会检测。成功后原子注册到 `$AGENT_HOME/runtime/codex_provider.json`，权限为 0600。检测失败或禁用会撤销本实例注册。修复后再次点击同步。
-- **同步 Codex Squad**调用 Neko 的 Codex 自动同步逻辑，沿用项目删除标记和活跃项目筛选。项目及消息由 Neko SQLite 管理。
+- **同步 Codex Squad**默认读取 `~/.codex/squads-v2`，插件设置 `codex_squads_dir` 优先于环境变量 `NEKO_CODEX_SQUADS_DIR`。同步时沿用项目删除标记和活跃项目筛选。项目及消息由 Neko SQLite 管理。
 
 ## 手动配置
 

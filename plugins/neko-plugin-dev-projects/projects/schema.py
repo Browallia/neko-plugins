@@ -29,3 +29,13 @@ def ensure_schema(db):
             db.execute(f"ALTER TABLE project_messages ADD COLUMN {name} {kind}")
     db.execute("""CREATE INDEX IF NOT EXISTS project_feed
                   ON project_messages (project_id, slot_id, id)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS desktop_threads (
+        id TEXT PRIMARY KEY, model TEXT NOT NULL, cwd TEXT NOT NULL,
+        preview TEXT NOT NULL DEFAULT '', session_id TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS desktop_turns (
+        id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES desktop_threads(id),
+        prompt TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id)""")

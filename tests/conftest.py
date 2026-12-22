@@ -7,13 +7,9 @@ from pathlib import Path
 
 import pytest
 
-HOST = Path(
-    os.environ.get(
-        "PA_HOST", str(Path(__file__).resolve().parents[2] / "personal-agent")
-    )
-)
+HOST = Path(os.environ.get("PA_HOST", ".")).resolve()
 if not (HOST / "backend/plugins/sdk.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 0.8.0 checkout")
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 0.9.4+ checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402

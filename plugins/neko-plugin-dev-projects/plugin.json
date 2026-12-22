@@ -8,7 +8,7 @@
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "0.9.3",
+  "min_pa_version": "0.9.4",
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
@@ -24,9 +24,7 @@
     "briefing"
   ],
   "permissions": [
-    "host:info",
     "storage:own",
-    "secrets:own",
     "runtime:invoke",
     "attention:publish"
   ],

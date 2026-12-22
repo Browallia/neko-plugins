@@ -8,9 +8,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const hostNodeModules =
   process.env.NEKO_FRONTEND_NODE_MODULES ||
-  path.resolve(repoRoot, "../neko-agent/frontend/node_modules");
+  (process.env.PA_HOST ? path.resolve(process.env.PA_HOST, "frontend/node_modules") : path.join(repoRoot, "node_modules"));
 
-const requireFromHost = createRequire(path.join(hostNodeModules, "_resolver.js"));
+const requireFromHost = createRequire(path.resolve(hostNodeModules, "_resolver.js"));
 const esbuild = requireFromHost("esbuild");
 
 const pluginDir = path.join(repoRoot, "plugins/neko-plugin-dev-projects");
@@ -38,6 +38,7 @@ const hostBridgePlugin = {
 };
 
 const result = await esbuild.build({
+  absWorkingDir: pluginDir,
   entryPoints: [entryPoint],
   bundle: true,
   write: false,
@@ -49,9 +50,9 @@ const result = await esbuild.build({
   jsx: "automatic",
   treeShaking: true,
   minifySyntax: true,
-  minifyWhitespace: false,
+  minifyWhitespace: true,
   legalComments: "none",
-  nodePaths: [hostNodeModules],
+  nodePaths: [path.resolve(hostNodeModules)],
   plugins: [hostBridgePlugin],
 });
 

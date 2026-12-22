@@ -3,9 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire, isBuiltin, registerHooks } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import type { AppEvent } from "../../neko-agent/frontend/src/hooks/use-events.ts";
-import { initialView, useAppHistory } from "../../neko-agent/frontend/src/hooks/use-plugin-history.ts";
+import { pathToFileURL } from "node:url";
 import {
   createOptimisticMessage, createProjectsClient, groupProjectsForInbox, messageKey, ProjectRequestError,
   parseProjectHash, projectHash, readProjectDraft, reconcileMessages, saveProjectDraft,
@@ -13,10 +11,10 @@ import {
   type ProjectRoomDetail, type ProjectSummary, type SlotView,
 } from "../plugins/neko-plugin-dev-projects/ui_src/projects-client.ts";
 
-const hostFrontend = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../neko-agent/frontend",
-);
+import type { HostEvent as AppEvent } from "../plugins/neko-plugin-dev-projects/ui_src/host-types.ts";
+if (!process.env.PA_HOST) throw new Error("Set PA_HOST to the Neko host checkout");
+const hostFrontend = path.resolve(process.env.PA_HOST, "frontend");
+const hostSource = (file: string) => pathToFileURL(path.join(hostFrontend, "src", file)).href;
 const hostRequire = createRequire(path.join(hostFrontend, "package.json"));
 const ts = hostRequire("typescript");
 
@@ -56,11 +54,12 @@ const { createRoot } = await import("react-dom/client");
 const ReactMod = await import("react");
 const { act, createElement, useRef, useState } = ReactMod;
 const jsxRuntimeMod = await import("react/jsx-runtime");
-const { CatThinking } = await import("../../neko-agent/frontend/src/components/cat-thinking.tsx");
-const { QuoteBlock, QuoteButton, ToolChips } = await import("../../neko-agent/frontend/src/components/chat-blocks.tsx");
-const { DecisionCard, cleanStreamingDecisionText } = await import("../../neko-agent/frontend/src/components/decision-card.tsx");
-const { Markdown } = await import("../../neko-agent/frontend/src/components/markdown.tsx");
-const { DialogClose, dismissDialog, ModalDialog, SheetHandle } = await import("../../neko-agent/frontend/src/components/modal-dialog.tsx");
+const { initialView, useAppHistory } = await import(hostSource("hooks/use-plugin-history.ts"));
+const { CatThinking } = await import(hostSource("components/cat-thinking.tsx"));
+const { QuoteBlock, QuoteButton, ToolChips } = await import(hostSource("components/chat-blocks.tsx"));
+const { DecisionCard, cleanStreamingDecisionText } = await import(hostSource("components/decision-card.tsx"));
+const { Markdown } = await import(hostSource("components/markdown.tsx"));
+const { DialogClose, dismissDialog, ModalDialog, SheetHandle } = await import(hostSource("components/modal-dialog.tsx"));
 const { createWorkbench } = await import("../plugins/neko-plugin-dev-projects/ui/workbench.js");
 const ProjectsPanel = createWorkbench({
   React: ReactMod,
@@ -68,8 +67,8 @@ const ProjectsPanel = createWorkbench({
   ui: { CatThinking, QuoteBlock, QuoteButton, ToolChips, DecisionCard, cleanStreamingDecisionText, Markdown, ModalDialog, DialogClose, SheetHandle, dismissDialog },
 });
 const routes = [{ route_hash: "#projects" }];
-const { OpenMarkdownArtifact } = await import("../../neko-agent/frontend/src/components/artifact-links.tsx");
-const { MarkdownArtifactPreview } = await import("../../neko-agent/frontend/src/components/markdown-artifact-preview.tsx");
+const { OpenMarkdownArtifact } = await import(hostSource("components/artifact-links.tsx"));
+const { MarkdownArtifactPreview } = await import(hostSource("components/markdown-artifact-preview.tsx"));
 loader.deregister();
 
 function summary(id: string, lifecycle: ProjectSummary["lifecycle"] = "active"): ProjectSummary {

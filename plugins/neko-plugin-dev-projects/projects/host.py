@@ -20,6 +20,8 @@ def initialize(context):
         raise ValueError("数据库路径禁止符号链接")
     with database(prev_plugin if prev_plugin.is_file() else None) as db:
         ensure_schema(db)
+        # A previous gateway may have stopped mid-stream. Never replay its input.
+        db.execute("UPDATE desktop_turns SET status='failed' WHERE status='inProgress'")
         if not prev_plugin.is_file() or db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
             return
         tables = {

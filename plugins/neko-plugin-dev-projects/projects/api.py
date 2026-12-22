@@ -5,9 +5,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import briefs, codex_sync, git_workspace, host, models, runtime, store
+from . import briefs, codex_sync, desktop, git_workspace, host, models, runtime, store
 
 
 class ProjectRoute(APIRoute):
@@ -40,8 +41,36 @@ def create(body: models.Create):
 
 
 @router.get("/desktop-sidebar")
-def sidebar():
+def sidebar(sync: bool = False):
+    if sync and host.ctx.config["codex_desktop_sync"]:
+        codex_sync.auto_sync()
     return store.desktop_sidebar()
+
+
+@router.get("/desktop-models")
+def desktop_models():
+    return desktop.catalog()
+
+
+@router.post("/desktop-threads")
+def desktop_create(body: desktop.NewThread):
+    return desktop.create(body)
+
+
+@router.get("/desktop-threads")
+def desktop_list():
+    return {"threads": desktop.threads()}
+
+
+@router.get("/desktop-threads/{thread_id}")
+def desktop_read(thread_id: str):
+    return desktop.read(thread_id)
+
+
+@router.post("/desktop-turns")
+def desktop_turn(body: desktop.NewTurn):
+    turn = desktop.begin(body)
+    return StreamingResponse(desktop.stream(body, turn), media_type="application/x-ndjson")
 
 
 @router.get("/codex-candidates")

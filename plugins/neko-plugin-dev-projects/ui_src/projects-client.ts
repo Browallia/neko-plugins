@@ -1,5 +1,7 @@
 import type { Quote } from "./host-types";
 
+export const PROJECT_PLUGIN_ID = "neko-plugin-dev-projects";
+
 export type ProjectLifecycle = "needs_you" | "active" | "idle" | "archived";
 export type SlotPulse = { slot_id: string; handle: string; stage: string; activity: string };
 export type ProjectSummary = {
@@ -235,7 +237,7 @@ export function parseProjectHash(hash: string, root = "#projects"): { projectId?
 export function createProjectsClient(api: ProjectApi) {
   // The shell supplies the API prefix, agent credentials and auth failure handling.
   async function request<T>(path: string, options?: RequestInit): Promise<T> {
-    const response = await api("plugins/neko-plugin-dev-projects/api/projects" + path, options);
+    const response = await api(`plugins/${PROJECT_PLUGIN_ID}/api/projects` + path, options);
     if (!response.ok) {
       const { detail } = await response.json().catch(() => ({}));
       const message = typeof detail === "string" ? detail : detail?.message;
@@ -280,7 +282,7 @@ export function createProjectsClient(api: ProjectApi) {
     send: (id: string, body: SendMessage) => write<SendResult & { run_state: RunState }>(room(id) + "/messages", body),
     steer: (id: string, slotId: string, body: SendMessage) =>
       write<SendResult & { slot: SlotView }>(slot(id, slotId) + "/steer", body),
-    desktopSidebar: () => request<{ projects: SidebarProject[] }>("/desktop-sidebar"),
+    desktopSidebar: () => request<{ projects: SidebarProject[]; hidden_ids: string[]; hidden_thread_ids: string[] }>("/desktop-sidebar"),
   };
 }
 export type ProjectsClient = ReturnType<typeof createProjectsClient>;

@@ -113,18 +113,23 @@ async def send_anchor_turn(
         except httpx.HTTPError as exc:
             return RunnerResult(text=None, error=f"读取桌面主会话状态失败（{type(exc).__name__}）")
 
-        if pre.status_code in (403, 404):
+        if pre.status_code in (401, 403, 404):
             return None
         if pre.status_code == 410:
             return RunnerResult(text=None, error="桌面主会话已删除，无法继续发送。")
-        baseline_ids: set[str] = set()
-        if pre.is_success:
-            try:
-                for item in pre.json().get("messages") or []:
-                    if isinstance(item, dict) and isinstance(item.get("id"), str):
-                        baseline_ids.add(item["id"])
-            except ValueError:
-                pass
+        if not pre.is_success:
+            return RunnerResult(text=None, error=f"读取桌面主会话状态失败（HTTP {pre.status_code}）")
+        try:
+            baseline = pre.json()
+            messages = baseline.get("messages") if isinstance(baseline, dict) else None
+            if not isinstance(messages, list):
+                raise ValueError
+        except ValueError:
+            return RunnerResult(text=None, error="桌面主会话状态无效。")
+        baseline_ids = {
+            item["id"] for item in messages
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
 
         try:
             resp = await client.post(
@@ -138,16 +143,8 @@ async def send_anchor_turn(
             return RunnerResult(text=None, error=f"发送至桌面主会话失败（{type(exc).__name__}）")
 
         if not resp.is_success:
-            detail = ""
-            try:
-                payload = resp.json()
-                if isinstance(payload, dict):
-                    detail = str(payload.get("error") or payload.get("message") or "")
-            except ValueError:
-                detail = resp.text[:200]
             return RunnerResult(
-                text=None,
-                error=detail or f"桌面主会话暂不可投递（HTTP {resp.status_code}）",
+                text=None, error=f"桌面主会话暂不可投递（HTTP {resp.status_code}）",
             )
 
         try:
@@ -177,7 +174,7 @@ async def send_anchor_turn(
             try:
                 poll = await client.get(feed_url, headers=auth_headers)
                 if not poll.is_success:
-                    continue
+                    return RunnerResult(text=None, error=f"读取桌面回复失败（HTTP {poll.status_code}）")
                 feed = poll.json()
             except (httpx.HTTPError, ValueError):
                 continue

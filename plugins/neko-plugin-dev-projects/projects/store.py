@@ -302,7 +302,26 @@ def desktop_sidebar():
                 hidden.add(project["id"])
             else:
                 visible.append(sidebar(project))
-    return {"projects": visible, "hidden_ids": sorted(hidden)}
+    # A thread can occur in several squads. Human attention always wins.
+    keep = {item["anchor_thread_id"] for item in visible}
+    workers = set()
+    for item in visible:
+        for member in item["members"]:
+            thread = member["thread_id"]
+            if not thread:
+                continue
+            needs_user = {"waiting", "failed"}.intersection(
+                (member["stage"], member["activity"])
+            )
+            if member["sidebar_hidden"] and not needs_user:
+                workers.add(thread)
+            else:
+                keep.add(thread)
+    return {
+        "projects": visible,
+        "hidden_ids": sorted(hidden),
+        "hidden_thread_ids": sorted(workers - keep),
+    }
 
 
 def sidebar(project):

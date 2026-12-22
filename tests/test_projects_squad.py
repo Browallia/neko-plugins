@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from backend.api.plugins import router
@@ -1252,12 +1252,13 @@ def test_candidates_selection_archive_fallback_and_idempotency(
     ).json()["items"][0]["archived_at"]
     assert len(client.get(BASE).json()["items"]) == 1
     assert len(client.get(BASE + "?include_archived=true").json()["items"]) == 4
-    monkeypatch.delenv("NEKO_CODEX_SQUADS_DIR")
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert all(
-        i["already_imported"]
-        for i in client.get(BASE + "/codex-candidates").json()["items"]
-    )
+    monkeypatch.delenv("NEKO_CODEX_SQUADS_DIR")
+    squads = squads.rename(home / "squads-v2")
+    defaults = client.get(BASE + "/codex-candidates").json()
+    assert defaults["source_dir"] == str(squads)
+    assert len(defaults["items"]) == 4
+    assert all(i["already_imported"] for i in defaults["items"])
     source = squads / "live/state.json"
     data = json.loads(source.read_text())
     data["state"].update(title="revised", revision=13)
@@ -1731,6 +1732,7 @@ def test_desktop_sidebar_hidden_ids_follow_archive_delete_and_reimport(
     assert client.get(url).json() == {
         "projects": [projections["desk"]],
         "hidden_ids": [pid],
+        "hidden_thread_ids": ["member"],
     }
     assert client.delete(BASE + "/desk").is_success
     with monkeypatch.context() as patch:
@@ -1745,6 +1747,7 @@ def test_desktop_sidebar_hidden_ids_follow_archive_delete_and_reimport(
         assert client.get(url).json() == {
             "projects": [],
             "hidden_ids": sorted([pid, "desk"]),
+            "hidden_thread_ids": [],
         }
 
     assert client.patch(
@@ -1753,6 +1756,7 @@ def test_desktop_sidebar_hidden_ids_follow_archive_delete_and_reimport(
     assert client.get(url).json() == {
         "projects": [projections[pid]],
         "hidden_ids": ["desk"],
+        "hidden_thread_ids": [],
     }
     assert client.post(IMPORT, json=dict(squad_ids=["desk"])).is_success
     restored = client.get(url).json()
@@ -1773,6 +1777,7 @@ def test_desktop_sidebar_deduplicates_hidden_ids(client, room):
     assert client.get(BASE + "/desktop-sidebar").json() == {
         "projects": [],
         "hidden_ids": [pid],
+        "hidden_thread_ids": [],
     }
 
 
@@ -2838,3 +2843,148 @@ def test_isolated_sqlite_never_touches_main_db_and_migrates_prev_plugin(tmp_path
             assert db.execute("SELECT id FROM projects").fetchone()[0] == "host_owned"
         with sqlite3.connect(tmp_path / f"plugin_data/{ID}/projects.sqlite3") as db:
             assert db.execute("SELECT id FROM project_tombstones").fetchone()[0] == "gone"
+
+
+@pytest.mark.parametrize(
+    "custom,mode,choice,status",
+    [
+        (False, "option", "approve", "approved"),
+        (False, "option", "changes", "changes_requested"),
+        (True, "option", "choice_0", "approved"),
+        (True, "dismiss", "choice_0", "changes_requested"),
+    ],
+)
+def test_decision_requires_current_card_option(
+    client, room, custom, mode, choice, status
+):
+    gate = dict(
+        id="g",
+        kind="blueprint",
+        title="选择",
+        question="确认？",
+        options=[dict(id="中文", label="通过")] if custom else [],
+    )
+    assert client.patch(
+        room + "/state", json=dict(expected_revision=1, patch=dict(active_gate=gate))
+    ).is_success
+    plugin = manager.host().get(ID).instance
+
+    def decide(option, action):
+        return asyncio.run(
+            plugin.resolve_attention_decision(
+                "gate:" + room.split("/")[-1],
+                option_id=option,
+                mode=action,
+                expected_revision=2,
+                resolution_text="",
+            )
+        )
+
+    for bad in (None, "", [], "approve" if custom else "Approve", "中文", " changes "):
+        with pytest.raises(HTTPException) as exc:
+            decide(bad, "option")
+        assert (exc.value.status_code, exc.value.detail) == (409, "选项已失效")
+        assert client.get(room).json()["state"]["active_gate"]["status"] == "open"
+    resolved = decide(choice, mode)["state"]["active_gate"]
+    assert resolved["status"] == status
+    if mode != "option":
+        assert resolved["resolution_text"] == "已关闭"
+
+
+def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
+    import httpx
+
+    bridge = module("desktop_bridge")
+    monkeypatch.setattr(
+        bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", SECRET)
+    )
+    row = dict(reply_to=None, text="消息", request_id="id")
+    calls = []
+
+    async def send(self, request, **kwargs):
+        assert request.headers["Authorization"] == "Bearer " + SECRET
+        calls.append(request.method)
+        code = codes.pop(0)
+        return httpx.Response(
+            code, json={"messages": [], "sent": True, "error": SECRET}
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    for codes in ([401], [403], [404], [502], [200, 401], [200, 302], [200, 200, 500]):
+        calls.clear()
+        fallback = codes[0] in (401, 403, 404)
+        status = codes[-1]
+        result = asyncio.run(
+            bridge.send_anchor_turn(dict(id="p"), row, asyncio.Event(), None, None)
+        )
+        assert not codes
+        if fallback:
+            assert result is None and calls == ["GET"]
+        else:
+            assert str(status) in result.error and SECRET not in result.error
+
+
+def test_sidebar_keeps_human_and_anchor_threads(client, live):
+    assert client.get(BASE + "/desktop-sidebar").json()["projects"] == []
+    assert client.get(BASE + "/desktop-sidebar?sync=true").json()["hidden_thread_ids"] == ["member"]
+    store = module("store")
+    with store.database(True) as db:
+        p = store.load(db, "desk")
+        worker = p["slots"][0]
+        p["slots"].extend(
+            [
+                dict(worker, slot_id="main", thread_id=p["anchor_thread_id"]),
+                dict(
+                    worker, slot_id="wait", thread_id="needs-input", activity="waiting"
+                ),
+                dict(worker, slot_id="fail", thread_id="error", activity="failed"),
+                dict(worker, slot_id="pin", thread_id="visible", sidebar_hidden=False),
+                dict(worker, slot_id="dup", thread_id="error"),
+            ]
+        )
+        store.save(db, p)
+    assert client.get(BASE + "/desktop-sidebar").json()["hidden_thread_ids"] == [
+        "member"
+    ]
+
+
+def test_desktop_turns_resume_and_redact(client, repo, monkeypatch):
+    monkeypatch.setattr(
+        runners, "available_routes", lambda: {"claude": ["test"], "codex": ["native"]}
+    )
+    monkeypatch.setattr(
+        module("desktop").codex_catalog, "cli_effort_levels", lambda _: ("high",)
+    )
+    model = "neko/claude/test"
+    assert client.get(BASE + "/desktop-models").json()["models"] == [
+        dict(id=model, efforts=["high"])
+    ]
+    threads = BASE + "/desktop-threads"
+    assert (
+        client.post(threads, json=dict(model="neko/claude/unknown")).status_code == 409
+    )
+    thread = client.post(threads, json=dict(model=model, cwd=str(repo))).json()
+    body = dict(thread_id=thread["id"], text="问题", effort="high")
+    turns = BASE + "/desktop-turns"
+    assert client.post(turns, json={**body, "effort": "bad"}).status_code == 409
+    for i in range(2):
+        response = client.post(turns, json=body)
+        assert response.is_success and SECRET not in response.text
+        start, first, last, end = [json.loads(line) for line in response.iter_lines()]
+        assert first["delta"] == "开始\n" and last["delta"]
+        assert end["status"] == "completed"
+        assert client.calls[i]["target_model"] == "test"
+        assert client.calls[i]["require_session"] is bool(i)
+        saved = client.get(threads + "/" + thread["id"])
+        assert SECRET not in saved.text and "native-Desktop" not in saved.text
+        assert saved.json()["turns"][i]["id"] == start["turn_id"]
+    assert client.calls[1]["native_session_id"] == "native-Desktop"
+    assert client.get(threads).json()["threads"][0]["preview"] == "问题"
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError(SECRET)
+
+    client.port.executor = fail
+    response = client.post(turns, json=body)
+    assert SECRET not in response.text
+    assert json.loads(list(response.iter_lines())[-1])["status"] == "failed"
