@@ -201,6 +201,31 @@ def test_worktree_registration_and_clean_diff(projects, tmp_path, monkeypatch):
     assert (str(path), "refs/heads/renamed") in git.registered(repo)
 
 
+def test_rollout_cache_retries_only_missing_threads(projects, tmp_path, monkeypatch):
+    sync = projects.codex_sync
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    first = sessions / "rollout-date-first.jsonl"
+    second = sessions / "rollout-date-second.jsonl"
+    threads = {"first", "second"}
+    scans = []
+    find = sync._find_rollouts
+
+    def record(home, missing, active_only):
+        scans.append(set(missing))
+        return find(home, missing, active_only)
+
+    monkeypatch.setattr(sync, "_find_rollouts", record)
+    monkeypatch.setattr(sync, "monotonic", lambda: 10)
+    assert sync.rollout_files(tmp_path, threads) == {}
+    first.touch()
+    assert sync.rollout_files(tmp_path, threads) == {"first": first}
+    second.touch()
+    assert sync.rollout_files(tmp_path, threads) == {"first": first, "second": second}
+    assert sync.rollout_files(tmp_path, {"second"}) == {"second": second}
+    assert scans == [threads, threads, {"second"}]
+
+
 def test_rollout_cache_expiry_and_archive_rotation(projects, tmp_path, monkeypatch):
     sync = projects.codex_sync
     active = tmp_path / "sessions/rollout-date-thread-id.jsonl"
