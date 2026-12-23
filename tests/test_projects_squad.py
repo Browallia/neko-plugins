@@ -2818,6 +2818,19 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
         server.shutdown()
 
 
+def test_legacy_database_rejects_symlinked_directory(client, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    host = module("host")
+    ctx = host.ctx
+    (ctx.data_dir.parent / "dev-projects").symlink_to(tmp_path, target_is_directory=True)
+    # No probing outside storage:own by default; opt-in must reject the link.
+    monkeypatch.setattr(host, "ctx", ctx)
+    host.initialize(ctx)
+    with pytest.raises(ValueError, match="符号链接"):
+        host.initialize(replace(ctx, config={**ctx.config, "import_legacy_database": True}))
+
+
 def test_isolated_sqlite_never_touches_main_db_and_migrates_prev_plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(config, "ROOT", tmp_path)
@@ -2866,7 +2879,7 @@ def test_isolated_sqlite_never_touches_main_db_and_migrates_prev_plugin(tmp_path
     with TestClient(app) as api:
         assert api.patch(
             PLUGIN + "/config",
-            json={"config": {"copilot_bridge_enabled": False, "codex_desktop_sync": False}},
+            json={"config": {"copilot_bridge_enabled": False, "codex_desktop_sync": False, "import_legacy_database": True}},
         ).is_success
         assert api.post(PLUGIN + "/enable").json()["status"] == "active"
         assert api.get(BASE + "/old/messages").json()["messages"][0]["id"] == 23
@@ -2920,6 +2933,27 @@ def test_decision_requires_current_card_option(
     assert resolved["status"] == status
     if mode != "option":
         assert resolved["resolution_text"] == "已关闭"
+
+
+def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live, monkeypatch):
+    import httpx
+
+    assert sync_desktop(client) == ["desk"]
+    (live.parent.parent / "studio.json").write_text(json.dumps({"port": 1234, "token": "test"}))
+    methods = []
+
+    async def denied(self, request, **kwargs):
+        methods.append(request.method)
+        return httpx.Response(401)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", denied)
+    url = BASE + "/desk/messages"
+    assert client.post(url, json={"text": "继续", "request_id": str(uuid4())}).is_success
+    wait_until(lambda: not module("runtime")._workers)
+    assert methods == ["GET"]  # A preflight failure is safe to retry; no desktop POST.
+    task, = client.calls
+    assert task["require_session"] and task["native_session_id"] == "desktop"
+    assert client.get(url).json()["messages"][-1]["status"] == "done"
 
 
 def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):

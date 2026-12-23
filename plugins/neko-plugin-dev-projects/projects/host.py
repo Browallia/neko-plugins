@@ -14,15 +14,21 @@ def initialize(context):
     global ctx
     ctx = context
     root = ctx.data_dir
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    prev_plugin = root.parent / "dev-projects" / "projects.sqlite3"
-    if prev_plugin.is_symlink() or (root / "projects.sqlite3").is_symlink():
+    if root.parent.is_symlink() or root.is_symlink() or (root / "projects.sqlite3").is_symlink():
         raise ValueError("数据库路径禁止符号链接")
-    with database(prev_plugin if prev_plugin.is_file() else None) as db:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    legacy = None
+    if ctx.config.get("import_legacy_database"):
+        candidate = root.parent / "dev-projects" / "projects.sqlite3"
+        if candidate.parent.is_symlink() or candidate.is_symlink():
+            raise ValueError("旧版数据库路径禁止符号链接")
+        if candidate.is_file():
+            legacy = candidate
+    with database(legacy) as db:
         ensure_schema(db)
         # A previous gateway may have stopped mid-stream. Never replay its input.
         db.execute("UPDATE desktop_turns SET status='failed' WHERE status='inProgress'")
-        if not prev_plugin.is_file() or db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+        if legacy is None or db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
             return
         tables = {
             r[0]
@@ -47,12 +53,12 @@ def initialize(context):
 @contextmanager
 def database(legacy=None):
     with (
-        closing(sqlite3.connect(ctx.data_dir / "projects.sqlite3", timeout=15)) as db,
+        closing(sqlite3.connect(ctx.data_dir / "projects.sqlite3", timeout=15, uri=True)) as db,
         db,
     ):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         if legacy is not None:
-            db.execute("ATTACH DATABASE ? AS legacy", (str(legacy),))
+            db.execute("ATTACH DATABASE ? AS legacy", (legacy.as_uri() + "?mode=ro",))
             db.execute("BEGIN IMMEDIATE")
         yield db

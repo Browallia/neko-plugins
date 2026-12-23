@@ -9,7 +9,7 @@ import pytest
 
 HOST = Path(os.environ.get("PA_HOST", ".")).resolve()
 if not (HOST / "backend/plugins/sdk.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.0.0+ checkout")
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.2.0+ checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402

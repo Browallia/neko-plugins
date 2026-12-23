@@ -26,16 +26,28 @@
       "sha256": "6c989f183328657c8c710b2ec9aa6652f64d114b58ee7182698f52bd1cd0bdf1"
     },
     {
+      "id": "neko-plugin-custom-providers",
+      "name": "自定义模型与代理（Custom Providers）",
+      "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
+      "author": "Neko contributors",
+      "license": "MIT",
+      "latest_version": "0.1.1",
+      "min_pa_version": "1.1.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-custom-providers-0.1.1.tar.gz",
+      "sha256": "fe838a23fceba68e0f23bd1d0ccdb5bb2795ec38e8e16990172973d1003cb9c1"
+    },
+    {
       "id": "neko-plugin-dev-projects",
       "name": "研发项目与桌面伴侣",
       "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥。",
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "1.0.0",
-      "min_pa_version": "1.0.0",
+      "min_pa_version": "1.2.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.0.0.tar.gz",
-      "sha256": "9820cc8025e52be495db1aa187e1845729628527a9ae2cc49b5fdac68e955eda"
+      "sha256": "6ba4df0a75d64f4e1358e6b93bbecf70dd2b7f1973cbc6a3221205fb1e591aa1"
     },
     {
       "id": "neko-plugin-tunnel",

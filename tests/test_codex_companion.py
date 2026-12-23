@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import json
 import os
 import plistlib
@@ -207,8 +208,6 @@ def test_lifecycle(home, gateway, monkeypatch):
             for action in ("probe_desktop", "sync_copilot_bridge", "sync_codex_squads"):
                 assert (await host.action(ID, action))["ok"]
             assert codex_catalog.provider_for(MODEL)["base_url"] == gateway
-            import importlib
-
             desktop = importlib.import_module(
                 host.get(ID).modules.namespace + ".projects.desktop"
             )
@@ -241,6 +240,31 @@ def test_lifecycle(home, gateway, monkeypatch):
             await host.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.org/v1", "https://localhost.example.org", "https://127.0.0.1@example.org",
+    "http://user@localhost", "http://[::1]:65536", "http://127.0.0.1:0", "file:///tmp/bridge",
+])
+def test_bridge_rejects_non_loopback_before_network(home, monkeypatch, url):
+    import httpx
+
+    from backend.plugins.sdk import PluginContext
+
+    monkeypatch.syspath_prepend(str(REPO))
+    companion = importlib.import_module(f"plugins.{ID}.plugin").Companion
+    cfg = dict(copilot_base_url=url, copilot_bridge_enabled=True,
+               copilot_model_catalog_json=str(home / "models.json"))
+    plugin = companion(PluginContext(ID, cfg, {}, None, data_dir=home))
+    with pytest.raises(ValueError):
+        plugin.validate_config(cfg)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("invalid bridge URL reached network")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    assert not asyncio.run(plugin.sync_copilot_bridge()).ok
+    assert not (home / "runtime/codex_provider.json").exists()
 
 
 def test_node_to_projects(home, gateway):

@@ -484,7 +484,7 @@ class Conversation:
                     await self.finalize(bridged.text, "done")
                     await asyncio.to_thread(codex_sync.sync, self.pid, anchor_only=True)
                 return
-            if p.get("_source_dir"):
+            if p.get("_source_dir") and not p.get("anchor_thread_id"):
                 await self.finalize("原主会话通道不可用，未发送。", "failed")
                 return
         workdir = await asyncio.to_thread(git.workdir, p, s)

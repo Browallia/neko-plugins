@@ -232,6 +232,7 @@ async def send_anchor_turn(
 
         streamed = ""
         latest_text = ""
+        idle_polls = 0
         saw_running = False
         saw_new_user = False
         seen_step_states: dict[str, tuple[str, str]] = {}
@@ -258,6 +259,8 @@ async def send_anchor_turn(
             if feed.get("threadId") != project.get("anchor_thread_id"):
                 return RunnerResult(text=None, error="桌面主会话线程已变化，无法确认回复。")
             status = str(feed.get("status") or "")
+            if status in _INTERACTIVE_WAIT_STATES:
+                return RunnerResult(text=None, error="消息已发送，请在桌面原会话处理审批或交互确认。")
             if status in _ACTIVE_STATES:
                 saw_running = True
 
@@ -297,13 +300,16 @@ async def send_anchor_turn(
             ready_to_finish = (
                 saw_new_user if feed_has_turn_ids else (saw_running or saw_new_user or bool(latest_text))
             )
+            # A fast turn may finish between polls. Allow a short grace
+            # period for its final answer to appear in the feed.
+            idle_polls = idle_polls + 1 if feed_has_turn_ids and saw_new_user and status == "idle" else 0
             if ready_to_finish and status not in _ACTIVE_STATES:
                 if latest_text:
                     return RunnerResult(
                         text=latest_text,
                         meta={"thread_id": str(feed.get("threadId") or project["anchor_thread_id"])},
                     )
-                if saw_running:
+                if saw_running or idle_polls >= 3:
                     return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")
 
         if cancel_event.is_set():

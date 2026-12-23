@@ -11,6 +11,8 @@ from backend.core import storage
 from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
+PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, "neko-plugin-custom-providers"}
+
 
 def test_projects_registry_archive_installs_and_loads(root):
     async def check():
@@ -35,7 +37,7 @@ def test_registry_integrity_and_reproducibility(source_registry):
     spec.loader.exec_module(builder)
     raw = source_registry.read_bytes()
     entries = installer.registry_entries(raw)
-    assert set(entries) == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
+    assert set(entries) == PLUGIN_IDS
     for key, item in entries.items():
         package = REPO / "plugins" / key
         manifest = (
@@ -62,12 +64,15 @@ def test_registry_integrity_and_reproducibility(source_registry):
 
 def test_published_registry_references_valid_archives():
     entries = installer.registry_entries((REPO / "registry.json").read_bytes())
-    assert set(entries) == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
+    assert set(entries) == PLUGIN_IDS
+    assert entries[DEV_PROJECTS]["min_pa_version"] == "1.2.0"
     for key, item in entries.items():
         data = (REPO / item["download_url"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
-        assert json.loads(files["plugin.json"])["version"] == item["latest_version"]
+        manifest = json.loads(files["plugin.json"])
+        assert manifest["min_pa_version"] == item["min_pa_version"]
+        assert manifest["version"] == item["latest_version"]
 
 
 def test_registry_rejects_duplicate_entries():
@@ -84,7 +89,7 @@ def test_host_installation_for_both_plugins(root, kind):
         try:
             assert {
                 item["id"] for item in await host.registry(str(REPO / "registry.json"))
-            } == {BARK, TUNNEL, APPLE, DEV_PROJECTS}
+            } == PLUGIN_IDS
             await enable(host, BARK, kind)
             tunnel = await enable(host, TUNNEL, kind)
             assert len(tunnel.get_status_panel()["checklist"]) == 6

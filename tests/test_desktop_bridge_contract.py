@@ -137,10 +137,11 @@ def test_receipt_must_identify_the_same_thread_request_and_turn(monkeypatch, cha
     assert calls[1].read() == b'{"text":"hello","requestId":"request"}'
 
 
-def test_commentary_is_not_reported_as_final_reply(monkeypatch):
+@pytest.mark.parametrize("status", ["idle", "waitingOnApproval", "waitingOnUserInput"])
+def test_fast_turn_without_final_reply_is_bounded(monkeypatch, status):
     bridge = bridge_module()
     monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
-    cancel = asyncio.Event()
+    monkeypatch.setattr(bridge.config, "SUBTASK_TIMEOUT", 0)
     deltas = []
     calls = []
 
@@ -150,8 +151,8 @@ def test_commentary_is_not_reported_as_final_reply(monkeypatch):
             return httpx.Response(200, json={"threadId": "thread", "messageTurnIds": True, "messages": []})
         if request.method == "POST":
             return httpx.Response(200, json={"sent": True, "threadId": "thread", "requestId": "request", "turnId": "turn"})
-        asyncio.get_running_loop().call_soon(cancel.set)
-        return httpx.Response(200, json={"threadId": "thread", "status": "idle", "messages": [
+        assert len(calls) <= 5, "terminal turn polled indefinitely"
+        return httpx.Response(200, json={"threadId": "thread", "status": status, "messages": [
             {"id": "user", "turnId": "turn", "role": "user", "text": "hello"},
             {"id": "assistant", "turnId": "turn", "role": "assistant", "text": "working", "phase": "commentary"},
         ]})
@@ -163,8 +164,13 @@ def test_commentary_is_not_reported_as_final_reply(monkeypatch):
     result = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
-        cancel, delta, None,
+        asyncio.Event(), delta, None,
     ))
     assert result.text is None
-    assert result.error == "已停止等待桌面主会话回复。"
+    if status == "idle":
+        assert result.error == "桌面主会话已结束但未返回文本回复。"
+        assert len(calls) == 5
+    else:
+        assert "审批或交互确认" in result.error
+        assert len(calls) == 3
     assert deltas == []

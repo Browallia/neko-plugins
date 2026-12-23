@@ -134,9 +134,6 @@ def create(repo_path, default_branch, integration, cleanup: ExitStack):
 def directory(project, slot):
     root = host.ctx.data_dir
     base = root / "workspaces"
-    legacy = root.parents[1] / "projects"
-    if slot.get("worktree_path") == str(legacy / project["id"] / slot["slot_id"]):
-        base = legacy
     parent = base / project["id"]
     path = parent / slot["slot_id"]
     require(parent.parent == base and path.parent == parent and resolved(path) == path)

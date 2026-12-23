@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import plistlib
+import re
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -28,6 +30,21 @@ def desktop_version(app):
         plistlib.InvalidFileException,
     ):
         return None
+
+
+def loopback_bridge_url(url):
+    # Match the whole authority, not a hostname suffix. Reject credentials,
+    # alternate IP spellings and ambiguous separators before handing off to HTTPX.
+    if not isinstance(url, str) or re.search(r"[\s\\?#\x00-\x1f\x7f]", url):
+        raise ValueError("Copilot 桥必须使用本机回环 HTTP(S) 地址")
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parts.netloc, re.ASCII | re.I)
+        or parts.port == 0
+    ):
+        raise ValueError("Copilot 桥必须使用本机回环 HTTP(S) 地址")
+    return url.rstrip("/")
 
 
 def register(path, provider):
@@ -60,6 +77,9 @@ class Companion(PluginBase):
         return config.ROOT / "runtime/codex_provider.json"
 
     session = None
+
+    def validate_config(self, config):
+        loopback_bridge_url(config["copilot_base_url"])
 
     def get_api_router(self):
         return api.router
@@ -107,16 +127,16 @@ class Companion(PluginBase):
             self.unregister()
             self.bridge = "已关闭"
             return ActionResult(False, error=self.bridge)
-        provider = config.validate_codex_provider(
-            {
-                "name": "codex-copilot",
-                "base_url": cfg.get("copilot_base_url") or "http://127.0.0.1:22690",
-                "model_catalog_json": cfg.get("copilot_model_catalog_json")
-                or default_catalog(),
-                "http_headers": {"X-Codex-Copilot-Surface": "codex"},
-            }
-        )
         try:
+            provider = config.validate_codex_provider(
+                {
+                    "name": "codex-copilot",
+                    "base_url": loopback_bridge_url(cfg["copilot_base_url"]),
+                    "model_catalog_json": cfg.get("copilot_model_catalog_json")
+                    or default_catalog(),
+                    "http_headers": {"X-Codex-Copilot-Surface": "codex"},
+                }
+            )
             if not provider:
                 raise ValueError
             models = await asyncio.to_thread(codex_catalog.provider_models, provider)
@@ -124,7 +144,7 @@ class Companion(PluginBase):
                 self.unregister()
                 self.bridge = "模型目录不可用或没有可见模型"
                 return ActionResult(False, error=self.bridge)
-            async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=2, trust_env=False, follow_redirects=False) as client:
                 response = await client.get(provider["base_url"] + "/health")
                 health = response.raise_for_status().json()
             if (

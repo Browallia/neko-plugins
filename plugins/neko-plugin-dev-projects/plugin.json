@@ -8,7 +8,7 @@
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.0.0",
+  "min_pa_version": "1.2.0",
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
@@ -35,6 +35,13 @@
   "config_schema": {
     "type": "object",
     "properties": {
+      "import_legacy_database": {
+        "type": "boolean",
+        "title": "启用时从旧版 dev-projects 只读导入",
+        "description": "只在本插件项目表为空时迁入。默认不访问旧版插件数据目录。",
+        "default": false,
+        "x-tier": "advanced"
+      },
       "app_path": {
         "type": "string",
         "title": "ChatGPT.app 路径",
@@ -44,6 +51,7 @@
       "copilot_base_url": {
         "type": "string",
         "title": "Copilot 桥地址",
+        "description": "仅允许本机回环 HTTP(S) 地址，不跟随重定向。",
         "default": "http://127.0.0.1:22690",
         "x-tier": "advanced"
       },
