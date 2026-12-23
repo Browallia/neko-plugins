@@ -1,20 +1,21 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-0.9.0-brightgreen)](https://github.com/Browallia/neko-agent)
+[![Neko Host](https://img.shields.io/badge/Neko-1.1.0-brightgreen)](https://github.com/Browallia/neko-agent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
-**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 0.9.0 插件开发规范仓库。**
+**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 1.1.0 插件开发规范仓库。**
 
 本仓库统一维护官方可独立安装的插件源码、可复现打包归档（`dist/`）、宿主可读发布索引（`registry.json`）以及面向开发者和 AI 编程助手的插件开发标准。
 
-Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事件 Hook、Webhook 与受管后台服务外，自 **0.9.0** 起新增三类能力：
+Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事件 Hook、Webhook 与受管后台服务外，还支持四类扩展能力：
 
-- **插件自带 Skill（`bundled_skills`）**：随插件热加载领域提示词与分析流程，卸载时自动移除；
-- **双模式可视化看板（`views`）**：支持原生 6 种声明式组件与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报详情抽屉、快捷入口与配置页预览；
-- **周期简报与历史回看（`briefing`）**：接入宿主统一每日简报、每周报告与任意历史日期回看。
+- **动态模型执行器（`runtime_provider` / `runtime_providers`，1.1.0+）**：由插件动态注册自定义模型执行器（如 OpenAI / Anthropic 兼容中转站、本地模型网关或宿主托管的独立 Codex Profile），按能力声明接入主聊与后台子任务路由；
+- **插件自带 Skill（`bundled_skills`，0.9.0+）**：随插件热加载领域提示词与分析流程，卸载时自动移除；
+- **双模式可视化看板（`views`，0.9.0+）**：支持原生 6 种声明式组件与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报详情抽屉、快捷入口与配置页预览；
+- **周期简报与历史回看（`briefing`，0.9.0+）**：接入宿主统一每日简报、每周报告与任意历史日期回看。
 
-无论你想接入**苹果健康、股票/投资持仓、个人记账、阅读笔记、通知推送、内网穿透还是服务器监控**，都可以按同一套契约快速构建并分发插件。
+无论你想接入**自定义模型网关、苹果健康、股票/投资持仓、个人记账、阅读笔记、通知推送、内网穿透还是服务器监控**，都可以按同一套契约快速构建并分发插件。
 
 ---
 
@@ -36,48 +37,52 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 
 ## 官方插件清单
 
-当前仓库适配 **Neko 0.9.0** 宿主契约（各插件实际最低宿主版本见下表，全部遵循 MIT 协议）：
+当前仓库适配 **Neko 1.1.0** 宿主契约（各插件实际最低宿主版本见下表，全部遵循 MIT 协议）：
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
+| [**自定义模型与代理（Custom Providers）**](plugins/neko-plugin-custom-providers/README.md)<br>`neko-plugin-custom-providers` | `0.1.1` | `1.1.0` | `runtime_provider` `tools` `ui_slots` `views` | 接入 OpenAI / Anthropic 兼容中转站、本地模型网关及宿主托管的独立 Codex Profile（最多 16 个动态实例），通过插件 Vault 隔离管理凭证，供主聊与后台子任务选择及模型发现。 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
 
 ---
 
 ## 1 分钟用 AI Agent 开发你的专属插件
 
-Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Prompt 直接复制给 **Claude Code、Codex、Cursor** 等 AI 编程助手，替换最上方「我的插件需求」后，即可自动生成符合 **Neko 0.9.0** 规范的完整插件脚手架、用户图文教程与集成测试。
+Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Prompt 直接复制给 **Claude Code、Codex、Cursor** 等 AI 编程助手，替换最上方「我的插件需求」后，即可自动生成符合 **Neko 1.1.0** 规范的完整插件脚手架、用户图文教程与集成测试。
 
 > 建议在已签出本仓库的目录中运行，并将 `PA_HOST` 指向本地 [Neko](https://github.com/Browallia/neko-agent) 源码仓库以便 Agent 直接跑通校验与单测。
 
 ```markdown
-请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 0.9.0 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
+请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 1.1.0 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
 
 ### 我的插件需求
-- 插件 ID：neko-plugin-<你的领域短名，如 portfolio / ledger / reading>
+- 插件 ID：neko-plugin-<你的领域短名，如 portfolio / ledger / reading / provider>
 - 插件名称：<中文名称>
-- 核心场景：<用 2-4 句话说明数据源、同步/查询方式、想在对话中问什么、看板要展示什么、每日/每周简报要总结什么>
+- 核心场景：<用 2-4 句话说明数据源或模型接口、同步/查询方式、想在对话中问什么、看板要展示什么、每日/每周简报要总结什么>
 
 ### 必须落实的工程与规范要求
 1. **目录与清单（`plugins/<plugin-id>/`）**：
-   - 生成 `plugin.json`（`schema_version: "1.0"`, `min_pa_version: "0.9.0"`）、`plugin.py`（继承 `backend.plugins.sdk.PluginBase`）、`LICENSE`（MIT）和开发者向 `README.md`。
-   - 遵循最小权限原则：按需声明 `secrets:own`、`storage:own`、`network:outbound:<host>` 等权限；所有工具均为 `"exposure": "secondary"`，全名 `plugin__<plugin-id>__<tool-name>` ≤ 64 字符，只读查询优先标 `L0`。
+   - 生成 `plugin.json`（`schema_version: "1.0"`，按所选能力设置 `min_pa_version`，使用 `runtime_provider` 时须为 `"1.1.0"`）、`plugin.py`（继承 `backend.plugins.sdk.PluginBase`）、`LICENSE`（MIT）和开发者向 `README.md`。
+   - 遵循最小权限原则：按需声明 `secrets:own`、`storage:own`、`network:outbound:<host>`、`runtime:provider`、`runtime:codex_profile` 等权限；所有工具均为 `"exposure": "secondary"`，全名 `plugin__<plugin-id>__<tool-name>` ≤ 64 字符，只读查询优先标 `L0`。
 2. **简洁配置页**：
    - 默认展开区只放主路径必填字段，低频项放入 `"x-tier": "advanced"` 或 `"x-collapsed": true`；多模式场景用 `x-visible-when` / `x-required-when` 动态显隐；动作按钮分 `primary` / `secondary`，禁止把长教程或大段代码塞进表单描述。
 3. **文档严格分离（用户向 `docs/` vs 开发者向 `README.md`）**：
    - 在 `docs/` 下编写面向普通用户的最短上手教程（每步 ≤ 3 行，按模式分 `topics` 与 `match_config`），并在 `plugin.json` 中声明 `docs`。
    - 严禁生成或引用占位截图；图片未就绪时先留纯文字清晰步骤。
-4. **插件自带 Skill（`bundled_skills`）**：
+4. **插件自带 Skill（`bundled_skills`，按需）**：
    - 在 `skills/` 下提供 1–2 个 Skill 文件（领域提示词与分析流程，`.md`，单文件 ≤ 16 KiB），做到确定性计算由 `tools` 输出、Skill 只负责工具编排、缺数据降级、异常交叉验证与免责声明。
-5. **双模式看板（`views`）与按项实时渲染**：
+5. **双模式看板（`views`，按需）与按项实时渲染**：
    - 优先实现至少 1 个 `mode: "declarative"` 主看板（复用 6 种标准组件，开启 `quick_entry` 与 `default_live_render: true`）；如需自定义复杂图表再增加 `sandbox_html` 视图（严格离线零外链、无禁用标签、全部使用 `--neko-*` CSS 变量、≤ 256 KiB、提供 `fallback_markdown`）。
    - 核心分析工具返回结构化数据时附带 `_ui_view` 引用，不把 HTML 写入普通数据字段。
-6. **每日/每周简报与历史回看（`briefing`）**：
+6. **每日/每周简报与历史回看（`briefing`，按需）**：
    - 实现 `build_briefing_section`，支持 `daily` / `weekly` 及 `supports_history: true`，只读本地存储（≤ 3 秒），妥善处理有数据、空数据与历史日期场景，并附 `detail_view` 与 `ask_prompt`。
-7. **验证与打包流程**：
-   - 在 `tests/` 下编写集成测试，覆盖清单校验、核心工具、`views` 渲染、`briefing`（有数据 / 空数据 / 历史日期边界）与配置校验；
+7. **动态模型执行器（`runtime_provider`，按需，1.1.0+）**：
+   - 若注册自定义模型执行器，声明 `capabilities: ["runtime_provider"]`、`permissions: ["runtime:provider", "secrets:own"]` 与顶层 `runtime_providers`（需独立 Codex Profile 时增加 `supports_codex_profile: true` 与 `"runtime:codex_profile"`，严禁申请 `process:spawn:codex`）。
+   - 实现 `get_runtime_providers()`，动态密钥仅存入 `ctx.secret_vault` 并通过 `secret_name` 引用，禁止在配置、URL、请求头或工具参数中出现明文凭证。
+8. **验证与打包流程**：
+   - 在 `tests/` 下编写集成测试，覆盖清单校验、核心工具、配置校验及已启用的 `views` / `briefing` / `runtime_provider` 契约边界；
    - 运行 `python3 scripts/build_registry.py` 更新 `dist/` 与 `registry.json`；
    - 运行 `ruff check plugins scripts tests` 与 `pytest -q` 直至全部通过，并汇报改动文件与验证结果。
 ```
@@ -107,7 +112,7 @@ neko-plugins/
 
 ---
 
-## Neko 0.9.0 插件开发规范
+## Neko 1.1.0 插件开发规范
 
 本节列出了由宿主 `manifest.py`、`views.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染接口约束的核心规则。开发新插件、更新现有插件或让 AI 生成代码时均须遵守。
 
@@ -116,8 +121,8 @@ neko-plugins/
 | 约束维度 | 硬性要求 |
 | --- | --- |
 | **基础标识** | `schema_version` 固定 `"1.0"`；`id` 匹配 `^[a-z0-9][a-z0-9-]{2,47}$` 且与目录名一致；`name` / `description` / `license` 非空且 ≤ 160 字；`author` 为 `{"name": "..."}`。 |
-| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version ≤ 0.9.0`；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
-| **能力声明一致** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing` 中的任一项时，必须在 `capabilities` 中声明对应能力。 |
+| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version ≤ 1.1.0`（声明 `runtime_provider` 时须 `≥ 1.1.0`）；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
+| **能力声明一致** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing`、`runtime_providers` 中的任一项时，必须在 `capabilities` 中声明对应能力（`runtime_providers` 对应 `runtime_provider`）。 |
 | **工具分级与命名** | 工具全名 `plugin__<plugin-id>__<tool-name>` **≤ 64 字符**，`tool-name` 匹配 `^[a-z][a-z0-9_]{0,47}$`；全部声明 `"exposure": "secondary"`；`risk_level` 优先 `L0`（只读/无副作用），常规写 `L1`，高影响 `L2`；参数为自包含 Draft 2020-12 `object`（禁 `$ref`）。 |
 | **Webhook 约束** | 仅支持 `POST` + `{"type": "bearer_secret", "secret_field": "<x-secret 字段>"}`；`max_body_bytes` 默认 `2 MiB` / 上限 `10 MiB`；`rate_limit_per_min` 默认 `60` / 上限 `600`；`handler` 禁与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`、`build_briefing_section`、`render_view`）冲突。 |
 | **包体与安全约束** | 单包 ≤ `48 MiB`（归档 ≤ `24 MiB`），文件数 ≤ `4096`；禁软链、隐藏目录与 `__pycache__`；密钥字段禁设 `default`/`enum`/`const`，严禁向日志、状态面板、简报或视图回显明文密钥。 |
@@ -127,13 +132,15 @@ neko-plugins/
 
 | 权限 | 适用场景与限制 |
 | --- | --- |
-| `secrets:own` | 访问独立 `0600` 凭证库；`config_schema` 含任意 `"x-secret": true` 字段时必填。 |
+| `secrets:own` | 访问独立 `0600` 凭证库与动态 `ctx.secret_vault`；`config_schema` 含任意 `"x-secret": true` 字段或需动态存储多实例密钥时必填。 |
 | `storage:own` | 读写插件专属数据目录 `ctx.data_dir`（SQLite、本地缓存、同步游标）。 |
 | `host:info` | 读取宿主元信息 `ctx.host_info`（端口、绑定地址、`AGENT_TOKEN` 强度）。 |
 | `network:outbound:<host>` | 发起外网请求；目标域名固定时精确到域名（如 `network:outbound:api.day.app`），仅支持自建地址时使用 `network:outbound:*`。 |
 | `http:webhook` | 暴露 `/api/plugins/<plugin-id>/webhooks/<endpoint>`；需同时声明 `capabilities: ["webhooks"]`、`permissions: ["http:webhook", "secrets:own"]`。 |
 | `events:subscribe:<pattern>` | 订阅宿主事件（如 `events:subscribe:todo.due`、`events:subscribe:subtask.*`），`hooks` 中事件须被已授权模式覆盖。 |
-| `process:spawn:<binary>` | 启动受管外部进程（如 `cloudflared`、`tailscale`）；仅 `capabilities` 含 `"service"` 时允许。 |
+| `process:spawn:<binary>` | 启动受管外部进程（如 `cloudflared`、`tailscale`）；仅 `capabilities` 含 `"service"` 时允许。**禁止**与 `runtime_provider` 混用 `process:spawn:codex` / `process:spawn:codex.exe`。 |
+| `runtime:provider` | 注册动态模型执行器（1.1.0+）；声明 `capabilities: ["runtime_provider"]` 与顶层 `runtime_providers` 时必填，且要求 `min_pa_version ≥ 1.1.0`。 |
+| `runtime:codex_profile` | 通过宿主 `ctx.codex_profiles` 创建隔离的 Codex CLI Profile（1.1.0+）；`runtime_providers.supports_codex_profile` 为 `true` 时必填。 |
 
 </details>
 
@@ -336,6 +343,51 @@ return {
 
 ---
 
+### 7. 动态模型执行器（`runtime_provider` / `runtime_providers`，1.1.0+）
+
+自 **Neko 1.1.0** 起，插件可通过 `runtime_provider` 能力向宿主注册一个或多个模型执行器（参考官方实现 `plugins/neko-plugin-custom-providers/`），按声明的能力标签统一接入主聊模型选择器与后台子任务路由：
+
+- **清单声明与权限校验**：
+  - 声明 `capabilities` 包含 `"runtime_provider"`、`permissions` 包含 `"runtime:provider"` 且 `min_pa_version >= "1.1.0"`。
+  - 顶层 `runtime_providers` 对象仅允许 `mode`（`"static"` 或 `"dynamic"`，默认 `"dynamic"`）、`max_instances`（整数 `1–32`，默认 `16`）和 `supports_codex_profile`（布尔，默认 `false`）。
+  - 若 `supports_codex_profile` 为 `true`，必须同时申请 `"runtime:codex_profile"` 权限；**严禁**申请 `process:spawn:codex` 或 `process:spawn:codex.exe` 绕过宿主托管适配器。
+- **SDK 接口与上下文注入**：
+  - 插件类继承 `PluginBase` 并实现 `async def get_runtime_providers(self) -> Sequence[RuntimeProvider]`。
+  - 每个实例实现 `RuntimeProvider` 协议：`descriptor() -> ProviderDescriptor`、`async def health_check() -> ProviderHealth`、`async def list_models() -> Sequence[ModelDescriptor]`、`create_runner() -> RuntimeAdapter`（标准 HTTP 协议可用 `FunctionRuntimeAdapter` 封装）与 `async def aclose() -> None`。
+  - 宿主通过 `PluginContext` 注入：`ctx.secret_vault`（`PluginSecretVault`，需 `secrets:own`，支持 `list_keys` / `has` / `get` / `set` / `delete`）、`ctx.codex_profiles`（`CodexProfileFactory`，需 `runtime:codex_profile`）、`ctx.notify_providers_changed()`（配置或实例变更后异步通知宿主重新同步）与 `ctx.refresh_runtime_provider(provider_id)`（触发单个执行器模型与健康刷新）。
+- **运行时校验与能力路由**：
+  - 导出实例总数不得超过 `runtime_providers.max_instances`；`provider_id` 须匹配 `^[a-z][a-z0-9_-]{1,39}$`（2–40 字符），且不得与宿主内置 ID（`auto`、`local`、`agy`、`codex`、`claude`、`dsh`、`deepseek`、`ollama`）或其他已注册执行器冲突。
+  - `ProviderDescriptor.badge_color` 若非空，必须匹配 `^#[0-9a-fA-F]{6}$`。
+  - 通过 `ProviderCapabilities` 准确声明 `execution_kind`（`"api"` / `"codex_profile"`）、`supports_main_chat`、`supports_subtasks`、`supports_streaming`、`supports_tools`、`supports_vision`、`supports_native_tools`、`supports_reasoning_effort`、`supports_session_resume` 与 `supports_web_search`，宿主据此过滤与路由请求。
+- **凭证隔离与 Codex Profile 安全约束**：
+  - **严禁**在 JSON 配置草稿、服务 URL、`custom_headers` 或工具参数中保存/传入明文凭证；多实例动态密钥统一写入 `ctx.secret_vault`（独立 `0600` 存储并接入宿主全局日志脱敏），配置中仅保留 `secret_name` 引用。
+  - 独立 Codex Profile 必须通过 `ctx.codex_profiles.create_adapter(CodexProfileSpec(...))` 创建，仅传递结构化参数与 `secret_name` 引用，禁止传入原始 CLI 参数、任意环境变量或明文密钥；删除实例时须调用 `cleanup_profile(profile_id)` 清理隔离目录。
+  - 本地 HTTP 仅限显式放行后的回环地址（`localhost`、`127.0.0.1`、`[::1]`），非回环地址应强制使用 HTTPS。
+
+<details>
+<summary><strong><code>runtime_providers</code> 清单声明示例</strong></summary>
+
+```json
+"min_pa_version": "1.1.0",
+"capabilities": ["runtime_provider", "tools", "ui_slots", "views"],
+"permissions": [
+  "runtime:provider",
+  "runtime:codex_profile",
+  "network:outbound:*",
+  "storage:own",
+  "secrets:own"
+],
+"runtime_providers": {
+  "mode": "dynamic",
+  "max_instances": 16,
+  "supports_codex_profile": true
+}
+```
+
+</details>
+
+---
+
 ## 本地调试、测试与发布流程
 
 ### 1. 本地调试与安装源
@@ -384,6 +436,7 @@ Neko 运行的是安装时复制到宿主目录的独立快照，仅修改工作
 - [ ] 如含 `bundled_skills`，位于 `skills/*.md`（≤ 16 KiB，≤ 4 个），计算与推理分离并含免责声明；
 - [ ] 如含 `views`，首选 `declarative` 6 种组件；`sandbox_html` 满足严格离线零外链、无禁用标签、`--neko-*` 主题变量、≤ 256 KiB 且提供 `fallback_markdown`；
 - [ ] 如含 `briefing`，只读本地快读不阻塞外网同步，并已覆盖有数据、空数据、历史日期与周报边界测试；
+- [ ] 如含 `runtime_provider`，`min_pa_version ≥ 1.1.0`，已声明 `runtime:provider`（含 Codex Profile 时加 `runtime:codex_profile` 且禁 `process:spawn:codex`），动态凭证仅存 `ctx.secret_vault` 且实例 ID 不与内置执行器冲突；
 - [ ] 已运行 `python3 scripts/build_registry.py` 同步更新 `dist/` 与 `registry.json`，并通过 `ruff` 与 `pytest`。
 
 ## 许可证
