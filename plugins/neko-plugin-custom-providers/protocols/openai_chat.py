@@ -1,6 +1,6 @@
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
 
-from .common import call, thinking, usage
+from .common import DONE, call, obj, thinking, usage
 
 PATH = "/chat/completions"
 
@@ -34,7 +34,7 @@ def tokens(u):
     return usage(
         u.get("prompt_tokens"),
         u.get("completion_tokens"),
-        u.get("prompt_tokens_details", {}).get("cached_tokens"),
+        obj(u.get("prompt_tokens_details")).get("cached_tokens"),
     )
 
 
@@ -51,21 +51,29 @@ def complete(data):
 
 
 async def events(frames):
-    calls, reason = {}, None
+    calls, reason, has_content = {}, None, False
     async for frame in frames:
+        if frame is DONE:
+            if calls or has_content:
+                reason = reason or ("tool_calls" if calls else "stop")
+            break
+        frame = obj(frame)
+        if frame.get("error"):
+            raise RuntimeFailure("上游生成失败")
         if frame.get("usage"):
             yield tokens(frame["usage"])
-        for choice in frame.get("choices", [])[:1]:
-            delta = choice["delta"]
+        for choice in (frame.get("choices") or [])[:1]:
+            delta = obj(choice.get("delta"))
             if delta.get("content"):
+                has_content = True
                 yield RuntimeEvent("delta", delta["content"])
             if delta.get("reasoning_content"):
                 yield thinking(delta["reasoning_content"])
-            for chunk in delta.get("tool_calls", []):
-                tc = calls.setdefault(chunk["index"], call("", "", ""))
+            for index, chunk in enumerate(delta.get("tool_calls") or []):
+                tc = calls.setdefault(chunk.get("index", index), call("", "", ""))
                 tc["id"] += chunk.get("id") or ""
                 for key in ("name", "arguments"):
-                    tc["function"][key] += chunk.get("function", {}).get(key) or ""
+                    tc["function"][key] += obj(chunk.get("function")).get(key) or ""
             reason = choice.get("finish_reason") or reason
     if not reason:
         raise RuntimeFailure("上游流提前结束")

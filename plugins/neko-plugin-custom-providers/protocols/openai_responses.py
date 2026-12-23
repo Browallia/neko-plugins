@@ -1,6 +1,6 @@
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
 
-from .common import call, thinking, usage
+from .common import call, obj, thinking, usage
 
 PATH = "/responses"
 
@@ -37,9 +37,13 @@ def payload(turn, options):
         ]
     return {
         "model": turn.model,
-        "instructions": "\n\n".join(instructions),
+        **(
+            {"instructions": text}
+            if (text := "\n\n".join(filter(None, instructions)).strip())
+            else {}
+        ),
         "input": items,
-        "stream": True,
+        "stream": turn.stream_response,
         **({"reasoning": {"effort": turn.effort}} if turn.effort else {}),
         **(
             {"tools": [{"type": "function", **t["function"]} for t in turn.tools]}
@@ -49,39 +53,85 @@ def payload(turn, options):
     }
 
 
+def function_call(item):
+    cid, name, args = (item.get(key) for key in ("call_id", "name", "arguments"))
+    if not cid or not name or not all(isinstance(v, str) for v in (cid, name, args)):
+        raise RuntimeFailure("上游工具调用无效")
+    return call(cid, name, args or "{}")
+
+
+def finish(response, items, incomplete=False):
+    if response.get("error") or response.get("status") == "failed":
+        raise RuntimeFailure("上游生成失败")
+    u = obj(response.get("usage"))
+    if u:
+        yield usage(
+            u.get("input_tokens"),
+            u.get("output_tokens"),
+            obj(u.get("input_tokens_details")).get("cached_tokens"),
+        )
+    # Prefer authoritative terminal output when both it and SSE fragments exist.
+    calls = {}
+    for item in response.get("output") or []:
+        if obj(item).get("type") == "function_call":
+            tc = function_call(item)
+            calls[tc["id"]] = tc
+    for item in items:
+        if item.get("call_id") not in calls:
+            tc = function_call(item)
+            calls[tc["id"]] = tc
+    if calls:
+        yield RuntimeEvent("tool_calls", list(calls.values()))
+    reason = (
+        "length"
+        if incomplete or response.get("status") == "incomplete"
+        else "tool_calls"
+        if calls
+        else "stop"
+    )
+    yield RuntimeEvent("done", meta={"finish_reason": reason})
+
+
+def complete(response):
+    for item in response.get("output") or []:
+        for part in item.get("content") or []:
+            if part.get("type") == "output_text":
+                yield RuntimeEvent("delta", part["text"])
+    yield from finish(response, ())
+
+
 async def events(frames):
-    calls = []
+    items = {}
     async for frame in frames:
-        kind = frame["type"]
-        if kind == "response.output_text.delta":
+        kind = obj(frame).get("type")
+        if kind in ("response.failed", "error"):
+            raise RuntimeFailure("上游生成失败")
+        if kind == "response.output_text.delta" and isinstance(frame.get("delta"), str):
             yield RuntimeEvent("delta", frame["delta"])
-        elif kind == "response.reasoning_summary_text.delta":
-            yield thinking(frame["delta"])
-        elif (
-            kind == "response.output_item.done"
-            and frame["item"]["type"] == "function_call"
+        elif kind == "response.reasoning_summary_text.delta" and isinstance(
+            frame.get("delta"), str
         ):
-            i = frame["item"]
-            calls.append(call(i["call_id"], i["name"], i["arguments"]))
-        elif kind in ("response.completed", "response.incomplete"):
-            u = frame["response"].get("usage") or {}
-            if u:
-                yield usage(
-                    u.get("input_tokens"),
-                    u.get("output_tokens"),
-                    u.get("input_tokens_details", {}).get("cached_tokens"),
+            yield thinking(frame["delta"])
+        elif kind in ("response.output_item.added", "response.output_item.done"):
+            item = obj(frame.get("item"))
+            if item.get("type") == "function_call":
+                key = item.get("id") or frame.get("output_index", item.get("call_id"))
+                items.setdefault(key, {}).update(item)
+        elif kind in (
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ):
+            key = frame.get("item_id") or frame.get("output_index")
+            item = items.setdefault(key, {})
+            if kind.endswith(".done"):
+                item["arguments"] = frame.get("arguments")
+            else:
+                item["arguments"] = (item.get("arguments") or "") + (
+                    frame.get("delta") or ""
                 )
-            if calls:
-                yield RuntimeEvent("tool_calls", calls)
-            yield RuntimeEvent(
-                "done",
-                meta={
-                    "finish_reason": "length"
-                    if kind.endswith("incomplete")
-                    else "tool_calls"
-                    if calls
-                    else "stop"
-                },
-            )
+        elif kind in ("response.completed", "response.incomplete"):
+            response = obj(frame.get("response"))
+            for event in finish(response, items.values(), kind.endswith("incomplete")):
+                yield event
             return
     raise RuntimeFailure("上游流提前结束")

@@ -11,6 +11,10 @@ from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
 from ..auth import headers
 
 
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
 def call(cid, name, arguments):
     return {
         "id": cid,
@@ -37,6 +41,9 @@ def usage(inputs, outputs, cached=None):
     )
 
 
+DONE = object()
+
+
 async def frames(response):
     parts = []
     async for line in response.aiter_lines():
@@ -45,16 +52,17 @@ async def frames(response):
         elif not line and parts:
             value = "\n".join(parts)
             if value == "[DONE]":
+                yield DONE
                 return
             yield json.loads(value)
             parts.clear()
-    if parts and parts != ["[DONE]"]:
-        yield json.loads("\n".join(parts))
+    if parts:
+        yield DONE if parts == ["[DONE]"] else json.loads("\n".join(parts))
 
 
 async def exchange(entry, vault, module, turn):
-    payload = module.payload(turn, entry["protocol_options"])
     try:
+        payload = module.payload(turn, entry["protocol_options"])
         async with (
             httpx.AsyncClient(
                 trust_env=False,
@@ -73,8 +81,12 @@ async def exchange(entry, vault, module, turn):
                 for event in module.complete(json.loads(await response.aread())):
                     yield event
                 return
-            async for event in module.events(frames(response)):
-                yield event
+            async with (
+                aclosing(frames(response)) as source,
+                aclosing(module.events(source)) as parsed,
+            ):
+                async for event in parsed:
+                    yield event
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         detail = {
@@ -84,7 +96,14 @@ async def exchange(entry, vault, module, turn):
             429: "上游限流",
         }.get(code, "上游服务异常")
         raise RuntimeFailure(f"{code}: {detail}") from None
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+    except (
+        httpx.HTTPError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+    ) as exc:
         if isinstance(exc, RuntimeFailure):
             raise
         raise RuntimeFailure("上游连接或响应无效") from None

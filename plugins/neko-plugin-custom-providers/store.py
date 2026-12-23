@@ -26,9 +26,16 @@ def fields(raw, allowed):
 
 
 def validate(raw, config):
+    try:
+        return _validate(raw, config)
+    except (KeyError, TypeError, AttributeError, OSError) as exc:
+        raise ValueError("missing or invalid configuration field") from exc
+
+
+def _validate(raw, config):
     e = fields(
         raw,
-        "id enabled display_name tagline protocol base_url allow_main_chat allow_subtasks timeout_sec auth custom_headers custom_header_secrets model_discovery protocol_options",
+        "id enabled display_name tagline badge_color protocol base_url allow_main_chat allow_subtasks timeout_sec auth custom_headers custom_header_secrets model_discovery protocol_options",
     )
     encoded = json.dumps(raw, ensure_ascii=False)
     if redact(encoded) != encoded:
@@ -51,20 +58,42 @@ def validate(raw, config):
     for k in ("enabled", "allow_main_chat", "allow_subtasks"):
         if type(e.get(k, True)) is not bool:
             raise ValueError("expected boolean")
-    if not 1 <= e.get("timeout_sec", config.get("default_timeout_sec", 180)) <= 600:
+    if "badge_color" in e and not re.fullmatch(r"#[0-9a-fA-F]{6}", e["badge_color"]):
+        raise ValueError("invalid badge color")
+    if (
+        type(e.get("timeout_sec", config.get("default_timeout_sec", 180))) is not int
+        or not 1 <= e.get("timeout_sec", config.get("default_timeout_sec", 180)) <= 600
+    ):
         raise ValueError("invalid request timeout")
-    e.setdefault("timeout_sec", config.get("default_timeout_sec", 180))
     auth = e["auth"] = fields(
         e.get("auth", {"type": "none"}),
         "type secret_name env_var header_name header_prefix",
     )
     if auth["type"] not in ("none", "api_key", "custom_headers"):
         raise ValueError("invalid auth type")
-    header(auth.get("header_name", "Authorization"), auth.get("header_prefix", ""))
+    header(
+        auth.get("header_name", "Authorization"),
+        auth.get("header_prefix", "") + "value",
+    )
     if auth["type"] != "api_key" and (auth.get("secret_name") or auth.get("env_var")):
         raise ValueError("unexpected API credential reference")
     if auth.get("env_var"):
         credential_env(auth["env_var"])
+    names = [
+        k.lower()
+        for k in (*e.get("custom_headers", {}), *e.get("custom_header_secrets", {}))
+    ]
+    if auth["type"] == "api_key":
+        names.append(
+            auth.get(
+                "header_name",
+                "x-api-key"
+                if e["protocol"] == "anthropic-messages"
+                else "authorization",
+            ).lower()
+        )
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate header")
     for k, v in e.get("custom_headers", {}).items():
         header(k, v, public=True)
     for k, v in e.get("custom_header_secrets", {}).items():
@@ -143,10 +172,11 @@ class Store:
             self.check(json.loads(self.path.read_text())) if self.path.exists() else {}
         )
 
-    def check(self, entries):
+    def check(self, entries, *, config=None):
         if not isinstance(entries, list) or len(entries) > 16:
             raise ValueError("invalid provider list")
-        result = {e["id"]: validate(e, self.ctx.config) for e in entries}
+        config = self.ctx.config if config is None else config
+        result = {e["id"]: e for e in (validate(raw, config) for raw in entries)}
         if len(result) != len(entries):
             raise ValueError("duplicate provider ID")
         return result

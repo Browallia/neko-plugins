@@ -274,3 +274,203 @@ def test_stalled_stream_cancels_and_closes_transport(root, monkeypatch):
             await manager.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "protocol", ["openai-chat", "openai-responses", "anthropic-messages"]
+)
+def test_nullable_compatibility_frames(root, monkeypatch, protocol):
+    def handler(req):
+        payload = json.loads(req.content)
+        assert "instructions" not in payload and "system" not in payload
+        if protocol == "openai-chat":
+            frames = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "c",
+                                        "function": {
+                                            "name": "check",
+                                            "arguments": "{}",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [{"delta": None}],
+                    "usage": {"prompt_tokens_details": None},
+                },
+            ]
+        elif protocol == "openai-responses":
+            frames = [
+                {},
+                {"type": "response.output_item.done", "item": None},
+                {
+                    "type": "response.output_item.added",
+                    "item": {
+                        "id": "i2",
+                        "type": "function_call",
+                        "call_id": "c2",
+                        "name": "check",
+                        "arguments": "",
+                    },
+                },
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "i2",
+                    "delta": "{}",
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "usage": {"input_tokens_details": None},
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "c",
+                                "name": "check",
+                                "arguments": "{}",
+                            }
+                        ],
+                    },
+                },
+            ]
+        else:
+            frames = [
+                {"type": "message_start", "message": {"usage": None}},
+                {
+                    "type": "message_start",
+                    "message": {"usage": {"cache_read_input_tokens": 7}},
+                },
+                {"type": "content_block_delta", "delta": None},
+                {
+                    "type": "content_block_start",
+                    "content_block": {"type": "tool_use", "id": "c", "name": "check"},
+                },
+                {"type": "message_delta", "delta": None, "usage": None},
+                {"type": "message_stop"},
+            ]
+        return httpx.Response(
+            200,
+            text="".join(f"data: {json.dumps(f)}\n\n" for f in frames)
+            + "data: [DONE]\n\n",
+        )
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(monkeypatch, handler)
+            await plugin._save([entry(protocol)])
+            turn = RuntimeTurn([{"role": "user", "content": "test"}])
+            result = {
+                ev.kind: ev
+                async for ev in registry.get_adapter("my-gateway").stream(turn)
+            }
+            assert result["tool_calls"].value[0]["function"]["arguments"] == "{}"
+            assert result["done"].meta["finish_reason"] == "tool_calls"
+            if protocol == "openai-responses":
+                assert [tc["id"] for tc in result["tool_calls"].value] == ["c", "c2"]
+            if protocol == "anthropic-messages":
+                assert result["usage"].meta["cached_input_tokens"] == 7
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("protocol", ["openai-responses", "anthropic-messages"])
+def test_nonstream_history_and_tool_results(root, monkeypatch, protocol):
+    def handler(req):
+        body = json.loads(req.content)
+        assert body["stream"] is False
+        if protocol == "anthropic-messages":
+            assert [b["input"] for b in body["messages"][1]["content"]] == [
+                {},
+                {},
+                {"count": 2},
+            ]
+            data = {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "c",
+                        "name": "check",
+                        "input": {"ok": True},
+                    }
+                ]
+            }
+        else:
+            data = {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "c",
+                        "name": "check",
+                        "arguments": '{"ok": true}',
+                    }
+                ]
+            }
+        return httpx.Response(200, json=data)
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(monkeypatch, handler)
+            await plugin._save([entry(protocol)])
+            history = [
+                {"role": "user", "content": "test"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": str(i),
+                            "function": {"name": "history", "arguments": value},
+                        }
+                        for i, value in enumerate(("", "invalid", {"count": 2}))
+                    ],
+                },
+            ]
+            turn = RuntimeTurn(history, stream_response=False)
+            result = {
+                ev.kind: ev
+                async for ev in registry.get_adapter("my-gateway").stream(turn)
+            }
+            assert json.loads(
+                result["tool_calls"].value[0]["function"]["arguments"]
+            ) == {"ok": True}
+            assert result["done"].meta["finish_reason"] == "tool_calls"
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_failed_response_reports_generation_failure(root, monkeypatch):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(
+                monkeypatch,
+                lambda _: httpx.Response(
+                    200, text='data: {"type":"response.failed"}\n\n'
+                ),
+            )
+            await plugin._save([entry("openai-responses")])
+            with pytest.raises(RuntimeFailure, match="上游生成失败"):
+                async for _ in registry.get_adapter("my-gateway").stream(
+                    RuntimeTurn([])
+                ):
+                    pass
+        finally:
+            await manager.close()
+
+    asyncio.run(run())

@@ -80,7 +80,6 @@ def test_discovery_and_credentials(root, monkeypatch):
                 [],
             )
             await manager.action(PLUGIN, "import_from_config")
-            await registry.refresh_provider(e["id"])
             assert registry.plugin_routes()[e["id"]] == ["sample", "model-a"]
             down = True
             health = await registry.refresh_provider(e["id"])
@@ -154,11 +153,11 @@ def test_codex_catalog_auth_and_isolation(root, monkeypatch, wire, auth_type):
                 e["custom_header_secrets"] = {"X-Access": name}
             await plugin.ctx.secret_vault.set(name, value)
             await plugin._save([e])
-            await registry.refresh_provider(e["id"])
             r = registry.get(e["id"])
             assert [
                 (m.id, m.context_window, m.reasoning_efforts) for m in r.models
             ] == [("sample", 23456, ("high",))]
+            assert r.adapter.profile.models == r.models
             profile = r.adapter._codex_home()
             conf = tomllib.loads((profile / "config.toml").read_text())
             upstream = conf["model_providers"]["custom"]
@@ -203,6 +202,222 @@ def test_invalid_entries_are_not_persisted(root, bad):
             with pytest.raises(ValueError):
                 await plugin._save([entry(**bad)])
             assert not plugin.store.path.exists() and not plugin.instances
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["id", "base_url", "protocol", "model_discovery", "mode", "static_models", "type"],
+)
+def test_missing_required_field_is_validation_error(root, field):
+    from backend.plugins.manager import PluginError
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            await enable(manager, PLUGIN)
+            e = entry(auth={"type": "none"})
+            parent = (
+                e["model_discovery"]
+                if field in ("mode", "static_models")
+                else e["auth"]
+                if field == "type"
+                else e
+            )
+            del parent[field]
+            with pytest.raises(PluginError) as error:
+                await manager.configure(
+                    PLUGIN, {"quick_edit_json": json.dumps([e])}, []
+                )
+            assert error.value.status == 400
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_partial_upsert_preserves_policy_and_credential_binding(root):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            e = entry(
+                allow_main_chat=False,
+                timeout_sec=35,
+                custom_header_secrets={"X-Private": "provider_my-gateway_hdr"},
+            )
+            await plugin._save([e])
+
+            async def patch(**fields):
+                await plugin.invoke_tool(
+                    "custom_provider_upsert", {"entry": {"id": e["id"], **fields}}
+                )
+
+            await patch(base_url="https://EXAMPLE.COM/v1/", display_name="Renamed")
+            persisted = plugin.store.load()[e["id"]]
+            assert not persisted["allow_main_chat"] and persisted["timeout_sec"] == 35
+            for fields in [
+                dict(timeout_sec=90),
+                dict(allow_main_chat=True),
+                dict(protocol="anthropic-messages"),
+                dict(
+                    model_discovery={
+                        "mode": "models_endpoint",
+                        "endpoint_path": "/other",
+                    }
+                ),
+            ]:
+                with pytest.raises(ValueError):
+                    await patch(**fields)
+            assert plugin.store.load()[e["id"]] == persisted
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
+def test_partial_load_is_detached_and_closed(root, monkeypatch, failure):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry()])
+            await manager.enable(PLUGIN, False)
+            closed = asyncio.Event()
+            original = registry.sync_plugin
+
+            async def interrupted(*args):
+                await original(*args)
+                provider = registry.get("my-gateway").provider
+
+                async def close():
+                    closed.set()
+
+                provider.aclose = close
+                raise failure()
+
+            monkeypatch.setattr(registry, "sync_plugin", interrupted)
+            if failure == asyncio.CancelledError:
+                with pytest.raises(failure):
+                    await manager.enable(PLUGIN, True)
+            else:
+                await manager.enable(PLUGIN, True)
+            assert closed.is_set() and manager.get(PLUGIN).broken
+            assert (
+                not registry.get("my-gateway") and "my-gateway" not in registry._pollers
+            )
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["disable", "uninstall", "circuit"])
+def test_codex_process_reaped_on_retirement(root, monkeypatch, action):
+    import os
+
+    from backend.core import config
+    from backend.plugins import secrets as host_secrets
+    from backend.plugins.manager import FAILURE_LIMIT
+    from backend.runtime.adapters.base import RuntimeTurn
+
+    # A real isolated process group: health succeeds, generation stalls in the RPC handshake.
+    cli = root / "profile-cli"
+    cli.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg: continue
+    if msg["method"] == "thread/start":
+        Path("stream.pid").write_text(str(os.getpid()))
+        time.sleep(30)
+    result = {"requiresOpenaiAuth": False} if msg["method"] == "account/read" else {}
+    print(json.dumps({"id":msg["id"], "result":result}), flush=True)
+""")
+    cli.chmod(0o700)
+    monkeypatch.setattr(config, "CODEX_BIN", str(cli))
+
+    async def run():
+        manager = await new_host(root)
+        secret = secrets.token_hex(10)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry("codex-cli-profile")])
+            adapter = registry.get_adapter("my-gateway")
+            assert registry.plugin_routes().get("my-gateway") == ["sample"]
+            directory = adapter.profile.codex_home.parent
+            (directory / "offline-profile").mkdir()
+            turn = RuntimeTurn([], workdir=str(root), model="sample")
+
+            async def consume():
+                with pytest.raises(asyncio.CancelledError):
+                    async for _ in adapter.stream(turn):
+                        pass
+
+            worker = asyncio.create_task(asyncio.to_thread(asyncio.run, consume()))
+            async with asyncio.timeout(5):
+                marker = root / "stream.pid"
+                while not marker.exists() or not marker.read_text():
+                    await asyncio.sleep(0.01)
+            pgid = int(marker.read_text())
+            if action == "disable":
+                await manager.enable(PLUGIN, False)
+            elif action == "circuit":
+                package = manager.get(PLUGIN)
+                for _ in range(FAILURE_LIMIT):
+                    manager.note_result(package, False)
+                await asyncio.gather(*package.provider_drains)
+            else:
+                for namespace in (
+                    PLUGIN + ":vault",
+                    PLUGIN + ":profile:offline",
+                    "custom-providers:offline",
+                ):
+                    host_secrets.register(namespace, [secret])
+                assert redact(secret) != secret
+                await manager.uninstall(PLUGIN)
+                assert redact(secret) == secret and not directory.exists()
+            with pytest.raises(ProcessLookupError):
+                os.killpg(pgid, 0)
+            await asyncio.wait_for(worker, 2)
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_defaults_apply_to_existing_entries_and_empty_refresh_preserves_catalog(
+    root, monkeypatch
+):
+    data = ["first"]
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(monkeypatch, lambda _: httpx.Response(200, json={"data": data}))
+            await plugin._save(
+                [
+                    entry(
+                        badge_color="#123abc",
+                        model_discovery={"mode": "models_endpoint"},
+                    )
+                ]
+            )
+            await manager.configure(
+                PLUGIN, {"default_timeout_sec": 42, "model_cache_ttl_sec": 43}, []
+            )
+            provider = registry.get("my-gateway").provider
+            assert provider.timeout == 42 and provider.refresh_interval == 43
+            assert provider.descriptor().badge_color == "#123abc"
+            data.clear()
+            assert (await registry.refresh_provider("my-gateway")).status == "degraded"
+            assert registry.plugin_routes() == {"my-gateway": ["first"]}
         finally:
             await manager.close()
 

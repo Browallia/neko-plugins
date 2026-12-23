@@ -41,6 +41,9 @@ class Provider:
         self.refresh_interval = entry["model_discovery"].get(
             "cache_ttl_sec", ctx.config.get("model_cache_ttl_sec", 60)
         )
+        self.timeout = entry.get(
+            "timeout_sec", ctx.config.get("default_timeout_sec", 180)
+        )
         self.models = ()
         self.probe_requested = False
         self.checked = 0
@@ -68,18 +71,21 @@ class Provider:
             e.get("tagline", ""),
             e["protocol"],
             caps,
+            badge_color=e.get("badge_color", ""),
             default_model=e["model_discovery"].get("default_model", ""),
         )
 
     async def list_models(self):
         try:
             models = await discovery.discover(self.entry, self.ctx.secret_vault)
+            if self.models and not models:
+                raise ValueError("empty model refresh")
         except Exception:
             self.status = "degraded"
             raise
         if models != self.models and self.entry["protocol"] == "codex-cli-profile":
             # Same isolated home: the next app-server process reads the refreshed catalog.
-            self.ctx.codex_profiles.create_adapter(
+            self.adapter = self.ctx.codex_profiles.create_adapter(
                 codex_profile.profile(self.entry, models)
             )
         self.models = models
@@ -88,7 +94,11 @@ class Provider:
 
     async def health_check(self):
         if self.entry["protocol"] == "codex-cli-profile":
-            health = await self.create_runner().probe_health()
+            health = (
+                await self.create_runner().probe_health()
+                if self.models
+                else ProviderHealth(False, "unconfigured")
+            )
         else:
             try:
                 hdr = auth.headers(self.entry, self.ctx.secret_vault)
@@ -105,7 +115,7 @@ class Provider:
                             headers=hdr,
                         )
                         # Generation routes often accept only POST. A 405 still establishes reachability.
-                        if response.status_code != 405:
+                        if response.status_code not in (400, 404, 405, 501):
                             response.raise_for_status()
                 health = ProviderHealth(
                     bool(self.models), "ready" if self.models else "unconfigured"
@@ -121,13 +131,11 @@ class Provider:
     def create_runner(self):
         if self.adapter is None:
             if self.entry["protocol"] == "codex-cli-profile":
-                self.adapter = self.ctx.codex_profiles.create_adapter(
-                    codex_profile.profile(self.entry, self.models)
-                )
+                raise ValueError("profile models have not been discovered")
             else:
                 run = partial(
                     common.stream,
-                    self.entry,
+                    self.entry | {"timeout_sec": self.timeout},
                     self.ctx.secret_vault,
                     MODULES[self.entry["protocol"]],
                 )
@@ -154,7 +162,18 @@ class CustomProvidersPlugin(PluginBase):
             if entry.get("enabled", True):
                 old = self.instances.get(pid)
                 current[pid] = (
-                    old if old and old.entry == entry else Provider(self.ctx, entry)
+                    old
+                    if old
+                    and old.entry == entry
+                    and old.timeout
+                    == entry.get(
+                        "timeout_sec", self.ctx.config.get("default_timeout_sec", 180)
+                    )
+                    and old.refresh_interval
+                    == entry["model_discovery"].get(
+                        "cache_ttl_sec", self.ctx.config.get("model_cache_ttl_sec", 60)
+                    )
+                    else Provider(self.ctx, entry)
                 )
         self.instances = current
         return tuple(current.values())
@@ -222,7 +241,7 @@ class CustomProvidersPlugin(PluginBase):
         for entry in getattr(self, "entries", {}).values():
             validate(entry, config)
         if draft := config.get("quick_edit_json"):
-            Store(self.ctx).check(json.loads(draft))
+            Store(self.ctx).check(json.loads(draft), config=config)
 
     async def refresh_all_models(self):
         # Refresh through the registry so routing and diagnostics see the same snapshot.
@@ -262,24 +281,49 @@ class CustomProvidersPlugin(PluginBase):
         async with self.lock:
             entries = dict(self.entries)
             if name == "custom_provider_upsert":
-                entry = args["entry"]
-                old = entries.get(entry["id"], {})
-                # Chat tools cannot bind local credentials/files or redirect authenticated traffic.
-                protected = ("base_url", "auth", "custom_header_secrets")
-
-                def sensitive(e):
-                    return e.get("auth", {}).get("type", "none") != "none" or e.get(
-                        "custom_header_secrets"
-                    )
-
+                patch = args.get("entry")
+                if not isinstance(patch, dict) or not isinstance(patch.get("id"), str):
+                    raise ValueError("缺少执行器 ID")
+                old = entries.get(patch["id"], {})
+                entry = old | patch
+                discovery = entry.get("model_discovery")
+                if not isinstance(discovery, dict):
+                    raise ValueError("缺少模型发现配置")
+                previous = old.get("model_discovery", {})
+                # Check file binding before validation opens a local catalog.
+                if discovery.get("catalog_file") != previous.get("catalog_file"):
+                    raise ValueError("请在插件设置页确认本地文件绑定")
+                entry = validate(entry, self.ctx.config)
+                protected = (
+                    "base_url",
+                    "protocol",
+                    "auth",
+                    "custom_headers",
+                    "custom_header_secrets",
+                )
                 if (
-                    (sensitive(old) or sensitive(entry))
-                    and any(old.get(k) != entry.get(k) for k in protected)
-                    or entry["model_discovery"].get("catalog_file")
-                    != old.get("model_discovery", {}).get("catalog_file")
+                    entry["auth"]["type"] != "none"
+                    or old.get("auth", {}).get("type", "none") != "none"
+                    or entry.get("custom_header_secrets")
+                    or old.get("custom_header_secrets")
+                ) and (
+                    any(entry.get(k) != old.get(k) for k in protected)
+                    or discovery.get("endpoint_path", "/models")
+                    != previous.get("endpoint_path", "/models")
+                    or discovery["mode"] != previous.get("mode")
                 ):
-                    raise ValueError("请在插件设置页确认本地凭证与文件绑定")
-                entries[entry["id"]] = validate(entry, self.ctx.config)
+                    raise ValueError("请在插件设置页确认凭证与请求路径")
+                if old and any(
+                    entry.get(k) != old.get(k)
+                    for k in (
+                        "allow_main_chat",
+                        "allow_subtasks",
+                        "timeout_sec",
+                        "enabled",
+                    )
+                ):
+                    raise ValueError("请在插件设置页修改执行器策略")
+                entries[entry["id"]] = entry
             elif name == "custom_provider_delete":
                 entries.pop(args["id"])
             else:

@@ -18,7 +18,7 @@ def headers(entry, vault):
             value = credential_env(auth["env_var"])
         if not value:
             raise ValueError("缺少 API 凭证")
-        secrets.register("custom-providers:" + entry["id"], [value])
+        secrets.register("neko-plugin-custom-providers:auth:" + entry["id"], [value])
         name = auth.get("header_name") or (
             "x-api-key"
             if entry["protocol"] == "anthropic-messages"

@@ -2,9 +2,18 @@ import json
 
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
 
-from .common import call, thinking, usage
+from .common import call, obj, thinking, usage
 
 PATH = "/messages"
+
+
+def historical_input(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return obj(value)
 
 
 def payload(turn, options):
@@ -33,7 +42,7 @@ def payload(turn, options):
                         "type": "tool_use",
                         "id": c["id"],
                         "name": c["function"]["name"],
-                        "input": json.loads(c["function"]["arguments"]),
+                        "input": historical_input(c["function"].get("arguments")),
                     }
                 )
         if messages and messages[-1]["role"] == role:
@@ -59,50 +68,87 @@ def payload(turn, options):
     ]
     return {
         "model": turn.model,
-        "system": "\n\n".join(system),
+        **(
+            {"system": instruction}
+            if (instruction := "\n\n".join(filter(None, system)).strip())
+            else {}
+        ),
         "messages": messages,
-        "stream": True,
+        "stream": turn.stream_response,
         "max_tokens": turn.max_output_tokens or options.get("default_max_tokens", 4096),
         **({"tools": tools} if tools and options.get("supports_tools", True) else {}),
     }
 
 
+def done(reason, calls):
+    return RuntimeEvent(
+        "done",
+        meta={
+            "finish_reason": "length"
+            if reason == "max_tokens"
+            else "tool_calls"
+            if calls
+            else "stop"
+        },
+    )
+
+
+def complete(message):
+    calls = []
+    for b in message.get("content") or []:
+        if b.get("type") == "text":
+            yield RuntimeEvent("delta", b["text"])
+        elif b.get("type") == "thinking":
+            yield thinking(b["thinking"])
+        elif b.get("type") == "tool_use":
+            calls.append(call(b["id"], b["name"], json.dumps(b.get("input") or {})))
+    if calls:
+        yield RuntimeEvent("tool_calls", calls)
+    u = obj(message.get("usage"))
+    if u:
+        yield usage(
+            u.get("input_tokens"),
+            u.get("output_tokens"),
+            u.get("cache_read_input_tokens"),
+        )
+    yield done(message.get("stop_reason"), calls)
+
+
 async def events(frames):
-    calls, inputs, reason = {}, 0, None
+    calls, initial, inputs, cached, reason = {}, {}, 0, None, None
     async for frame in frames:
-        kind = frame["type"]
+        kind = obj(frame).get("type")
+        if kind == "error":
+            raise RuntimeFailure("上游生成失败")
         if kind == "message_start":
-            inputs = frame["message"].get("usage", {}).get("input_tokens", 0)
-        elif (
-            kind == "content_block_start"
-            and frame["content_block"]["type"] == "tool_use"
-        ):
-            b = frame["content_block"]
-            calls[frame["index"]] = call(b["id"], b["name"], "")
+            u = obj(obj(frame.get("message")).get("usage"))
+            inputs, cached = u.get("input_tokens", 0), u.get("cache_read_input_tokens")
+        elif kind == "content_block_start":
+            b = obj(frame.get("content_block"))
+            if b.get("type") == "tool_use":
+                index = frame.get("index", 0)
+                calls[index] = call(b["id"], b["name"], "")
+                initial[index] = b.get("input") or {}
         elif kind == "content_block_delta":
-            d = frame["delta"]
-            if d["type"] == "text_delta":
+            d = obj(frame.get("delta"))
+            if d.get("type") == "text_delta":
                 yield RuntimeEvent("delta", d["text"])
-            elif d["type"] == "thinking_delta":
+            elif d.get("type") == "thinking_delta":
                 yield thinking(d["thinking"])
-            elif d["type"] == "input_json_delta":
-                calls[frame["index"]]["function"]["arguments"] += d["partial_json"]
+            elif d.get("type") == "input_json_delta":
+                calls[frame.get("index", 0)]["function"]["arguments"] += (
+                    d.get("partial_json") or ""
+                )
         elif kind == "message_delta":
-            reason = frame["delta"].get("stop_reason")
-            yield usage(inputs, frame.get("usage", {}).get("output_tokens"))
+            reason = obj(frame.get("delta")).get("stop_reason")
+            yield usage(inputs, obj(frame.get("usage")).get("output_tokens"), cached)
         elif kind == "message_stop":
             if calls:
-                for tc in calls.values():
-                    tc["function"]["arguments"] = tc["function"]["arguments"] or "{}"
+                for index, tc in calls.items():
+                    tc["function"]["arguments"] = tc["function"][
+                        "arguments"
+                    ] or json.dumps(initial[index])
                 yield RuntimeEvent("tool_calls", list(calls.values()))
-            yield RuntimeEvent(
-                "done",
-                meta={
-                    "finish_reason": {
-                        "tool_use": "tool_calls",
-                        "max_tokens": "length",
-                    }.get(reason, "stop")
-                },
-            )
+            yield done(reason, calls)
             return
     raise RuntimeFailure("上游流提前结束")
