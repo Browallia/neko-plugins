@@ -580,7 +580,7 @@ test("reconnecting an initially empty chat adopts the first history cursor", asy
 
 function candidate(squad_id: string, live_in_codex = true, already_imported = false): CodexImportCandidate {
   return {
-    squad_id, title: "小队 " + squad_id, repo_name: "MixCode", repo_path: "/work/MixCode",
+    squad_id, title: "小队 " + squad_id, repo_name: "workspace", repo_path: "/work/workspace",
     revision: 3, slot_count: 2, anchor_thread_id: "thread-" + squad_id, updated_at: "today",
     live_in_codex, already_imported,
   };
@@ -603,7 +603,7 @@ test("both inbox entry points discover on demand and default to all live, unimpo
   assert.equal(buttons.length, 2);
   await act(async () => { buttons[1].click(); });
   const dialog = ui.host.querySelector("dialog[open]")!;
-  assert.match(dialog.textContent, /小队 one.*MixCode · 2 个槽位.*活跃.*小队 two/s);
+  assert.match(dialog.textContent, /小队 one.*workspace · 2 个槽位.*活跃.*小队 two/s);
   assert.doesNotMatch(dialog.textContent, /小队 old|小队 synced|\/private|\/work/);
   assert.equal(dialog.querySelectorAll('input[type="checkbox"]:checked').length, 2);
   await ui.click("确认导入");
@@ -676,11 +676,11 @@ test("history is archived only on explicit selection; failure preserves the sele
 
 test("umbrella workspace hides blank branches and labels each member with its own repo and merge target", async t => {
   const project = room();
-  project.summary = { ...project.summary, repo_path: "/work/MixCode", repo_name: "MixCode", default_branch: "", integration_branch: null };
+  project.summary = { ...project.summary, repo_path: "/work/workspace", repo_name: "workspace", default_branch: "", integration_branch: null };
   project.slots = [
-    slotView({ repo_path: "/work/MixCode/web/", integration_branch: "integration/web" }),
-    slotView({ slot_id: "api", handle: "api", repo_path: "/work/MixCode/backend", integration_branch: "integration/api" }),
-    slotView({ slot_id: "root", handle: "root", repo_path: "/work/MixCode/", integration_branch: null }),
+    slotView({ repo_path: "/work/workspace/web/", integration_branch: "integration/web" }),
+    slotView({ slot_id: "api", handle: "api", repo_path: "/work/workspace/backend", integration_branch: "integration/api" }),
+    slotView({ slot_id: "root", handle: "root", repo_path: "/work/workspace/", integration_branch: null }),
     slotView({ slot_id: "none", handle: "none", repo_path: null }),
   ];
   const ui = await mount(t, async path => {
@@ -688,12 +688,12 @@ test("umbrella workspace hides blank branches and labels each member with its ow
     if (isDetail(path)) return json(project);
     return json({ project_id: "alpha", messages: [], run_state: "idle", next_cursor: null });
   });
-  assert.equal(ui.host.querySelector(".pr-project-link small")?.textContent, "MixCode");
+  assert.equal(ui.host.querySelector(".pr-project-link small")?.textContent, "workspace");
   await ui.click("alpha");
   assert.deepEqual([...ui.host.querySelectorAll(".pr-strip .pr-repo")].map(el => el.textContent), ["web", "backend"]);
   await ui.click("Squad");
   const dialog = ui.host.querySelector("dialog")!;
-  assert.match(dialog.textContent, /MixCode · v3/);
+  assert.match(dialog.textContent, /workspace · v3/);
   assert.doesNotMatch(dialog.textContent, /→|\/work| ·  · /);
   const tabs = dialog.querySelectorAll(".pr-tabs button");
   await act(async () => { tabs[1].click(); });
@@ -1179,4 +1179,67 @@ test("an exception is visible without a decision card or a detail request", asyn
   assert.match(ui.host.textContent, /存在异常/);
   assert.match(ui.host.querySelector('[data-lifecycle="exception"]')!.textContent, /Review 受阻/);
   assert.doesNotMatch(ui.host.textContent, /等你处理|还没有进行中的项目/);
+});
+
+test("import dialog switches to native threads with filters and submits thread_ids", async t => {
+  const nowIso = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+  const threads: CodexImportCandidate[] = [
+    {
+      squad_id: "t-recent",
+      kind: "thread",
+      title: "近期活跃讨论",
+      repo_path: "/work/Neko-agent",
+      repo_name: "Neko-agent",
+      anchor_thread_id: "t-recent",
+      revision: 1,
+      slot_count: 0,
+      live_in_codex: true,
+      already_imported: false,
+      updated_at: nowIso,
+      pinned: false,
+      section_name: "AI学习",
+    },
+    {
+      squad_id: "t-pinned",
+      kind: "thread",
+      title: "置顶长期线程",
+      repo_path: "/work/workspace",
+      repo_name: "workspace",
+      anchor_thread_id: "t-pinned",
+      revision: 1,
+      slot_count: 0,
+      live_in_codex: true,
+      already_imported: false,
+      updated_at: oldIso,
+      pinned: true,
+      section_name: null,
+    },
+  ];
+  const writes: CodexImportPayload[] = [];
+  const lightSummary: ProjectSummary = {
+    ...summary("t-recent", "idle"),
+    title: "近期活跃讨论",
+    criteria_progress: { verified: 0, total: 0 },
+    slot_pulse: [],
+  };
+  const ui = await mount(t, async (path, options) => {
+    if (path.startsWith("plugins/neko-plugin-dev-projects/api/projects?")) return json({ items: writes.length ? [lightSummary] : [] });
+    if (path.endsWith("/codex-candidates")) return json({ source_dir: null, items: [], threads });
+    writes.push(JSON.parse(String(options?.body)));
+    return json({ imported_count: 1, updated_count: 0, project_ids: ["t-recent"], items: [lightSummary] });
+  });
+  await ui.click("导入 Codex 小队");
+  const dialog = ui.host.querySelector("dialog[open]")!;
+  assert.match(dialog.textContent, /原生会话（2）/);
+  assert.match(dialog.textContent, /近期活跃讨论/);
+  assert.match(dialog.textContent, /置顶长期线程/);
+  await ui.type('dialog input[type="search"]', "活跃");
+  const boxes = dialog.querySelectorAll('input[type="checkbox"]');
+  assert.equal(boxes.length, 1);
+  await act(async () => { (boxes[0] as HTMLInputElement).click(); });
+  await ui.click("确认导入");
+  assert.deepEqual(writes, [{ thread_ids: ["t-recent"] }]);
+  assert.doesNotMatch(ui.host.textContent, /Criteria 0\/0/);
+  assert.match(ui.host.textContent, /Codex 会话/);
 });

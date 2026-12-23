@@ -26,6 +26,7 @@ export type ProjectSummary = {
 
 export type CodexImportCandidate = {
   squad_id: string;
+  kind?: "squad" | "thread";
   title: string;
   repo_path: string;
   repo_name: string;
@@ -35,9 +36,12 @@ export type CodexImportCandidate = {
   live_in_codex: boolean;
   already_imported: boolean;
   updated_at: string;
+  pinned?: boolean;
+  section_name?: string | null;
 };
 export type CodexImportPayload = {
   squad_ids?: string[];
+  thread_ids?: string[];
   only_live?: boolean;
   include_archived_as_archived?: boolean;
 };
@@ -257,7 +261,7 @@ export function createProjectsClient(api: ProjectApi) {
     list: (includeArchived = false, signal?: AbortSignal) =>
       request<{ items: ProjectSummary[] }>("?include_archived=" + includeArchived, { signal }),
     listCodexImportCandidates: (signal?: AbortSignal) =>
-      request<{ source_dir: string | null; items: CodexImportCandidate[] }>("/codex-candidates", { signal }),
+      request<{ source_dir: string | null; items: CodexImportCandidate[]; threads?: CodexImportCandidate[] }>("/codex-candidates", { signal }),
     importCodexSquads: (payload: CodexImportPayload) => write<CodexImportResult>("/codex-import", payload),
     create: (body: ProjectCreate) => write<ProjectRoomDetail>("", body),
     detail: (id: string, signal?: AbortSignal, refresh = false) =>

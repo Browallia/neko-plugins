@@ -377,6 +377,27 @@ dialog.pr-sheet > header {
 
 /* Codex import */
 .pr-import > p { margin-top: 0; }
+.pr-import-filters {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.pr-import-filters input[type="search"] {
+  width: 100%;
+  box-sizing: border-box;
+}
+.pr-import-filters select {
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.pr-import .pr-tabs {
+  margin-bottom: 10px;
+}
 .pr-import .pr-actions button {
   border: 1px solid var(--border-default);
   border-radius: var(--radius-pill);

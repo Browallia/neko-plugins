@@ -1,10 +1,10 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-0.9.4-brightgreen)](https://github.com/Browallia/neko-agent)
+[![Neko Host](https://img.shields.io/badge/Neko-1.0.0-brightgreen)](https://github.com/Browallia/neko-agent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
-**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 0.9.4 插件开发规范仓库。**
+**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 1.0.0 插件开发规范仓库。**
 
 本仓库统一维护官方可独立安装的插件源码、可复现打包归档（`dist/`）、宿主可读发布索引（`registry.json`）以及面向开发者和 AI 编程助手的插件开发标准。
 
@@ -14,7 +14,7 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 - **双模式可视化看板（`views`）**：支持原生 6 种声明式组件与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报详情抽屉、快捷入口与配置页预览；
 - **周期简报与历史回看（`briefing`）**：接入宿主统一每日简报、每周报告与任意历史日期回看。
 
-0.9.4 的工作台契约还支持以下能力。
+1.0.0 的工作台契约还支持以下能力。
 
 - `api` 通过 `get_api_router()` 提供路由，统一挂载到 `/api/plugins/<plugin-id>/api`，沿用宿主鉴权。
 - `attention` 通过 `ctx.attention` 发布待办和决策卡。处理决策时校验版本、卡片状态与选项 ID。
@@ -42,11 +42,11 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 
 ## 官方插件清单
 
-当前仓库适配 **Neko 0.9.4** 宿主契约（各插件实际最低宿主版本见下表，全部遵循 MIT 协议）：
+当前仓库适配 **Neko 1.0.0** 宿主契约（各插件实际最低宿主版本见下表，全部遵循 MIT 协议）：
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.0` | `0.9.4` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.0` | `1.0.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
@@ -55,12 +55,12 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 
 ## 1 分钟用 AI Agent 开发你的专属插件
 
-Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Prompt 直接复制给 **Claude Code、Codex、Cursor** 等 AI 编程助手，替换最上方「我的插件需求」后，即可自动生成符合 **Neko 0.9.4** 规范的完整插件脚手架、用户图文教程与集成测试。
+Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Prompt 直接复制给 **Claude Code、Codex、Cursor** 等 AI 编程助手，替换最上方「我的插件需求」后，即可自动生成符合 **Neko 1.0.0** 规范的完整插件脚手架、用户图文教程与集成测试。
 
 > 建议在已签出本仓库的目录中运行，并将 `PA_HOST` 指向本地 [Neko](https://github.com/Browallia/neko-agent) 源码仓库以便 Agent 直接跑通校验与单测。
 
 ```markdown
-请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 0.9.4 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
+请在本仓库（Browallia/neko-plugins）中，严格按照根目录 README.md 的「Neko 1.0.0 插件开发规范」，为我新建一个可直接发布的 Neko 插件。
 
 ### 我的插件需求
 - 插件 ID：neko-plugin-<你的领域短名，如 portfolio / ledger / reading>
@@ -69,7 +69,7 @@ Neko 插件契约完全声明式、可静态校验。你可以把下面这段 Pr
 
 ### 必须落实的工程与规范要求
 1. **目录与清单（`plugins/<plugin-id>/`）**：
-   - 生成 `plugin.json`（`schema_version: "1.0"`, `min_pa_version: "0.9.4"`）、`plugin.py`（继承 `backend.plugins.sdk.PluginBase`）、`LICENSE`（MIT）和开发者向 `README.md`。
+   - 生成 `plugin.json`（`schema_version: "1.0"`, `min_pa_version: "1.0.0"`）、`plugin.py`（继承 `backend.plugins.sdk.PluginBase`）、`LICENSE`（MIT）和开发者向 `README.md`。
    - 遵循最小权限原则：按需声明 `secrets:own`、`storage:own`、`network:outbound:<host>` 等权限；所有工具均为 `"exposure": "secondary"`，全名 `plugin__<plugin-id>__<tool-name>` ≤ 64 字符，只读查询优先标 `L0`。
 2. **简洁配置页**：
    - 默认展开区只放主路径必填字段，低频项放入 `"x-tier": "advanced"` 或 `"x-collapsed": true`；多模式场景用 `x-visible-when` / `x-required-when` 动态显隐；动作按钮分 `primary` / `secondary`，禁止把长教程或大段代码塞进表单描述。
@@ -114,7 +114,7 @@ neko-plugins/
 
 ---
 
-## Neko 0.9.4 插件开发规范
+## Neko 1.0.0 插件开发规范
 
 本节列出了由宿主 `manifest.py`、`views.py`、`docs.py`、`sdk.py` 强制校验或由前端渲染接口约束的核心规则。开发新插件、更新现有插件或让 AI 生成代码时均须遵守。
 
@@ -123,7 +123,7 @@ neko-plugins/
 | 约束维度 | 硬性要求 |
 | --- | --- |
 | **基础标识** | `schema_version` 固定 `"1.0"`；`id` 匹配 `^[a-z0-9][a-z0-9-]{2,47}$` 且与目录名一致；`name` / `description` / `license` 非空且 ≤ 160 字；`author` 为 `{"name": "..."}`。 |
-| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version ≤ 0.9.4`；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
+| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version ≤ 1.0.0`；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
 | **能力声明一致** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing` 中的任一项时，必须在 `capabilities` 中声明对应能力。 |
 | **工具分级与命名** | 工具全名 `plugin__<plugin-id>__<tool-name>` **≤ 64 字符**，`tool-name` 匹配 `^[a-z][a-z0-9_]{0,47}$`；全部声明 `"exposure": "secondary"`；`risk_level` 优先 `L0`（只读/无副作用），常规写 `L1`，高影响 `L2`；参数为自包含 Draft 2020-12 `object`（禁 `$ref`）。 |
 | **Webhook 约束** | 仅支持 `POST` + `{"type": "bearer_secret", "secret_field": "<x-secret 字段>"}`；`max_body_bytes` 默认 `2 MiB` / 上限 `10 MiB`；`rate_limit_per_min` 默认 `60` / 上限 `600`；`handler` 禁与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`、`build_briefing_section`、`render_view`）冲突。 |
@@ -358,7 +358,7 @@ return {
 测试套件全部在临时目录、临时数据库和模拟 CLI 中执行，不污染本机数据：
 
 ```bash
-# 指向已安装 Python 和前端依赖的 Neko 0.9.4+ 宿主仓库
+# 指向已安装 Python 和前端依赖的 Neko 1.0.0+ 宿主仓库
 export PA_HOST=/absolute/path/to/neko-agent
 
 # Node 24 构建工作台，运行 UI 及桌面 stdio 协议测试

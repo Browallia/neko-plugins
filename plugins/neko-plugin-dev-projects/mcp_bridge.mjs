@@ -47,7 +47,12 @@ route("steer", "POST", slot + "/steer", send, ["text", "request_id"]);
 route("by_thread", "GET", "/by-thread/:thread_id");
 route("desktop_sidebar", "GET", "/desktop-sidebar");
 route("candidates", "GET", "/codex-candidates");
-route("import", "POST", "/codex-import", { squad_ids: array(text), only_live: { type: "boolean" }, include_archived_as_archived: { type: "boolean" } });
+route("import", "POST", "/codex-import", {
+  squad_ids: array(text),
+  thread_ids: array(text),
+  only_live: { type: "boolean" },
+  include_archived_as_archived: { type: "boolean" },
+});
 route("sync", "POST", "/codex-sync", { squad_ids: array(text) });
 route("delete", "DELETE", room, {}, [], "Remove the Neko project record only after explicit authorization.");
 

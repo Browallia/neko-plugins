@@ -43,6 +43,7 @@ class CodexSync(Body):
 class CodexImport(CodexSync):
     only_live: bool = True
     include_archived_as_archived: bool = False
+    thread_ids: list[Name] | None = None
 
 
 class Option(Body):

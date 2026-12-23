@@ -5,12 +5,13 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
@@ -513,10 +514,205 @@ def discover(selected=None):
     )
 
 
+_NATIVE_SOURCES = ("cli", "vscode", '{"custom":"atlas"}', '{"custom":"chatgpt"}')
+_NATIVE_THREAD_LIMIT = 400
+
+
+def _clean_thread_title(name, title):
+    raw = (name or "").strip()
+    if not raw:
+        raw = (title or "").strip()
+        if "## My request:" in raw:
+            raw = raw.partition("## My request:")[2].strip()
+        raw = _IMAGE.sub("", raw).strip()
+    line = " ".join(raw.splitlines()).strip()
+    return redact_secrets(line[:120]) if line else "未命名会话"
+
+
+def _read_sqlite_ro(path):
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _pinned_thread_ids(home):
+    conn = _read_sqlite_ro(home / ".codex-global-state.sqlite")
+    if conn is None:
+        return set()
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='app-server-pinned-thread-order-v1'"
+        ).fetchone()
+        if not row or not row[0]:
+            return set()
+        data = json.loads(row[0])
+        return {str(tid) for tid in data if isinstance(tid, str)} if isinstance(data, list) else set()
+    except (sqlite3.Error, ValueError, TypeError):
+        return set()
+    finally:
+        conn.close()
+
+
+def _is_noise_native_thread(cwd, name, title):
+    normalized = cwd.replace("\\", "/")
+    if any(
+        marker in normalized
+        for marker in ("/squads-v2/", "/.codex/worktrees/", "/.myagent/")
+    ):
+        return True
+    stripped_name = (name or "").strip()
+    stripped_title = (title or "").strip()
+    if stripped_name.startswith("[@"):
+        return True
+    if stripped_title.startswith("# Role Brief:"):
+        return True
+    return False
+
+
+def discover_native_threads(
+    selected=None,
+    *,
+    squad_records=None,
+    max_age_days=14,
+    limit=_NATIVE_THREAD_LIMIT,
+):
+    home = codex_home()
+    conn = _read_sqlite_ro(home / "state_5.sqlite")
+    if conn is None:
+        return []
+    try:
+        sections = {}
+        try:
+            for row in conn.execute("SELECT id, name FROM thread_sections"):
+                sections[str(row["id"])] = str(row["name"] or "").strip()
+        except sqlite3.Error:
+            sections = {}
+        pinned = _pinned_thread_ids(home)
+        squad_threads = set()
+        if squad_records:
+            for item, data in squad_records:
+                squad_threads.add(item["anchor_thread_id"])
+                for slot in data.get("slots", []):
+                    if isinstance(slot.get("threadId"), str):
+                        squad_threads.add(slot["threadId"])
+        with store.database() as db:
+            known_by_thread = {}
+            for row in db.execute("SELECT id, document FROM projects"):
+                try:
+                    doc = json.loads(row[1])
+                except ValueError:
+                    continue
+                tid = doc.get("anchor_thread_id")
+                if tid:
+                    known_by_thread[tid] = row[0]
+        if selected is not None:
+            wanted = [identity(tid) for tid in selected]
+            if not wanted:
+                return []
+            placeholders = ",".join("?" for _ in wanted)
+            rows = conn.execute(
+                f"""SELECT id, cwd, title, name, preview, source, archived,
+                    COALESCE(NULLIF(recency_at, 0), updated_at, created_at) AS ts,
+                    thread_section_id, is_pinned
+                FROM threads
+                WHERE id IN ({placeholders})""",
+                wanted,
+            ).fetchall()
+        else:
+            cutoff = int(time()) - max_age_days * 86400
+            placeholders = ",".join("?" for _ in _NATIVE_SOURCES)
+            pinned_clause = ""
+            params = list(_NATIVE_SOURCES) + [cutoff]
+            if pinned:
+                pin_placeholders = ",".join("?" for _ in pinned)
+                pinned_clause = f" OR id IN ({pin_placeholders})"
+                params.extend(sorted(pinned))
+            rows = conn.execute(
+                f"""SELECT id, cwd, title, name, preview, source, archived,
+                    COALESCE(NULLIF(recency_at, 0), updated_at, created_at) AS ts,
+                    thread_section_id, is_pinned
+                FROM threads
+                WHERE archived = 0
+                  AND preview <> ''
+                  AND attached_thread_parent_id IS NULL
+                  AND source IN ({placeholders})
+                  AND (COALESCE(NULLIF(recency_at, 0), updated_at, created_at) >= ?{pinned_clause})
+                ORDER BY ts DESC
+                LIMIT ?""",
+                [*params, limit],
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    results = []
+    for row in rows:
+        try:
+            tid = identity(str(row["id"]))
+        except (ValueError, HTTPException):
+            continue
+        if selected is None and tid in squad_threads:
+            continue
+        cwd = str(row["cwd"] or "").strip()
+        if not cwd:
+            continue
+        if selected is None and _is_noise_native_thread(cwd, row["name"], row["title"]):
+            continue
+        try:
+            repo = git.local_directory(cwd)
+        except HTTPException:
+            continue
+        ts = row["ts"]
+        updated_at = (
+            timestamp(int(ts) * 1000)
+            if isinstance(ts, (int, float)) and ts > 0
+            else store.now()
+        )
+        section_id = str(row["thread_section_id"] or "")
+        section_name = sections.get(section_id) or None
+        is_pinned = bool(row["is_pinned"]) or tid in pinned or section_name == "Pinned"
+        if section_name == "Pinned":
+            section_name = None
+        item = dict(
+            squad_id=tid,
+            kind="thread",
+            title=_clean_thread_title(row["name"], row["title"]),
+            repo_path=str(repo),
+            repo_name=repo.name,
+            anchor_thread_id=tid,
+            revision=1,
+            slot_count=0,
+            live_in_codex=not bool(row["archived"]),
+            already_imported=tid in known_by_thread,
+            updated_at=updated_at,
+            pinned=is_pinned,
+            section_name=section_name,
+        )
+        results.append(item)
+    # Keep pinned first, and within each group newest first.
+    results.sort(key=lambda item: item["updated_at"], reverse=True)
+    results.sort(key=lambda item: not item["pinned"])
+    return results
+
+
 def candidates():
     source, records = discover()
+    squad_items = []
+    for item, _ in records:
+        enriched = dict(item)
+        enriched.setdefault("kind", "squad")
+        enriched.setdefault("pinned", False)
+        enriched.setdefault("section_name", None)
+        squad_items.append(enriched)
+    thread_items = discover_native_threads(squad_records=records)
     return redact_secret_fields(
-        dict(source_dir=source, items=[item for item, _ in records])
+        dict(source_dir=source, items=squad_items, threads=thread_items)
     )
 
 
@@ -961,12 +1157,100 @@ def _synchronize(body, *, automatic):
         yield latest, created, bool(changed or hydrated)
 
 
+def _import_native_threads(thread_ids):
+    found = discover_native_threads(selected=thread_ids)
+    if not found:
+        return
+    preindexed = rollout_files(
+        codex_home(), {item["anchor_thread_id"] for item in found}
+    )
+    for item in found:
+        tid = item["anchor_thread_id"]
+        pid = tid
+        with store.ref_lock({"id": pid}):
+            with store.database(True) as db:
+                existing = db.execute(
+                    "SELECT id, document FROM projects WHERE id=?", (pid,)
+                ).fetchone()
+                if not existing:
+                    for row in db.execute("SELECT id, document FROM projects"):
+                        try:
+                            doc = json.loads(row[1])
+                        except ValueError:
+                            continue
+                        if doc.get("anchor_thread_id") == tid:
+                            existing = row
+                            pid = row[0]
+                            break
+                created = existing is None
+                if existing:
+                    project = json.loads(existing[1])
+                    if project.get("archived_at"):
+                        project["archived_at"] = None
+                        project["state"]["revision"] += 1
+                        store.save(db, project)
+                else:
+                    slug = "codex-thread-" + tid
+                    require(
+                        not db.execute(
+                            "SELECT 1 FROM projects WHERE slug=?", (slug,)
+                        ).fetchone(),
+                        "项目标识已存在",
+                        409,
+                    )
+                    project = dict(
+                        id=pid,
+                        slug=slug,
+                        title=item["title"],
+                        repo_path=item["repo_path"],
+                        repo_name=item["repo_name"],
+                        default_branch="",
+                        integration_branch=None,
+                        archived_at=None,
+                        anchor_thread_id=tid,
+                        watch_level="decisions",
+                        origin_message_id=None,
+                        anchor_provider="codex",
+                        anchor_model="default",
+                        state=dict(
+                            revision=1,
+                            intent="",
+                            invariants=[],
+                            contracts=[],
+                            criteria=[],
+                            active_gate=None,
+                            open_blockers=[],
+                        ),
+                        slots=[],
+                        updated_at=item["updated_at"],
+                        run_state="idle",
+                    )
+                    db.execute("DELETE FROM project_tombstones WHERE id=?", (pid,))
+                    store.save(db, project)
+            hydrated = sync(pid, anchor_only=True, preindexed_paths=preindexed)
+            latest = store.read(pid)
+            if created or hydrated:
+                store.publish(latest)
+            yield latest, created, bool(created or hydrated)
+
+
 def import_squads(body):
     items = []
     count = 0
-    for project, created, _ in _synchronize(body, automatic=False):
-        count += created
-        items.append(store.summary(project))
+    seen = set()
+    run_squads = body.squad_ids is not None or body.thread_ids is None
+    if run_squads:
+        for project, created, _ in _synchronize(body, automatic=False):
+            count += created
+            seen.add(project["id"])
+            items.append(store.summary(project))
+    if body.thread_ids:
+        for project, created, _ in _import_native_threads(body.thread_ids):
+            if project["id"] in seen:
+                continue
+            count += created
+            seen.add(project["id"])
+            items.append(store.summary(project))
     return dict(
         imported_count=count,
         updated_count=len(items) - count,

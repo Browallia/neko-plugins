@@ -2944,10 +2944,14 @@ def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
     for codes in ([401], [403], [404], [502], [200, 401], [200, 302], [200, 200, 500]):
         calls.clear()
         status = codes[-1]
+        fallback = codes in ([401], [403], [404])
         result = asyncio.run(
             bridge.send_anchor_turn(dict(id="p", anchor_thread_id="thread"), row, asyncio.Event(), None, None)
         )
         assert not codes
+        if fallback:
+            assert calls == ["GET"] and result is None
+            continue
         assert str(status) in result.error and SECRET not in result.error
 
 
@@ -3086,3 +3090,106 @@ def test_exception_badge_and_legacy_inbox_cleanup(client, room):
         )
     ]
     assert store.summary(project)["lifecycle"] == "idle"
+
+
+def test_native_thread_discovery_and_import_with_optional_external_squads(
+    client, repo, monkeypatch, tmp_path
+):
+    import sqlite3
+    import time
+
+    home = tmp_path / "home"
+    codex = home / ".codex"
+    codex.mkdir(parents=True)
+    external_squads = home / "external/squads-v2"
+    external_squads.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    monkeypatch.delenv("NEKO_CODEX_SQUADS_DIR", raising=False)
+
+    write_squad(external_squads, repo, "sq-1", "thread-sq-1")
+    rollout(codex, "thread-sq-1", native("user", "squad hello"))
+
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    now_ts = int(time.time())
+    db = sqlite3.connect(codex / "state_5.sqlite")
+    db.executescript(
+        """
+        CREATE TABLE thread_sections (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL,
+            name TEXT,
+            preview TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            recency_at INTEGER NOT NULL DEFAULT 0,
+            thread_section_id TEXT,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            attached_thread_parent_id TEXT
+        );
+        """
+    )
+    db.execute("INSERT INTO thread_sections VALUES ('sec-1', 'AI学习')")
+    rows = [
+        ("thread-sq-1", str(repo), "squad anchor", "小队主聊", "hi", "vscode", 0, now_ts, now_ts, now_ts, None, 0, None),
+        ("thread-native-1", str(notes_dir), "原生讨论标题", "学习笔记", "hello", "vscode", 0, now_ts, now_ts, now_ts, "sec-1", 0, None),
+        ("thread-pinned-1", str(repo), "置顶会话", None, "pinned", "vscode", 0, now_ts - 86400 * 30, now_ts - 86400 * 30, now_ts - 86400 * 30, None, 0, None),
+        ("thread-role-noise", str(repo), "# Role Brief: review", "[@review] x", "brief", "vscode", 0, now_ts, now_ts, now_ts, None, 0, None),
+        ("thread-subagent", str(repo), "sub", None, "sub", '{"subagent":{"other":"guardian"}}', 0, now_ts, now_ts, now_ts, None, 0, None),
+    ]
+    db.executemany(
+        "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
+    )
+    db.commit()
+    db.close()
+
+    gstate = sqlite3.connect(codex / ".codex-global-state.sqlite")
+    gstate.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+    gstate.execute(
+        "INSERT INTO settings VALUES ('app-server-pinned-thread-order-v1', ?)",
+        (json.dumps(["thread-pinned-1"]),),
+    )
+    gstate.commit()
+    gstate.close()
+
+    rollout(codex, "thread-native-1", native("user", "native message"))
+
+    resp = client.get(BASE + "/codex-candidates")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["source_dir"] is None
+    assert payload["items"] == []
+    thread_map = {t["anchor_thread_id"]: t for t in payload["threads"]}
+    assert set(thread_map) == {"thread-sq-1", "thread-native-1", "thread-pinned-1"}
+    assert thread_map["thread-pinned-1"]["pinned"] is True
+    assert thread_map["thread-native-1"]["section_name"] == "AI学习"
+    assert thread_map["thread-native-1"]["already_imported"] is False
+
+    monkeypatch.setenv("NEKO_CODEX_SQUADS_DIR", str(external_squads))
+    configured = client.get(BASE + "/codex-candidates").json()
+    assert configured["source_dir"] == str(external_squads.resolve())
+    assert [item["squad_id"] for item in configured["items"]] == ["sq-1"]
+    assert "thread-sq-1" not in {t["anchor_thread_id"] for t in configured["threads"]}
+
+    imported = client.post(IMPORT, json=dict(thread_ids=["thread-native-1"]))
+    assert imported.status_code == 200
+    data = imported.json()
+    assert data["imported_count"] == 1
+    assert data["project_ids"] == ["thread-native-1"]
+    assert data["items"][0]["repo_path"] == str(notes_dir.resolve())
+    assert data["items"][0]["criteria_progress"] == dict(verified=0, total=0)
+    assert (
+        client.get(BASE + "/thread-native-1/messages").json()["messages"][0]["text"]
+        == "native message"
+    )
+    # Re-importing the same native thread is idempotent and marks it already_imported.
+    again = client.post(IMPORT, json=dict(thread_ids=["thread-native-1"])).json()
+    assert again["imported_count"] == 0 and again["updated_count"] == 1
+    refreshed = client.get(BASE + "/codex-candidates").json()
+    by_id = {t["anchor_thread_id"]: t for t in refreshed["threads"]}
+    assert by_id["thread-native-1"]["already_imported"] is True

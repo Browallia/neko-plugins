@@ -32,10 +32,10 @@
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "1.0.0",
-      "min_pa_version": "0.9.4",
+      "min_pa_version": "1.0.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.0.0.tar.gz",
-      "sha256": "48dde2ee53a7b38ef0a4825120b99e1d9eaba19368e1e322afb7de824968ceea"
+      "sha256": "9820cc8025e52be495db1aa187e1845729628527a9ae2cc49b5fdac68e955eda"
     },
     {
       "id": "neko-plugin-tunnel",

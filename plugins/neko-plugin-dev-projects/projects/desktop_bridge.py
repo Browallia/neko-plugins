@@ -105,8 +105,8 @@ async def send_anchor_turn(
 ) -> RunnerResult | None:
     """Deliver a user message directly into the live Codex Desktop anchor session.
 
-    Returns None only when the local Desktop Squad server is unreachable so the caller
-    can safely fall back to local CLI session resume (`require_session=True`).
+    Return None for an unavailable endpoint or denied/missing feed before sending.
+    The caller can then resume the local CLI session (`require_session=True`).
     """
     target = await asyncio.to_thread(studio_endpoint, project)
     if target is None:
@@ -131,6 +131,8 @@ async def send_anchor_turn(
         except httpx.HTTPError as exc:
             return RunnerResult(text=None, error=f"读取桌面主会话状态失败（{type(exc).__name__}）")
 
+        if pre.status_code in (401, 403, 404):
+            return None
         if pre.status_code == 410:
             return RunnerResult(text=None, error="桌面主会话已删除，无法继续发送。")
         if not pre.is_success:
