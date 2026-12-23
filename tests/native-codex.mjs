@@ -19,10 +19,10 @@ if (args[0] !== "app-server" || args.includes("--startup-oauth") || args.include
         ? { thread: { id: "copilot-thread", modelProvider: "codex-copilot", model: params.model }, model: params.model, modelProvider: "codex-copilot", params }
         : { thread: { id: "native-title" }, params },
       "thread/read": params?.threadId === "copilot-thread"
-        ? { thread: { id: "copilot-thread", modelProvider: "codex-copilot", model: "gpt-6.3-astra" }, params }
+        ? { thread: { id: "copilot-thread", modelProvider: "codex-copilot", model: "gpt-1.0-fixture" }, params }
         : { method, params, args, token: process.env.NEKO_AGENT_TOKEN },
       "thread/resume": params?.threadId === "copilot-thread"
-        ? { thread: { id: "copilot-thread", modelProvider: "codex-copilot", model: params.model ?? "gpt-6.3-astra" }, model: params.model ?? "gpt-6.3-astra", modelProvider: "codex-copilot", params }
+        ? { thread: { id: "copilot-thread", modelProvider: "codex-copilot", model: params.model ?? "gpt-1.0-fixture" }, model: params.model ?? "gpt-1.0-fixture", modelProvider: "codex-copilot", params }
         : { method, params, args, token: process.env.NEKO_AGENT_TOKEN },
     }[method] ?? { method, params, args, token: process.env.NEKO_AGENT_TOKEN };
     console.log(JSON.stringify({ id, result }));

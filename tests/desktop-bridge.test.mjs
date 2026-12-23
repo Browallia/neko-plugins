@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const bridge = fileURLToPath(new URL("../plugins/neko-plugin-dev-projects/desktop_app_server.mjs", import.meta.url));
 const native = fileURLToPath(new URL("native-codex.mjs", import.meta.url));
 const model = "neko/claude/sonnet";
-const copilotModel = "neko/codex-copilot/gpt-6.3-astra";
+const copilotModel = "neko/codex-copilot/gpt-1.0-fixture";
 const id = "neko-01234567-1234-1234-1234-0123456789ab";
 const row = { id, model, cwd: "/tmp", created_at: 2, updated_at: 3, preview: "外部会话" };
 const token = "test-only";
@@ -55,7 +55,7 @@ async function host(t, mode = "") {
     const data = {
       models: { models: [
           { id: model, efforts: ["high"] },
-          { id: copilotModel, efforts: ["medium", "high"], display_name: "Copilot · GPT-6.3 Astra", input_modalities: ["text", "image"], default_effort: "high" },
+          { id: copilotModel, efforts: ["medium", "high"], display_name: "Copilot · GPT-1.0 Fixture", input_modalities: ["text", "image"], default_effort: "high" },
         ],
         provider: { name: "codex-copilot", base_url: "http://127.0.0.1:22690", model_catalog_json: "/test/copilot-models.json" } },
       threads: body ? row : { threads: [row] },
@@ -88,7 +88,7 @@ test("native provider args, model picker, draft override, titles and sidebar", {
   assert.equal(models[1].hidden, false);
   assert.equal(models[1].isDefault, false);
   assert.equal(models[1].supportedReasoningEfforts[0].reasoningEffort, "high");
-  assert.equal(models[2].displayName, "Copilot · GPT-6.3 Astra");
+  assert.equal(models[2].displayName, "Copilot · GPT-1.0 Fixture");
   assert.deepEqual(models[2].inputModalities, ["text", "image"]);
   assert.equal(models[2].defaultReasoningEffort, "high");
   const draft = (await call("config/batchWrite", selection)).result;
@@ -113,11 +113,11 @@ test("native provider args, model picker, draft override, titles and sidebar", {
   const copilotStarted = (await call("thread/start", { model: copilotModel, cwd: "/tmp", collaborationMode: { settings: { model: copilotModel } } })).result;
   assert.equal(copilotStarted.thread.id, "copilot-thread");
   assert.equal(copilotStarted.model, copilotModel);
-  assert.equal(copilotStarted.params.model, "gpt-6.3-astra");
+  assert.equal(copilotStarted.params.model, "gpt-1.0-fixture");
   assert.equal(copilotStarted.params.modelProvider, "codex-copilot");
   assert.equal(copilotStarted.params.config.model_catalog_json, "/test/copilot-models.json");
   const copilotTurn = (await call("turn/start", { threadId: "copilot-thread", input: [{ type: "image", url: "file:///a.png" }] })).result;
-  assert.equal(copilotTurn.params.model, "gpt-6.3-astra");
+  assert.equal(copilotTurn.params.model, "gpt-1.0-fixture");
 });
 
 for (const mode of ["normal", "truncate"]) {

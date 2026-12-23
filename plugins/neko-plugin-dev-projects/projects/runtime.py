@@ -97,6 +97,13 @@ def enqueue_message(pid, sid, body):
             (pid, sid, body.request_id),
         ).fetchone()
         duplicate = row is not None
+        if duplicate:
+            require(
+                row["text"] == redact_secrets(body.text)
+                and row["reply_to"] == body.reply_to
+                and row["mode"] == (body.mode or ("steer" if sid else "queue")),
+                "请求编号已用于其他消息", 409,
+            )
         if not duplicate:
             require(not project["archived_at"], "请先恢复项目", 409)
             if slot:
@@ -476,6 +483,9 @@ class Conversation:
                 elif self.active:
                     await self.finalize(bridged.text, "done")
                     await asyncio.to_thread(codex_sync.sync, self.pid, anchor_only=True)
+                return
+            if p.get("_source_dir"):
+                await self.finalize("原主会话通道不可用，未发送。", "failed")
                 return
         workdir = await asyncio.to_thread(git.workdir, p, s)
         thread = s["thread_id"] if s else p["anchor_thread_id"]

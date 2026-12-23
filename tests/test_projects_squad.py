@@ -450,6 +450,7 @@ def test_clean_slot_steer_and_sidebar(client, room):
     payload = dict(text="再看", request_id=str(uuid4()))
     assert not client.post(url, json=payload).json()["deduplicated"]
     assert client.post(url, json=payload).json()["deduplicated"]
+    assert client.post(url, json={**payload, "text": "不同消息"}).status_code == 409
     wait_until(lambda: not module("runtime")._workers)
     assert (
         len(client.calls) == 2
@@ -1858,12 +1859,15 @@ def test_live_auto_discovery_ttl_and_no_git(
 
 def test_live_tombstone_revision_and_explicit_reimport(client, live, room):
     assert sync_desktop(client) == ["desk"]
-    # A local edit can advance while the original source is unavailable.
+    # An unavailable source cannot acknowledge a local edit.
     backup = live.rename(live.with_name("paused"))
     assert client.patch(
         BASE + "/desk/state", json=dict(expected_revision=12, patch=dict(title="local"))
-    ).is_success
+    ).status_code == 409
     backup.rename(live)
+    assert client.patch(
+        BASE + "/desk/state", json=dict(expected_revision=12, patch=dict(title="local"))
+    ).is_success
     assert client.delete(BASE + "/desk").is_success
     assert client.delete(room).is_success
     with module("host").database() as db:
@@ -2000,33 +2004,36 @@ def test_live_archive_requires_newer_active_source(client, live, change):
     assert module("store").read("desk")["archived_at"] is None
 
 
-def test_live_local_resolution_and_new_round_are_merged(client, live, codex_dirs):
+def test_live_resolution_requires_source_and_new_round_is_merged(client, live, codex_dirs):
     _, home = codex_dirs
     sync_desktop(client)
     paused = live.rename(live.with_name("paused"))
+    request = dict(
+        expected_revision=12,
+        resolve_gate=dict(id="g", status="approved"),
+        patch=dict(title="keep"),
+    )
+    assert client.patch(BASE + "/desk/state", json=request).status_code == 409
+    offline = module("store").read("desk")
+    assert offline["state"]["active_gate"]["status"] == "open"
+    assert not offline["archived_at"]
+    paused.rename(live)
     assert client.patch(
         BASE + "/desk/state",
-        json=dict(
-            expected_revision=12,
-            resolve_gate=dict(id="g", status="approved"),
-            patch=dict(title="keep"),
-            archive=True,
-        ),
+        json=request,
     ).is_success
-    data = json.loads(paused.read_text())
+    data = json.loads(live.read_text())
     data["slots"][0]["rounds"].append(dict(round=2, goal="new", stage="running"))
     data["slots"].append(
         dict(slotId="extra", rounds=[dict(goal="more", stage="running")])
     )
+    data["state"]["revision"] += 1
     data["updatedAt"] += 10
     live.write_text(json.dumps(data))
     rollout(home, "member", native("user", "second"))
     assert sync_desktop(client) == ["desk"]
     current = module("store").read("desk")
-    assert (
-        current["state"]["active_gate"]["status"] == "approved"
-        and current["archived_at"]
-    )
+    assert current["state"]["active_gate"]["status"] == "approved"
     assert current["title"] == "keep"
     assert [s["goal"] for s in current["slots"]] == ["new", "more"]
     assert not sync_desktop(client)
@@ -2104,12 +2111,33 @@ def test_live_reverse_write_refuses_newer_source_and_symlinks(client, live, tmp_
     md.unlink()
     remote = live.rename(tmp_path / "outside.json")
     live.symlink_to(remote)
-    assert client.patch(url, json=body).is_success
+    assert client.patch(url, json=body).status_code == 409
     assert (
         live.is_symlink() and json.loads(remote.read_text()) == data and not md.exists()
     )
     current = module("store").read("desk")
-    assert current["state"]["revision"] == 14 and current["_source_revision"] == 13
+    assert current["state"]["revision"] == 13 and current["_source_revision"] == 13
+
+
+@pytest.mark.parametrize("change", ["missing", "same_revision", "older_revision"])
+def test_live_reverse_write_rejects_unavailable_or_changed_source(client, live, change):
+    sync_desktop(client)
+    data = json.loads(live.read_text())
+    if change == "missing":
+        live.unlink()
+    else:
+        if change == "same_revision":
+            data["state"]["title"] = "external edit"
+        else:
+            data["state"]["revision"] -= 1
+        live.write_text(json.dumps(data))
+    result = client.patch(BASE + "/desk/state", json=dict(
+        expected_revision=12, resolve_gate=dict(id="g", status="approved", resolution_text="go")
+    ))
+    assert result.status_code == 409
+    assert module("store").read("desk")["state"]["revision"] == 12
+    if change != "missing":
+        assert json.loads(live.read_text()) == data
 
 
 def test_live_deleted_closed_squad_can_be_explicitly_reimported(client, live):
@@ -2698,16 +2726,17 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             if polls[0] == 1:
-                body = {"threadId": anchor_id, "status": "idle", "messages": [{"id": "m0", "role": "assistant", "text": "prev"}]}
+                body = {"threadId": anchor_id, "messageTurnIds": True, "status": "idle", "messages": [{"id": "m0", "role": "assistant", "text": "prev"}]}
             elif polls[0] == 2:
                 body = {
                     "threadId": anchor_id,
                     "status": "running",
                     "messages": [
                         {"id": "m0", "role": "assistant", "text": "prev"},
-                        {"id": "u1", "role": "user", "text": calls[-1]["text"]},
+                        {"id": "u1", "turnId": "t1", "role": "user", "text": calls[-1]["text"]},
                         {
                             "id": "a1",
+                            "turnId": "t1",
                             "role": "assistant",
                             "phase": "final_answer",
                             "text": "桌面原会话",
@@ -2721,9 +2750,10 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
                     "status": "idle",
                     "messages": [
                         {"id": "m0", "role": "assistant", "text": "prev"},
-                        {"id": "u1", "role": "user", "text": calls[-1]["text"]},
+                        {"id": "u1", "turnId": "t1", "role": "user", "text": calls[-1]["text"]},
                         {
                             "id": "a1",
+                            "turnId": "t1",
                             "role": "assistant",
                             "phase": "final_answer",
                             "text": "桌面原会话已直接回复。",
@@ -2740,7 +2770,7 @@ def test_desktop_anchor_bridge_routes_to_live_studio_without_forking(
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"sent": True, "threadId": anchor_id, "turnId": "t1"}).encode())
+            self.wfile.write(json.dumps({"sent": True, "threadId": anchor_id, "turnId": "t1", "requestId": payload["requestId"]}).encode())
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StudioHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -2907,22 +2937,43 @@ def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
         calls.append(request.method)
         code = codes.pop(0)
         return httpx.Response(
-            code, json={"messages": [], "sent": True, "error": SECRET}
+            code, json={"messages": [], "messageTurnIds": True, "sent": True, "threadId": "thread", "requestId": "id", "turnId": "turn", "error": SECRET}
         )
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     for codes in ([401], [403], [404], [502], [200, 401], [200, 302], [200, 200, 500]):
         calls.clear()
-        fallback = codes[0] in (401, 403, 404)
         status = codes[-1]
         result = asyncio.run(
-            bridge.send_anchor_turn(dict(id="p"), row, asyncio.Event(), None, None)
+            bridge.send_anchor_turn(dict(id="p", anchor_thread_id="thread"), row, asyncio.Event(), None, None)
         )
         assert not codes
-        if fallback:
-            assert result is None and calls == ["GET"]
-        else:
-            assert str(status) in result.error and SECRET not in result.error
+        assert str(status) in result.error and SECRET not in result.error
+
+
+def test_anchor_rejects_wrong_thread_and_receipt(client, monkeypatch):
+    import httpx
+
+    bridge = module("desktop_bridge")
+    monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", SECRET))
+    row = dict(reply_to=None, text="消息", request_id="id")
+    responses = []
+    calls = []
+
+    async def send(self, request, **kwargs):
+        calls.append(request.method)
+        return httpx.Response(200, json=responses.pop(0))
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    project = dict(id="p", anchor_thread_id="expected")
+    responses.append(dict(threadId="other", messages=[]))
+    result = asyncio.run(bridge.send_anchor_turn(project, row, asyncio.Event(), None, None))
+    assert calls == ["GET"] and "未发送" in result.error
+    calls.clear()
+    responses.extend([dict(threadId="expected", messageTurnIds=True, messages=[]),
+                      dict(sent=True, threadId="expected", requestId="other", turnId="turn")])
+    result = asyncio.run(bridge.send_anchor_turn(project, row, asyncio.Event(), None, None))
+    assert calls == ["GET", "POST"] and "状态未知" in result.error
 
 
 def test_sidebar_keeps_human_and_anchor_threads(client, live):

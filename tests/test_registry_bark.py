@@ -12,6 +12,20 @@ from backend.plugins import installer
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 
+def test_projects_registry_archive_installs_and_loads(root):
+    async def check():
+        host = await new_host(root)
+        try:
+            instance = await enable(host, DEV_PROJECTS, "registry")
+            assert instance is not None
+            files = host.get(DEV_PROJECTS).files
+            assert b"messageTurnIds" in files["projects/desktop_bridge.py"]
+        finally:
+            await host.close()
+
+    asyncio.run(check())
+
+
 def test_registry_integrity_and_reproducibility(source_registry):
     assert version_key(HOST_VERSION) >= version_key("0.6.0")
     spec = importlib.util.spec_from_file_location(

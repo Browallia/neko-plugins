@@ -215,7 +215,14 @@ def test_lifecycle(home, gateway, monkeypatch):
             catalog = desktop.catalog()
             assert catalog["provider"]["name"] == "codex-copilot"
             assert (
-                dict(id="neko/codex-copilot/" + MODEL, efforts=("high",))
+                dict(
+                    id="neko/codex-copilot/" + MODEL,
+                    efforts=("high",),
+                    display_name="Copilot · " + MODEL,
+                    description="Codex · codex-copilot",
+                    input_modalities=["text"],
+                    default_effort=None,
+                )
                 in catalog["models"]
             )
             assert all("hidden" not in m["id"] for m in catalog["models"])

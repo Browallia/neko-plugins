@@ -727,7 +727,7 @@ def export_state(project):
                 "Codex 小队标识已变更",
                 409,
             )
-            if state["revision"] > project["_source_revision"]:
+            if state["revision"] != project["_source_revision"]:
                 raise HTTPException(
                     409,
                     dict(
@@ -735,6 +735,7 @@ def export_state(project):
                         current=store.detail(store.read(pid)),
                     ),
                 )
+            require(source_hash(data) == project.get("_source_hash"), "Codex 状态已变更，请同步后重试", 409)
             encoded = codex_state.encode(project, data)
             with codex_state.write_pair(path, original, data, encoded):
                 project.update(
@@ -749,7 +750,7 @@ def export_state(project):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise HTTPException(409, "无法安全回写 Codex 小队状态") from exc
         return
-    yield  # The local project can still be edited while its source is absent.
+    raise HTTPException(409, "Codex 来源不可用，无法安全回写")
 
 
 def merge_slots(db, current, incoming):

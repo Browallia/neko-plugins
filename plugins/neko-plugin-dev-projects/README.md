@@ -1,6 +1,6 @@
 # 研发项目与桌面伴侣
 
-在 Neko 0.9.4 或更高版本的插件设置中启用。插件不启动桌面应用、Copilot 服务或常驻 Node 进程。如需 Copilot 模型，请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
+本插件需要宿主同时提供工作台、插件 API、attention 和运行时接口；版本号达到 0.9.4 本身并不足以证明这些接口可用。经核验，官方 `v0.9.4`（提交 `9bfac4f7244022f13433e624ae3df329ec5350bd`）缺少这些接口，无法加载本插件；请勿通过修改版本声明或绕过清单校验安装。插件不启动桌面应用、Copilot 服务或常驻 Node 进程。如需 Copilot 模型，请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
 
 启用后在「项目」工作台查看会话、工作树与验收进度，也可以在主聊处理关注项目的决策卡。首次启用时，如果插件项目表为空，会从旧版 `dev-projects/projects.sqlite3` 迁入项目数据到 `$AGENT_HOME/plugin_data/neko-plugin-dev-projects/projects.sqlite3`。前端工作台源码位于 `ui_src/`，将 `PA_HOST` 指向已安装前端依赖的宿主，或设置 `NEKO_FRONTEND_NODE_MODULES` 后，由 `node scripts/build_dev_projects_ui.mjs` 确定性打包为 `ui/workbench.js` 与 `ui/workbench.css`。停用后保留插件数据，项目 API 返回 404。
 

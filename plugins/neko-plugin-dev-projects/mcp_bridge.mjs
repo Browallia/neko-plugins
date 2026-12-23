@@ -1,3 +1,6 @@
+import { lstatSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
 
 const text = { type: "string" };
@@ -50,6 +53,62 @@ route("delete", "DELETE", room, {}, [], "Remove the Neko project record only aft
 
 const failure = message => ({ isError: true, content: [{ type: "text", text: message }] });
 
+function readOwnedFile(filePath, maxBytes = 65536) {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) return null;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function parseEnvToken(raw) {
+  let fallbackToken = "";
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    if (key !== "PERSONAL_AGENT_TOKEN" && key !== "AGENT_TOKEN") continue;
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key === "PERSONAL_AGENT_TOKEN" && val) return val;
+    if (key === "AGENT_TOKEN" && val) fallbackToken = val;
+  }
+  return fallbackToken;
+}
+
+function resolveLocalNekoEndpoint() {
+  const explicitUrl = process.env.NEKO_AGENT_URL?.trim();
+  const explicitToken = (process.env.NEKO_AGENT_TOKEN || process.env.PERSONAL_AGENT_TOKEN || process.env.AGENT_TOKEN || "").trim();
+  if (explicitUrl) return { url: explicitUrl, token: explicitToken };
+  const homeDir = process.env.PERSONAL_AGENT_HOME?.trim() || process.env.AGENT_HOME?.trim()
+    || path.join(process.env.HOME?.trim() || os.homedir(), ".myagent");
+  const serverRaw = readOwnedFile(path.join(homeDir, "runtime", "server.json"), 16384);
+  if (serverRaw) {
+    try {
+      const server = JSON.parse(serverRaw);
+      const port = server?.port;
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        const rawHost = String(server.host || "127.0.0.1");
+        const host = rawHost === "0.0.0.0" ? "127.0.0.1" : rawHost === "::" ? "[::1]" : rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+        let token = explicitToken;
+        if (!token && typeof server.project_root === "string" && path.isAbsolute(server.project_root)) {
+          const envRaw = readOwnedFile(path.join(server.project_root, ".env"));
+          if (envRaw) token = parseEnvToken(envRaw);
+        }
+        return { url: `http://${host}:${port}`, token };
+      }
+    } catch {}
+  }
+  return { url: "http://127.0.0.1:8000", token: explicitToken };
+}
+
 async function call(spec, args) {
   const { method, ids, tool, path } = spec;
   const { properties, required } = tool.inputSchema;
@@ -64,13 +123,14 @@ async function call(spec, args) {
     delete body[id];
   }
   if (tool.name === "neko_projects.squad_close") body.archive = true;
-  const base = new URL(process.env.NEKO_AGENT_URL || "http://127.0.0.1:8000");
+  const resolved = resolveLocalNekoEndpoint();
+  const base = new URL(resolved.url);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(base.hostname) ||
       !["http:", "https:"].includes(base.protocol) || base.username || base.password ||
       base.pathname !== "/" || base.search || base.hash) return failure("Invalid Neko origin");
   const url = new URL("/api/plugins/neko-plugin-dev-projects/api/projects" + endpoint, base);
   const headers = { "Content-Type": "application/json" };
-  const token = process.env.NEKO_AGENT_TOKEN || process.env.PERSONAL_AGENT_TOKEN || process.env.AGENT_TOKEN;
+  const token = resolved.token;
   if (token) headers.Authorization = "Bearer " + token;
   const options = { method, headers, redirect: "error", signal: AbortSignal.timeout(90000) };
   if (method === "GET") url.search = new URLSearchParams(body);
