@@ -26,6 +26,18 @@
       "sha256": "6c989f183328657c8c710b2ec9aa6652f64d114b58ee7182698f52bd1cd0bdf1"
     },
     {
+      "id": "neko-plugin-custom-providers",
+      "name": "Custom Providers",
+      "description": "Configurable HTTP model providers and isolated Codex profiles",
+      "author": "Neko contributors",
+      "license": "MIT",
+      "latest_version": "0.1.0",
+      "min_pa_version": "1.1.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-custom-providers-0.1.0.tar.gz",
+      "sha256": "50912eb622b1dba03872973ef38db5adda8fbdd3e25a397b8daa6281bb5d2681"
+    },
+    {
       "id": "neko-plugin-tunnel",
       "name": "家庭主机远程连接",
       "description": "零服务器成本的家庭主机远程 HTTPS 隧道插件，支持 Cloudflare Tunnel 与 Tailscale Serve，提供一键启停、安全自检与手机扫码连接。",

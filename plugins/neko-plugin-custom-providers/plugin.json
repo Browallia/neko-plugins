@@ -1,0 +1,204 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-plugin-custom-providers",
+  "name": "Custom Providers",
+  "version": "0.1.0",
+  "description": "Configurable HTTP model providers and isolated Codex profiles",
+  "author": {
+    "name": "Neko contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "1.1.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:CustomProvidersPlugin",
+    "timeout_sec": 30
+  },
+  "capabilities": [
+    "runtime_provider",
+    "tools",
+    "ui_slots",
+    "views"
+  ],
+  "permissions": [
+    "runtime:provider",
+    "runtime:codex_profile",
+    "network:outbound:*",
+    "storage:own",
+    "secrets:own"
+  ],
+  "runtime_providers": {
+    "mode": "dynamic",
+    "max_instances": 16,
+    "supports_codex_profile": true
+  },
+  "docs": {
+    "entry": "docs/index.md",
+    "title": "配置指南"
+  },
+  "views": [
+    {
+      "id": "providers_overview",
+      "title": "自定义执行器",
+      "mode": "declarative"
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "renderer": "status_panel"
+    },
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "import_from_config",
+          "label": "导入草稿"
+        },
+        {
+          "id": "refresh_all_models",
+          "label": "刷新模型"
+        },
+        {
+          "id": "health_check_all",
+          "label": "检测连通性"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "custom_provider_list",
+      "description": "列出执行器与模型",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "side_effect": "none",
+      "uses_network": false,
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "custom_provider_upsert",
+      "description": "保存不含凭证的执行器配置",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "side_effect": "write",
+      "uses_network": true,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "entry"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "custom_provider_test",
+      "description": "检查执行器健康状态",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "side_effect": "none",
+      "uses_network": true,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "custom_provider_delete",
+      "description": "删除执行器及其凭证",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "side_effect": "write",
+      "uses_network": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "default_timeout_sec": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 600,
+        "default": 180
+      },
+      "model_cache_ttl_sec": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 3600,
+        "default": 60
+      },
+      "allow_loopback_http": {
+        "type": "boolean",
+        "default": true
+      },
+      "quick_edit_json": {
+        "type": "string",
+        "title": "多实例 JSON 草稿（不要填写凭证值）",
+        "maxLength": 65536
+      },
+      "credential_name": {
+        "type": "string",
+        "title": "草稿中的凭证引用"
+      },
+      "credential_value": {
+        "type": "string",
+        "title": "凭证（导入后可清空）",
+        "x-secret": true
+      },
+      "wizard_id": {
+        "type": "string",
+        "title": "快速添加：执行器 ID"
+      },
+      "wizard_protocol": {
+        "type": "string",
+        "title": "标准协议",
+        "default": "openai-chat",
+        "enum": [
+          "openai-chat",
+          "openai-responses",
+          "anthropic-messages",
+          "codex-cli-profile"
+        ]
+      },
+      "wizard_url": {
+        "type": "string",
+        "title": "服务 URL"
+      },
+      "wizard_model": {
+        "type": "string",
+        "title": "模型 ID"
+      }
+    }
+  }
+}
