@@ -27,15 +27,15 @@
     },
     {
       "id": "neko-plugin-custom-providers",
-      "name": "Custom Providers",
-      "description": "Configurable HTTP model providers and isolated Codex profiles",
+      "name": "自定义模型与代理（Custom Providers）",
+      "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
       "author": "Neko contributors",
       "license": "MIT",
-      "latest_version": "0.1.0",
+      "latest_version": "0.1.1",
       "min_pa_version": "1.1.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-custom-providers-0.1.0.tar.gz",
-      "sha256": "3c2ccd63c56bf2d8c16ae9fd0c4aa96e7e5814c3ba56c2428cd57af2af210ad9"
+      "download_url": "dist/neko-plugin-custom-providers-0.1.1.tar.gz",
+      "sha256": "fe838a23fceba68e0f23bd1d0ccdb5bb2795ec38e8e16990172973d1003cb9c1"
     },
     {
       "id": "neko-plugin-tunnel",

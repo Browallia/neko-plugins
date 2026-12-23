@@ -1,17 +1,53 @@
 import asyncio
 import json
+import re
 import secrets
 import stat
 import tomllib
 
 import httpx
 import pytest
-from conftest import enable, new_host
+from conftest import REPO, enable, new_host
 
 from backend.plugins.secrets import redact
 from backend.runtime.provider_registry import registry
 
 PLUGIN = "neko-plugin-custom-providers"
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/index.md"])
+def test_documented_provider_drafts(root, document):
+    text = (REPO / "plugins" / PLUGIN / document).read_text(encoding="utf-8")
+    blocks = [
+        json.loads(block)
+        for block in re.findall(r"^ *```json\n(.*?)^ *```$", text, re.M | re.S)
+    ]
+    drafts = [block for block in blocks if isinstance(block, list)]
+    assert len(drafts) == 5
+    (catalog,) = [block for block in blocks if isinstance(block, dict)]
+    catalog_path = root / "codex-models.json"
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            settings = {"allow_loopback_http": True}
+            entries = []
+            for draft in drafts:
+                for raw in draft:
+                    discovery = raw["model_discovery"]
+                    if discovery["mode"] == "catalog_file":
+                        # Follow the guide: substitute a real file before validation.
+                        assert discovery["catalog_file"] == "/path/to/codex-models.json"
+                        discovery["catalog_file"] = str(catalog_path)
+                plugin.store.check(draft, config=settings)
+                entries.extend(draft)
+            assert len(plugin.store.check(entries, config=settings)) == 5
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
 
 
 def entry(protocol="openai-chat", **extra):

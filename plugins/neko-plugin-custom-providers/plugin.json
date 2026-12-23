@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "id": "neko-plugin-custom-providers",
-  "name": "Custom Providers",
-  "version": "0.1.0",
-  "description": "Configurable HTTP model providers and isolated Codex profiles",
+  "name": "自定义模型与代理（Custom Providers）",
+  "version": "0.1.1",
+  "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
   "author": {
     "name": "Neko contributors"
   },
