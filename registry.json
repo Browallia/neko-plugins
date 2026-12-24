@@ -38,6 +38,18 @@
       "sha256": "fe838a23fceba68e0f23bd1d0ccdb5bb2795ec38e8e16990172973d1003cb9c1"
     },
     {
+      "id": "neko-plugin-dev-projects",
+      "name": "研发项目与桌面伴侣",
+      "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "1.0.1",
+      "min_pa_version": "1.2.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-dev-projects-1.0.1.tar.gz",
+      "sha256": "a7f48e7eb54bfee13664a09365c365cdf19b9ce0ba2fddc99025d014e50868cb"
+    },
+    {
       "id": "neko-plugin-tunnel",
       "name": "家庭主机远程连接",
       "description": "零服务器成本的家庭主机远程 HTTPS 隧道插件，支持 Cloudflare Tunnel 与 Tailscale Serve，提供一键启停、安全自检与手机扫码连接。",

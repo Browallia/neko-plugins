@@ -214,16 +214,15 @@ def test_legacy_supervisor_only_falls_back_to_same_executable(root, fake_bin):
 
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_probe_kills_grandchild_holding_stdout(root, monkeypatch, parent_exits):
-    cli = root / "tailscale"
     pid_file = root / "grandchild.pid"
-    cli.write_text(
-        f"#!{sys.executable}\n"
+    # A newly created executable may still be under OS inspection when
+    # the probe expires. Run the same parent/child script with Python directly.
+    script = (
         "import subprocess, sys, time\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"with open({str(pid_file)!r}, 'w') as file: file.write(str(child.pid))\n"
         + ("sys.exit(0)\n" if parent_exits else "time.sleep(60)\n")
     )
-    cli.chmod(0o700)
 
     async def scenario():
         host = await new_host(root)
@@ -232,7 +231,7 @@ def test_probe_kills_grandchild_holding_stdout(root, monkeypatch, parent_exits):
             driver = plugin.make_driver(plugin.ctx.config)
             module = importlib.import_module(type(driver).__module__.rsplit(".", 1)[0])
             monkeypatch.setattr(module, "PROBE_TIMEOUT", 0.5)
-            probe = asyncio.create_task(driver.probe(str(cli)))
+            probe = asyncio.create_task(driver.probe(sys.executable, "-c", script))
             done, _ = await asyncio.wait({probe}, timeout=3)
             assert probe in done, "CLI 探测超过清理窗口"
             with pytest.raises(TimeoutError):

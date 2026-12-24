@@ -31,7 +31,11 @@ def build_archive(package):
                     continue
                 content = source.read_bytes()
                 info = tarfile.TarInfo(f"{package.name}/{relative.as_posix()}")
-                info.mode = 0o644
+                info.mode = (
+                    0o755
+                    if relative.as_posix() == "desktop_app_server.mjs"
+                    else 0o644
+                )
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
     return data.getvalue()
