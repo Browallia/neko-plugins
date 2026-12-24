@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 668" width="1160" height="668" role="img" aria-labelledby="title desc">
+  <title id="title">统一 DigestProvider 与 Dreaming 三层隐私门禁流</title>
+  <desc id="desc">展示 collect_digest、V1BriefingAdapter、AttentionDigestSource 如何汇入 DigestAggregator，并分流至简报展示缓存与 Dreaming 锁外三层隐私门禁及证据校验。</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .h1 { font-size: 20px; font-weight: 700; fill: #0F172A; }
+      .sub { font-size: 12.2px; fill: #475569; }
+      .sec-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .card-title { font-size: 12.4px; font-weight: 700; fill: #1E293B; }
+      .body { font-size: 11px; fill: #334155; }
+      .muted { font-size: 10.4px; fill: #64748B; }
+      .badge { font-size: 10.2px; font-weight: 700; }
+    </style>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+
+  <!-- Light canvas backdrop -->
+  <rect x="2" y="2" width="1156" height="664" rx="16" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="sans h1">统一 DigestProvider 与 Dreaming 三层隐私门禁流</text>
+  <text x="28" y="58" class="sans sub">Pull（collect_digest / V1 适配器）+ Push（Attention 当期投影）统一收敛 · 展示缓存与夜间语义证据严格隔离</text>
+  <rect x="896" y="20" width="236" height="28" rx="14" fill="#ECFDF5" stroke="#A7F3D0"/>
+  <text x="1014" y="38" text-anchor="middle" class="mono badge" fill="#047857">DIGEST BUS · DREAMING GATE</text>
+
+  <!-- Stage 1: Sources (Left Column) -->
+  <rect x="24" y="80" width="256" height="562" rx="14" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1.5"/>
+  <text x="40" y="106" class="sans sec-title" fill="#0C4A6E">1. 插件摘要数据来源</text>
+  <text x="40" y="123" class="sans muted">统一转为 DigestItem / DigestFact</text>
+
+  <!-- Source A: Native collect_digest -->
+  <rect x="38" y="138" width="228" height="154" rx="10" fill="#FFFFFF" stroke="#7DD3FC"/>
+  <rect x="48" y="148" width="84" height="20" rx="6" fill="#E0F2FE"/>
+  <text x="90" y="162" text-anchor="middle" class="mono badge" fill="#0369A1">Schema 2.0</text>
+  <text x="48" y="186" class="mono card-title" fill="#0C4A6E">collect_digest(req)</text>
+  <text x="48" y="206" class="sans body">• 支持 <tspan class="mono">daily / weekly / dreaming</tspan></text>
+  <text x="48" y="224" class="sans body">• 返回展示卡 + 可选 <tspan class="mono">facts[]</tspan></text>
+  <text x="48" y="242" class="sans body">  （仅 <tspan class="mono">include_facts=True</tspan> 生成）</text>
+  <text x="48" y="260" class="sans body">• 携带 <tspan class="mono">dedup_keys</tspan> 消重同插件</text>
+  <text x="48" y="278" class="sans body">  推送提醒</text>
+
+  <!-- Source B: V1BriefingAdapter -->
+  <rect x="38" y="306" width="228" height="126" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <rect x="48" y="316" width="98" height="20" rx="6" fill="#F1F5F9"/>
+  <text x="97" y="330" text-anchor="middle" class="mono badge" fill="#475569">Schema 1.0 兼容</text>
+  <text x="48" y="354" class="mono card-title" fill="#334155">V1BriefingAdapter</text>
+  <text x="48" y="373" class="sans body">• 自动包装旧版</text>
+  <text x="58" y="390" class="mono" font-size="10.6" fill="#475569">build_briefing_section</text>
+  <text x="48" y="410" class="sans body">• 仅响应 <tspan class="mono">daily / weekly</tspan></text>
+  <text x="48" y="425" class="sans muted">  （不参与 Dreaming）</text>
+
+  <!-- Source C: AttentionDigestSource -->
+  <rect x="38" y="446" width="228" height="180" rx="10" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <rect x="48" y="456" width="102" height="20" rx="6" fill="#ECFDF5"/>
+  <text x="99" y="470" text-anchor="middle" class="sans badge" fill="#047857">Push 实时投影</text>
+  <text x="48" y="494" class="mono card-title" fill="#065F46">AttentionDigestSource</text>
+  <text x="48" y="514" class="sans body">• 读取 <tspan class="mono">attention_items</tspan> 中未关闭</text>
+  <text x="48" y="531" class="sans body">  且 <tspan class="mono">level='digest'</tspan> 的动态</text>
+  <text x="48" y="549" class="sans body">• <tspan font-weight="700" fill="#047857">仅当期实时合并</tspan>，绝不落盘进</text>
+  <text x="48" y="566" class="sans body">  Provider 历史快照缓存</text>
+  <text x="48" y="584" class="sans body">• 被同插件 <tspan class="mono">dedup_keys</tspan> 或 <tspan class="mono">"*"</tspan></text>
+  <text x="48" y="601" class="sans body">  命中即静默消重（不影响决策卡）</text>
+
+  <!-- Stage 2: DigestAggregator (Middle-Left) -->
+  <rect x="312" y="138" width="208" height="316" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.6"/>
+  <rect x="326" y="152" width="180" height="34" rx="8" fill="#059669"/>
+  <text x="416" y="174" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#FFFFFF">DigestAggregator</text>
+
+  <rect x="326" y="198" width="180" height="242" rx="10" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="338" y="218" class="sans card-title" fill="#065F46">宿主统一协调与清洗</text>
+  <text x="338" y="240" class="sans body">• 并发采集 + 同键在途合并</text>
+  <text x="338" y="260" class="sans body">• 超时隔离：</text>
+  <text x="348" y="278" class="mono" font-size="10.6" fill="#047857">daily/weekly: 3.0s</text>
+  <text x="348" y="295" class="mono" font-size="10.6" fill="#047857">dreaming:     4.0s</text>
+  <text x="338" y="315" class="sans body">• 独立冷却熔断：</text>
+  <text x="348" y="332" class="sans body">连续失败 3 次 → 冷却 15m</text>
+  <text x="338" y="352" class="sans body">• 截断前全局凭证脱敏</text>
+  <text x="338" y="372" class="sans body">• 卡片限额：单插件 ≤ 3</text>
+  <text x="348" y="389" class="sans body">总计 ≤ 16；字段严格裁剪</text>
+  <text x="338" y="409" class="sans body">• 日期偏移由宿主按清单</text>
+  <text x="348" y="426" class="mono" font-size="10.4" fill="#475569">target_offset_days</text>
+
+  <!-- Top Lane: Briefing Display Path -->
+  <rect x="556" y="80" width="580" height="176" rx="14" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.5"/>
+  <text x="574" y="106" class="sans sec-title" fill="#312E81">2A. 简报展示路径（daily / weekly）</text>
+  <rect x="954" y="90" width="166" height="22" rx="11" fill="#E0E7FF"/>
+  <text x="1037" y="105" text-anchor="middle" class="sans badge" fill="#3730A3">不落盘 facts · 历史可读</text>
+
+  <!-- Card 2A-1 -->
+  <rect x="574" y="122" width="174" height="118" rx="10" fill="#FFFFFF" stroke="#C7D2FE"/>
+  <text x="586" y="142" class="sans card-title">展示缓存落盘</text>
+  <text x="586" y="160" class="mono" font-size="10" fill="#4338CA">plugin_briefing_sections</text>
+  <text x="586" y="180" class="sans body">• 存卡片与 <tspan class="mono">dedup_keys</tspan></text>
+  <text x="586" y="198" class="sans body">• 剔除 <tspan class="mono">facts</tspan> 不入库</text>
+  <text x="586" y="216" class="sans body">• 配置变更失效当期缓存</text>
+
+  <!-- Card 2A-2 -->
+  <rect x="768" y="122" width="170" height="118" rx="10" fill="#FFFFFF" stroke="#C7D2FE"/>
+  <text x="780" y="142" class="sans card-title">merge() 当期合并</text>
+  <text x="780" y="162" class="sans body">• 套用用户展示偏好</text>
+  <text x="780" y="180" class="sans body">  （密度 / 指标 / 趋势）</text>
+  <text x="780" y="198" class="sans body">• 叠加当期 Attention</text>
+  <text x="780" y="216" class="sans body">• 按 <tspan class="mono">dedup_keys</tspan> 消重</text>
+
+  <!-- Card 2A-3 -->
+  <rect x="958" y="122" width="162" height="118" rx="10" fill="#FFFFFF" stroke="#C7D2FE"/>
+  <text x="970" y="142" class="sans card-title">简报页面输出</text>
+  <text x="970" y="162" class="sans body">• metrics ≤ 4 /</text>
+  <text x="970" y="179" class="sans body">  highlights ≤ 3</text>
+  <text x="970" y="197" class="sans body">• <tspan class="mono">detail_view</tspan> 抽屉</text>
+  <text x="970" y="215" class="sans body">• <tspan class="mono">deep_link</tspan> 跳工作台</text>
+
+  <!-- Arrows inside Top Lane -->
+  <line x1="748" y1="181" x2="766" y2="181" stroke="#4F46E5" stroke-width="2" marker-end="url(#arr-indigo)"/>
+  <line x1="938" y1="181" x2="956" y2="181" stroke="#4F46E5" stroke-width="2" marker-end="url(#arr-indigo)"/>
+
+  <!-- Bottom Lane: Dreaming Path -->
+  <rect x="556" y="274" width="580" height="368" rx="14" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+  <text x="574" y="300" class="sans sec-title" fill="#92400E">2B. 夜间 Dreaming 跨领域分析（scope="dreaming", include_facts=True）</text>
+
+  <!-- Off-lock Banner (2 clean lines) -->
+  <rect x="574" y="312" width="546" height="46" rx="8" fill="#FEF3C7" stroke="#FDE68A"/>
+  <text x="586" y="331" class="sans body" fill="#78350F"><tspan font-weight="700">锁外同步采集</tspan>（<tspan class="mono" font-size="10.4">_collect_plugin_dreaming_facts_sync</tspan>）：在 SQLite 写事务外异步拉取插件事实，</text>
+  <text x="586" y="348" class="sans body" fill="#78350F">采集完成后二次核对 <tspan class="mono" font-size="10.4">providers("dreaming")</tspan> 与插件实例身份，杜绝并发切换导致过期授权。</text>
+
+  <!-- 3-Layer Privacy Gate -->
+  <rect x="574" y="370" width="278" height="256" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+  <rect x="584" y="380" width="258" height="24" rx="6" fill="#FEF2F2" stroke="#FECACA"/>
+  <text x="713" y="396" text-anchor="middle" class="sans badge" fill="#B91C1C">三层隐私门禁（缺一不可）</text>
+
+  <!-- Layer 1 -->
+  <rect x="584" y="412" width="258" height="62" rx="8" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="594" y="429" class="sans card-title" fill="#92400E">① 清单敏感度（Manifest）</text>
+  <text x="594" y="447" class="sans body">必声明 <tspan class="mono" font-size="10.2">normal / personal / sensitive</tspan></text>
+  <text x="594" y="464" class="sans body"><tspan class="mono" font-size="10.2">sensitive</tspan> 须 <tspan class="mono" font-size="10.2">enabled_by_default=false</tspan></text>
+
+  <!-- Layer 2 -->
+  <rect x="584" y="482" width="258" height="60" rx="8" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="594" y="499" class="sans card-title" fill="#92400E">② 用户显式偏好（Preferences）</text>
+  <text x="594" y="517" class="sans body">开启 <tspan class="mono" font-size="10.2">dreaming_enabled</tspan>；云端开关</text>
+  <text x="594" y="534" class="sans body"><tspan class="mono" font-size="10.2">allow_cloud_dreaming</tspan> 默认 <tspan font-weight="700">false</tspan></text>
+
+  <!-- Layer 3 -->
+  <rect x="584" y="550" width="258" height="64" rx="8" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="594" y="567" class="sans card-title" fill="#92400E">③ 模型路由与脱敏门禁（Route）</text>
+  <text x="594" y="585" class="sans body"><tspan class="mono" font-size="10.2">sensitive</tspan> 默认仅 <tspan class="mono" font-size="10.2">local</tspan>（云端跳过记 meta）</text>
+  <text x="594" y="602" class="sans body"><tspan class="mono" font-size="10.2">personal+</tspan> 自动脱敏 URL / 邮箱 / 路径</text>
+
+  <!-- Budget & Evidence Box -->
+  <rect x="872" y="370" width="248" height="118" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+  <text x="884" y="390" class="sans card-title" fill="#92400E">公平预算裁剪（≤ 1200 字）</text>
+  <text x="884" y="410" class="sans body">• 两轮轮询：先 <tspan class="mono" font-size="10.2">alert / blocker</tspan></text>
+  <text x="894" y="427" class="sans body">后 <tspan class="mono" font-size="10.2">metric / trend / milestone</tspan></text>
+  <text x="884" y="446" class="sans body">• 单插件 ≤ 5 条、≤ 320 字</text>
+  <text x="884" y="464" class="sans body">• 单条事实清洗截断 ≤ 120 字</text>
+
+  <rect x="872" y="502" width="248" height="124" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.4"/>
+  <text x="884" y="522" class="sans card-title" fill="#065F46">证据强校验（反幻觉）</text>
+  <text x="884" y="542" class="sans body">• <tspan class="mono" font-size="10.2">aux_llm</tspan> 只读输入（<tspan class="mono" font-size="10.2">require_local</tspan>）</text>
+  <text x="884" y="560" class="sans body">• 最多生成 3 条跨领域洞察</text>
+  <text x="884" y="578" class="sans body">• 每条须绑定 <tspan class="mono" font-size="10.2" font-weight="700">(plugin_id, fact_id)</tspan></text>
+  <text x="884" y="596" class="sans body">  且 <tspan class="mono" font-size="10.2" font-weight="700">quote</tspan> 为事实文本逐字子串</text>
+  <text x="884" y="614" class="sans muted">未通过校验的洞察整条丢弃</text>
+
+  <!-- Main Connecting Arrows -->
+  <line x1="280" y1="214" x2="310" y2="214" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <line x1="280" y1="366" x2="310" y2="366" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <!-- Attention live projection bypasses provider cache straight into merge() -->
+  <path d="M 280 536 L 416 536 L 416 566 L 538 566 L 538 248 L 853 248 L 853 242" fill="none" stroke="#0D9488" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-teal)"/>
+  <rect x="330" y="524" width="172" height="22" rx="6" fill="#ECFDF5" stroke="#A7F3D0"/>
+  <text x="416" y="539" text-anchor="middle" class="sans badge" fill="#047857">仅当期直连 merge()，不入缓存</text>
+
+  <!-- Aggregator -> Top Lane & Bottom Lane -->
+  <path d="M 520 218 L 538 218 L 538 181 L 554 181" fill="none" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arr-indigo)"/>
+  <path d="M 520 340 L 538 340 L 538 335 L 554 335" fill="none" stroke="#D97706" stroke-width="2.2" marker-end="url(#arr-amber)"/>
+
+  <!-- Inside Bottom Lane arrows -->
+  <line x1="852" y1="428" x2="870" y2="428" stroke="#D97706" stroke-width="2" marker-end="url(#arr-amber)"/>
+  <line x1="996" y1="488" x2="996" y2="500" stroke="#0D9488" stroke-width="2" marker-end="url(#arr-teal)"/>
+</svg>
