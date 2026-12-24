@@ -10,8 +10,9 @@ import stat
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from threading import Event, get_ident
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -180,6 +181,125 @@ def req(payload, format_name="auto", *, raw=False):
     )
 
 
+@pytest.mark.parametrize("supports_invalidation", [True, False])
+def test_webhook_invalidates_digest_only_after_a_health_write(
+    root, monkeypatch, supports_invalidation
+):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            ctx = SimpleNamespace(
+                config=plugin.ctx.config, notify_state_changed=lambda: None
+            )
+            invalidations = []
+
+            def invalidate():
+                with plugin.store.connect() as db:
+                    invalidations.append(
+                        db.execute("SELECT steps FROM daily_metrics").fetchone()[0]
+                    )
+
+            if supports_invalidation:
+                ctx.invalidate_digest_cache = invalidate
+            payload = shortcut()
+            sleep_only = {
+                "schema": payload["schema"],
+                "date": payload["date"],
+                "sleep": {**payload["sleep"], "total_hours": 5},
+            }
+            with monkeypatch.context() as patch:
+                patch.setattr(plugin, "ctx", ctx)
+                assert not (await plugin.handle_webhook(req({"date": "invalid"})))["ok"]
+                first = await plugin.handle_webhook(req(payload))
+                assert first["ok"] and not first["duplicate"]
+                repeat = await plugin.handle_webhook(req(payload))
+                assert repeat["ok"] and repeat["duplicate"]
+                skipped = await plugin.handle_webhook(req(sleep_only))
+                assert skipped["ok"] and not skipped["duplicate"]
+                assert skipped["sleep_upserted"] == 0
+            assert invalidations == ([8420] if supports_invalidation else [])
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_morning_upload_refreshes_cached_fallback_card(root, monkeypatch):
+    now = datetime(2026, 12, 24, 8, tzinfo=ZONE)
+
+    class BriefingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(manager.digest_bus, "datetime", BriefingClock)
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE, kind="registry")
+            if not callable(getattr(plugin.ctx, "invalidate_digest_cache", None)):
+                pytest.skip("需要支持早报缓存失效的宿主")
+            await host.configure(
+                APPLE,
+                {
+                    "sync_mode": "webhook",
+                    "public_base_url": "https://health.example.test",
+                    "ingest_token": TOKEN,
+                },
+                [],
+            )
+            today = now.date()
+            yesterday = today - timedelta(days=1)
+            earlier = today - timedelta(days=3)
+            request = DigestRequest(
+                "daily",
+                today.isoformat(),
+                yesterday.isoformat(),
+                yesterday.isoformat(),
+                ZONE.key,
+            )
+
+            async def upload(day, hours):
+                payload = {
+                    "schema": "neko_simple_v1",
+                    "date": day.isoformat(),
+                    "sleep": {
+                        "start_at": f"{day}T00:00:00+08:00",
+                        "end_at": f"{day}T06:00:00+08:00",
+                        "total_hours": hours,
+                    },
+                }
+                assert (await plugin.handle_webhook(req(payload)))["ok"]
+
+            await upload(earlier, 6.0)
+            await upload(yesterday, 5.2)
+            [fallback] = await host.digest_bus.briefing_sections(request, now=now)
+            assert "昨晚睡眠待同步" in fallback["subtitle"]
+            [cached] = host.digest_bus.cached("daily", today.isoformat(), current=True)
+            assert cached["sparkline"]["dates"] == [
+                earlier.isoformat(),
+                yesterday.isoformat(),
+            ]
+            assert cached["sparkline"]["values"] == [6.0, 5.2]
+
+            await upload(today, 7.5)
+            assert not host.digest_bus.cached("daily", today.isoformat(), current=True)
+            [updated] = await host.digest_bus.briefing_sections(request, now=now)
+            assert f"昨晚睡眠（{today:%m-%d} 醒来）" in updated["subtitle"]
+            assert updated["sparkline"]["dates"] == [
+                earlier.isoformat(),
+                yesterday.isoformat(),
+                today.isoformat(),
+            ]
+            assert updated["sparkline"]["values"] == [6.0, 5.2, 7.5]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
 def test_adapters_merge_units_priority_concurrency_and_schema(root):
     async def scenario():
         host = await new_host(root)
@@ -300,12 +420,23 @@ def zip_data(*members):
     return buffer.getvalue()
 
 
-def test_local_history_action_xml_zip_and_dedup(root):
+def test_local_history_action_xml_zip_and_dedup(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
             plugin = await enable(host, APPLE)
             await plugin.handle_webhook(req(shortcut()))
+            invalidations = []
+
+            def invalidate():
+                with plugin.store.connect() as db:
+                    invalidations.append(
+                        db.execute("SELECT steps FROM daily_metrics").fetchone()[0]
+                    )
+
+            monkeypatch.setattr(
+                plugin.ctx, "invalidate_digest_cache", invalidate, raising=False
+            )
             xml = root / "export.xml"
             xml.write_bytes(XML)
             zipped = root / "export.zip"
@@ -317,6 +448,7 @@ def test_local_history_action_xml_zip_and_dedup(root):
                 await plugin.import_task
                 assert plugin.import_state["status"] == expected, plugin.import_state
                 assert plugin.import_state["records_processed"] == 8
+            assert invalidations == [750]
             summary = await plugin.invoke_tool(
                 "health_get_summary", {"end_date": "2026-12-18", "days": 1}
             )
@@ -1096,21 +1228,37 @@ def test_interrupted_history_replays_committed_chunks_and_contains_unexpected_er
             await host.configure(APPLE, {"import_path": str(path)}, [])
             monkeypatch.setattr(export, "IMPORT_CHUNK_SIZE", 1)
             connect = plugin.store.connect
+            writes = 0
+            invalidations = []
+
+            def invalidate():
+                with connect() as db:
+                    invalidations.append(
+                        db.execute("SELECT COUNT(*) FROM workouts").fetchone()[0]
+                    )
+
+            monkeypatch.setattr(
+                plugin.ctx, "invalidate_digest_cache", invalidate, raising=False
+            )
 
             @contextmanager
-            def fail_after_first_commit(**kwargs):
+            def fail_second_write(**kwargs):
+                nonlocal writes
                 with connect(**kwargs) as connection:
                     yield connection
-                if kwargs.get("write"):
-                    raise TypeError("unexpected import error")
+                    if kwargs.get("write"):
+                        writes += 1
+                        if writes == 2:
+                            raise TypeError("unexpected import error")
 
             with monkeypatch.context() as patch:
-                patch.setattr(plugin.store, "connect", fail_after_first_commit)
+                patch.setattr(plugin.store, "connect", fail_second_write)
                 assert (await host.action(APPLE, "import_local_export"))["ok"]
                 await plugin.import_task
             assert plugin.import_state["status"] == "error"
             assert "unexpected import error" not in plugin.import_state["error"]
             assert plugin.last_success is None
+            assert invalidations == [0]
             with connect() as db:
                 assert (
                     db.execute("SELECT steps FROM daily_metrics").fetchone()[0] == 750
@@ -1122,6 +1270,7 @@ def test_interrupted_history_replays_committed_chunks_and_contains_unexpected_er
             assert (await host.action(APPLE, "import_local_export"))["ok"]
             await plugin.import_task
             assert plugin.import_state["status"] == "ok"
+            assert invalidations == [0, 1]
             assert plugin.last_success == plugin.store.last_success()
             assert plugin.last_success in plugin.get_status_panel()["summary"]
             with connect() as db:
@@ -1557,8 +1706,6 @@ def test_manifest_skills_and_host_loading(root):
 
 
 def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
-    from datetime import date, timedelta
-
     async def scenario():
         host = await new_host(root)
         try:
@@ -1571,6 +1718,11 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
                     "ingest_token": TOKEN,
                 },
                 [],
+            )
+
+            daily_req = DigestRequest(
+                "daily", "2026-12-20", "2026-12-19", "2026-12-19",
+                "Asia/Shanghai", include_facts=True,
             )
 
             async def daily_sections():
@@ -1653,6 +1805,8 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
                 }
                 if offset == 0:
                     morning_sleep = payload.pop("sleep")
+                if offset == 3:
+                    payload.pop("sleep")
                 assert (await plugin.handle_webhook(req(payload)))["ok"]
 
             fallback, = await daily_sections()
@@ -1666,7 +1820,12 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert fallback_metrics["睡眠"] == "10.2h"
             assert fallback_metrics["HRV"] == "64 ms"
             assert any("静息心率 56 bpm" in h for h in fallback["highlights"])
-            assert fallback["sparkline"]["values"][-1] == 10.2
+            assert (await plugin.collect_digest(daily_req)).sparkline == {
+                "label": "近 7 天睡眠时长",
+                "values": [7.3] * 5 + [10.2],
+                "dates": [f"2026-12-{day}" for day in (13, 14, 15, 16, 18, 19)],
+                "unit": "小时",
+            }
 
             assert (await plugin.handle_webhook(req({**payload, "sleep": morning_sleep})))["ok"]
             sec, = await daily_sections()
@@ -1683,9 +1842,11 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert any("静息心率 55 bpm" in h for h in sec["highlights"])
             assert any("合计 42 分钟" in h for h in sec["highlights"])
             assert sec["icon"] == "heart-pulse"
-            assert sec["sparkline"] == {
+            expected_dates = [f"2026-12-{day}" for day in (14, 15, 16, 18, 19, 20)]
+            assert (await plugin.collect_digest(daily_req)).sparkline == {
                 "label": "近 7 天睡眠时长",
-                "values": [7.3] * 5 + [10.2, 6.8],
+                "values": [7.3] * 4 + [10.2, 6.8],
+                "dates": expected_dates,
                 "unit": "小时",
             }
             for day, values in (("2026-12-19", fallback_metrics), ("2026-12-20", metrics)):
@@ -1707,9 +1868,11 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             wsec = weekly[0]
             assert wsec["status"] == "ok"
             assert wsec["icon"] == "activity"
-            assert wsec["sparkline"] == {
+            week_req = replace(dream, scope="weekly", period_key="2026-W51", start_date="2026-12-14")
+            assert (await plugin.collect_digest(week_req)).sparkline == {
                 "label": "本周每日睡眠时长",
-                "values": [7.3] * 5 + [10.2, 6.8],
+                "values": [7.3] * 4 + [10.2, 6.8],
+                "dates": expected_dates,
                 "unit": "小时",
             }
             assert "本周" in wsec["title"] or "每周" in wsec["title"]
@@ -1718,9 +1881,6 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert wsec["detail_view"]["view_id"] == "daily_dashboard"
             assert "facts" not in wsec and "facts" not in sec
 
-            daily_req = DigestRequest("daily", "2026-12-20", "2026-12-19", "2026-12-19",
-                                      "Asia/Shanghai", include_facts=True)
-            week_req = replace(dream, scope="weekly", period_key="2026-W51", start_date="2026-12-14")
             expected = {"sleep-debt-7d", "hrv-baseline", "resting-hr-baseline", "training-load-acwr"}
             for request in (daily_req, week_req, dream):
                 card = await plugin.collect_digest(request)

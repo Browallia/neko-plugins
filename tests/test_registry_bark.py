@@ -160,7 +160,9 @@ def test_health_registry_archive_installs_and_loads(root):
         try:
             await enable(host, APPLE, "registry")
             package = host.get(APPLE)
-            assert package.manifest["version"] == "0.7.0"
+            assert package.manifest["version"] == load_manifest(
+                REPO / "plugins" / APPLE
+            )["version"]
             assert package.manifest == json.loads(package.files["plugin.json"])
         finally:
             await host.close()

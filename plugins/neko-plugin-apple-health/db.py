@@ -11,6 +11,7 @@ from itertools import islice
 from .adapters import CUMULATIVE, METRICS, InputError
 
 PRIORITY = {"shortcut": 10, "hae": 20, "export_xml": 30}
+UPSERT_COUNTS = ("metrics_upserted", "workouts_upserted", "sleep_upserted")
 GOALS = {
     "daily_steps": "steps",
     "weekly_running_km": "km",
@@ -76,9 +77,10 @@ def rows(cursor):
 
 
 class Store:
-    def __init__(self, directory):
+    def __init__(self, directory, *, on_health_write=lambda: None):
         self.directory = directory
         self.path = directory / "apple_health.db"
+        self.on_health_write = on_health_write
 
     def initialize(self):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -115,7 +117,7 @@ class Store:
         source, stamp = batch.source, now()
         updated = stamp.isoformat()
         priority = PRIORITY[source]
-        counts = dict(metrics_upserted=0, workouts_upserted=0, sleep_upserted=0)
+        counts = dict.fromkeys(UPSERT_COUNTS, 0)
         usable = False
 
         def already_ingested(connection):
@@ -187,22 +189,31 @@ class Store:
                 if connection is not None
                 else self.connect(write=True, timeout=0.25)
             )
-            with writer as connection:
-                if already_ingested(connection):
+            with writer as db:
+                if already_ingested(db):
                     return duplicate
-                apply_rows(connection, pending)
-                return finish(connection)
+                apply_rows(db, pending)
+                result = finish(db)
+            if connection is None and any(counts.values()):
+                self.on_health_write()
+            return result
 
         with self.connect() as connection:
             if already_ingested(connection):
                 return duplicate
         # Read staging rows outside the writer lock. Record success only once
-        # all chunks commit, so an interrupted import can be replayed.
-        while chunk := list(islice(pending, chunk_size)):
+        # all chunks commit, but refresh the digest if any chunk was saved.
+        committed = False
+        try:
+            while chunk := list(islice(pending, chunk_size)):
+                with self.connect(write=True) as connection:
+                    apply_rows(connection, chunk)
+                committed = committed or any(counts.values())
             with self.connect(write=True) as connection:
-                apply_rows(connection, chunk)
-        with self.connect(write=True) as connection:
-            return finish(connection)
+                return finish(connection)
+        finally:
+            if committed:
+                self.on_health_write()
 
     def last_remote_success(self, source):
         with self.connect() as connection:
@@ -223,6 +234,7 @@ class Store:
             }
 
     def ingest_remote(self, source, item, etag, modified, digest, batch, cancelled):
+        changed = False
         with self.connect(write=True, timeout=0.25) as connection:
             check_cancelled(cancelled)
             previous = connection.execute(
@@ -244,6 +256,7 @@ class Store:
                 )
             else:
                 result = self.ingest(digest, batch, cancelled, connection=connection)
+                changed = any(result[key] for key in UPSERT_COUNTS)
                 status = (
                     ("duplicate" if result["duplicate"] else "ok")
                     if result["ok"]
@@ -257,7 +270,9 @@ class Store:
                    status=excluded.status, archived=0, synced_at=excluded.synced_at""",
                 (source, item, etag, modified, digest, status, now().isoformat()),
             )
-            return status
+        if changed:
+            self.on_health_write()
+        return status
 
     def mark_archived(self, source, item):
         with self.connect(write=True, timeout=0.25) as connection:

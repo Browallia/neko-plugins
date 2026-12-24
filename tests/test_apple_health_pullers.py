@@ -56,7 +56,7 @@ def listing(*entries):
     ).encode()
 
 
-def test_webdav_incremental_and_conditional_archive(root):
+def test_webdav_incremental_and_conditional_archive(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
@@ -90,6 +90,17 @@ def test_webdav_incremental_and_conditional_archive(root):
 
             client = MockOutbound(respond)
             plugin.ctx.http = client
+            invalidations = []
+
+            def invalidate():
+                with plugin.store.connect() as db:
+                    invalidations.append(
+                        db.execute("SELECT steps FROM daily_metrics").fetchone()[0]
+                    )
+
+            monkeypatch.setattr(
+                plugin.ctx, "invalidate_digest_cache", invalidate, raising=False
+            )
             await host.configure(
                 APPLE,
                 {
@@ -102,8 +113,10 @@ def test_webdav_incremental_and_conditional_archive(root):
                 [],
             )
             assert (await host.action(APPLE, "test_pull_connection"))["ok"]
+            assert not invalidations
             assert (await host.action(APPLE, "sync_now"))["ok"]
             assert (await host.action(APPLE, "sync_now"))["ok"]
+            assert invalidations == [1000]
             assert [method for method, *_ in client.calls] == [
                 "PROPFIND",
                 "PROPFIND",
@@ -112,7 +125,8 @@ def test_webdav_incremental_and_conditional_archive(root):
             ]
             await host.configure(APPLE, {"webdav_post_sync_policy": "archive"}, [])
             etag, steps = '"v2"', 8000
-            assert not (await host.action(APPLE, "sync_now"))["ok"]
+            assert not (await plugin.run_pull()).ok
+            assert invalidations == [1000, 8000]
             panel = plugin.get_status_panel()
             assert panel["alerts"][0]["tone"] == "error"
             assert "连续失败 1" in panel["checklist"][0]["detail"]
@@ -128,6 +142,7 @@ def test_webdav_incremental_and_conditional_archive(root):
             move_status = 201
             assert (await host.action(APPLE, "sync_now"))["ok"]
             assert [method for method, *_ in client.calls].count("GET") == 2
+            assert invalidations == [1000, 8000]
             with plugin.store.connect() as db:
                 assert (
                     db.execute("SELECT steps FROM daily_metrics").fetchone()[0] == 8000

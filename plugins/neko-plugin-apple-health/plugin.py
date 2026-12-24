@@ -124,7 +124,7 @@ class AppleHealthPlugin(PluginBase):
         return ZoneInfo(self.ctx.config["timezone"])
 
     async def on_load(self):
-        self.store = Store(self.ctx.data_dir)
+        self.store = Store(self.ctx.data_dir, on_health_write=self._invalidate_digest_cache)
         self.import_task = None
         self.import_cancel = Event()
         self.import_state = {}
@@ -142,6 +142,11 @@ class AppleHealthPlugin(PluginBase):
         await self.refresh_today()
         await self.restore_pull_state()
         self.start_pull_task()
+
+    def _invalidate_digest_cache(self):
+        invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
+        if callable(invalidate):
+            invalidate()
 
     async def stop_pull_task(self):
         if self.pull_task:

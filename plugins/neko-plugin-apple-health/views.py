@@ -59,6 +59,18 @@ def _fmt_hours(hours: float | None) -> str:
     return f"{hours:.1f}h"
 
 
+def _sleep_sparkline(rows, date_key, label):
+    points = [
+        (row[date_key], float(hours))
+        for row in rows
+        if (hours := row.get("total_sleep_hours")) is not None and isfinite(hours)
+    ][:31]
+    if len(points) < 2:
+        return None
+    dates, values = zip(*points, strict=True)
+    return {"label": label, "values": list(values), "dates": list(dates), "unit": "小时"}
+
+
 def _fmt_steps(steps: float | int | None) -> str:
     if steps is None:
         return "—"
@@ -523,12 +535,7 @@ def build_daily_digest(store, request: DigestRequest, today: date) -> DigestItem
         "，".join(summary_parts) + "。" if summary_parts else "已同步健康记录。"
     )
 
-    spark_vals = [float(row["total_sleep_hours"]) for row in sleep_rows]
-    sparkline = (
-        {"label": "近 7 天睡眠时长", "values": spark_vals, "unit": "小时"}
-        if len(spark_vals) >= 2
-        else None
-    )
+    sparkline = _sleep_sparkline(sleep_rows, "sleep_day", "近 7 天睡眠时长")
 
     badge_label = f"恢复 {score}" if score is not None else band_label
     return DigestItem(
@@ -756,15 +763,8 @@ def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestIte
     if acwr.get("zone") == "overload_risk":
         badge_label, badge_tone = "负荷偏高", "danger"
 
-    spark_vals = [
-        float(r["total_sleep_hours"])
-        for r in week_summary.get("daily") or []
-        if r.get("total_sleep_hours") is not None
-    ]
-    sparkline = (
-        {"label": "本周每日睡眠时长", "values": spark_vals, "unit": "小时"}
-        if len(spark_vals) >= 2
-        else None
+    sparkline = _sleep_sparkline(
+        week_summary["daily"], "day", "本周每日睡眠时长"
     )
 
     return DigestItem(

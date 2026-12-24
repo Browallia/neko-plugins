@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
