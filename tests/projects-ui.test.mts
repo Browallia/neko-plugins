@@ -237,6 +237,8 @@ test("overview resolves a Gate with the displayed revision and fetches archived 
   assert.equal(ui.host.querySelector(".pr-gate .dc-card .recommended .dc-rec-badge")?.textContent, "推荐");
   assert.equal(ui.host.querySelector(".pr-gate .dc-option-desc")?.textContent, "说明");
   await ui.click("批准方案 A");
+  assert.equal(resolution, undefined, "selecting an option must not resolve the Gate");
+  await ui.click("确认选择：批准方案 A");
   assert.deepEqual(resolution, { expected_revision: 3, resolve_gate: { id: "g", status: "approved", option_id: "a" } });
   assert.doesNotMatch(ui.host.textContent, /history|批准方案/);
   await ui.click("已归档");
@@ -450,10 +452,15 @@ test("a stale gate uses the 409 snapshot and requires a fresh user decision", as
   await ui.click("alpha");
   await ui.type(".pr-gate textarea", "只适用第一版");
   await ui.click("批准");
+  assert.deepEqual(writes, []);
+  await ui.click("确认选择：批准");
   assert.match(ui.host.textContent, /第二版.*版本冲突/s);
   assert.equal(ui.host.querySelector("textarea[aria-label=补充说明]")!.value, "");
   assert.deepEqual(writes, [3]);
+  assert.equal(ui.host.querySelector(".dc-inline-confirm"), null);
   await ui.click("批准");
+  assert.deepEqual(writes, [3]);
+  await ui.click("确认选择：批准");
   assert.deepEqual(writes, [3, 4]);
   assert.doesNotMatch(ui.host.textContent, /版本冲突|批准/);
 });

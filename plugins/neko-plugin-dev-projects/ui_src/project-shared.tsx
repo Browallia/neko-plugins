@@ -74,7 +74,7 @@ export function GateCard({ gate, revision, busy, resolve }: {
 
   return <div className="pr-gate">
     <strong>待拍板 · {gate.title} · v{revision}</strong>
-    <textarea rows={1} aria-label="补充说明" placeholder="补充说明（可选，选择后立即提交）"
+    <textarea rows={1} aria-label="补充说明" placeholder="补充说明（可选）"
       value={note} disabled={busy} onChange={e => setNote(e.target.value)} />
     <DecisionCard turnId={turnId} disabled={busy} decision={{
       version: revision, title: gate.title, status: "pending", allow_custom: false, allow_delegate: false,
