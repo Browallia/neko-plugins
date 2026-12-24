@@ -15,7 +15,7 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 - **双模式可视化看板（`views`，0.9.0+）**：支持原生 6 种声明式组件与严格离线 CSP 沙箱 HTML，统一复用于主会话卡片、简报详情抽屉、快捷入口与配置页预览；
 - **周期简报与历史回看（`briefing`，0.9.0+）**：接入宿主统一每日简报、每周报告与任意历史日期回看。
 
-1.2.0 的工作台契约还支持以下能力。
+1.2.0 的工作台契约还支持以下能力；Dev Projects 须等包含该契约的宿主版本发布后再上架。
 
 - `api` 通过 `get_api_router()` 提供路由，统一挂载到 `/api/plugins/<plugin-id>/api`，沿用宿主鉴权。
 - `attention` 通过 `ctx.attention` 发布待办和决策卡。处理决策时校验版本、卡片状态与选项 ID。
@@ -47,7 +47,7 @@ Neko 插件平台不对具体业务领域做硬编码，除工具、渠道、事
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.0` | `1.2.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.1` | `1.2.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
 | [**自定义模型与代理（Custom Providers）**](plugins/neko-plugin-custom-providers/README.md)<br>`neko-plugin-custom-providers` | `0.1.1` | `1.1.0` | `runtime_provider` `tools` `ui_slots` `views` | 接入 OpenAI / Anthropic 兼容中转站、本地模型网关及宿主托管的独立 Codex Profile（最多 16 个动态实例），通过插件 Vault 隔离管理凭证，供主聊与后台子任务选择及模型发现。 |
@@ -128,7 +128,7 @@ neko-plugins/
 | 约束维度 | 硬性要求 |
 | --- | --- |
 | **基础标识** | `schema_version` 固定 `"1.0"`；`id` 匹配 `^[a-z0-9][a-z0-9-]{2,47}$` 且与目录名一致；`name` / `description` / `license` 非空且 ≤ 160 字；`author` 为 `{"name": "..."}`。 |
-| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version` 必须与所用能力首次可用的宿主版本一致；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
+| **版本与运行时** | `version` / `min_pa_version` 为合法 SemVer（预发布数字禁前导零），`min_pa_version` 必须与所用能力首次可用的宿主版本一致（`runtime_provider` 为 1.1.0+，工作台契约为 1.2.0+）；`runtime` 为 `{"type": "python_inproc", "entry": "plugin:MyPlugin", "timeout_sec": 15}`（超时 `1–120` 秒）。 |
 | **能力声明一致** | 顶层声明了 `channels`、`hooks`、`tools`、`ui_slots`、`webhooks`、`bundled_skills`、`views`、`briefing`、`runtime_providers` 中的任一项时，必须在 `capabilities` 中声明对应能力（`runtime_providers` 对应 `runtime_provider`）。 |
 | **工具分级与命名** | 工具全名 `plugin__<plugin-id>__<tool-name>` **≤ 64 字符**，`tool-name` 匹配 `^[a-z][a-z0-9_]{0,47}$`；全部声明 `"exposure": "secondary"`；`risk_level` 优先 `L0`（只读/无副作用），常规写 `L1`，高影响 `L2`；参数为自包含 Draft 2020-12 `object`（禁 `$ref`）。 |
 | **Webhook 约束** | 仅支持 `POST` + `{"type": "bearer_secret", "secret_field": "<x-secret 字段>"}`；`max_body_bytes` 默认 `2 MiB` / 上限 `10 MiB`；`rate_limit_per_min` 默认 `60` / 上限 `600`；`handler` 禁与保留方法名（`on_load`、`on_unload`、`on_config_changed`、`invoke_tool`、`validate_config`、`get_status_panel`、`build_briefing_section`、`render_view`）冲突。 |

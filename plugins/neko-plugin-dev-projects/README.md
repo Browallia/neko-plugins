@@ -20,7 +20,7 @@ test -x "$CODEX_CLI_PATH" || chmod u+x "$CODEX_CLI_PATH"
 ```
 
 - 确保桌面进程的 `PATH` 包含 Node。原生 CLI 依次从 `NEKO_REAL_CODEX_BIN`、`PATH`、上述应用内路径寻找，跳过代理自身。宿主的 `CODEX_BIN` 仍须指向真实 CLI。非 `app-server` 命令直接交给原生 CLI。
-- 默认连接本机 8000 端口，仅接受回环源。启用鉴权后通过环境变量 `NEKO_AGENT_TOKEN` 传入 Bearer 令牌，避免写入命令参数或仓库。插件离线时仍可使用原生模型。若启动时未连接，恢复服务后重启桌面应用。外部请求失败会返回错误，避免重复投递或把消息转发给其他引擎。
+- 默认连接本机 8000 端口，仅接受回环源。启用鉴权后通过环境变量 `NEKO_AGENT_TOKEN` 传入 Bearer 令牌，避免写入命令参数或仓库。插件离线时仍可使用原生模型。若启动时未连接，恢复服务后重启桌面应用。外部请求失败会返回错误，避免重复投递或把消息转发给其他引擎。战情室复用桌面原线程时，桌面桥流程即使 `SUBTASK_TIMEOUT=0` 也默认在 300 秒结束等待；正值配置最多 900 秒。审批、异常或超时后请在桌面窗口核实，插件不会自动重发。
 - 新建会话时从原生模型列表选择 `neko/<引擎>/<模型>`。草稿选模仅在当前窗口生效，保留原生 `config.toml`。临时标题由原生模型生成。外部会话支持文本输入，调用宿主的只读评审模式，切换引擎请新建会话。
 - 侧栏读取会遵循自动同步设置，自动隐藏已同步项目中标记隐藏的后台成员。主会话、等待处理或失败的成员保持可见。隐藏不影响按 ID 读取原生线程。
 - 插件 API 位于 `/api/plugins/neko-plugin-dev-projects/api/projects`。通过 `GET /desktop-models` 和 `GET /desktop-sidebar` 获取模型和隐藏线程 ID。用 `POST /desktop-threads` 新建外部会话、`GET /desktop-threads` 列出会话、`GET /desktop-threads/{id}` 读取记录。向 `POST /desktop-turns` 提交 `thread_id` 和 `text`，按行读取 JSON 回执、增量和最终状态。历史记录保存在插件自有 SQLite。
@@ -28,12 +28,12 @@ test -x "$CODEX_CLI_PATH" || chmod u+x "$CODEX_CLI_PATH"
 ## 诊断和同步
 
 - **检测桌面端**读取 `/Applications/ChatGPT.app/Contents/Info.plist` 的版本。可在设置修改应用路径。
-- **同步 Copilot 桥**检查本地模型目录（默认 `~/.codex-copilot/models.json`）和本机回环桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。若使用独立的 bridgeHome，请将目录文件改为其下的 `models.json`。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。启用或更改配置时也会检测。成功后原子注册到 `$AGENT_HOME/runtime/codex_provider.json`，权限为 0600。检测失败或禁用会撤销本实例注册。修复后再次点击同步。
-- **同步 Codex Squad**默认读取 `~/.codex/squads-v2`，插件设置 `codex_squads_dir` 优先于环境变量 `NEKO_CODEX_SQUADS_DIR`。同步时沿用项目删除标记和活跃项目筛选。项目及消息由 Neko SQLite 管理。
+- **检测 Copilot 桥**（默认关闭）只读本地模型目录（默认 `~/.codex-copilot/models.json`），并请求回环桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。检测不注册模型，也不会创建、覆盖或清理宿主的全局模型文件。需要路由到 Copilot 时，由宿主管理员按下节配置。
+- **同步 Codex Squad**默认读取 `~/.codex/squads-v2`，插件设置 `codex_squads_dir` 优先于环境变量 `NEKO_CODEX_SQUADS_DIR`。同步时沿用项目删除标记和活跃项目筛选。项目及消息由插件私有 SQLite 管理。桌面 `state.json` 与 `STATE.md` 只读；Neko 中的拍板、验收与归档不回写桌面。同步时按桌面源版本和本地版本合并，较新的桌面快照可以更新本地项目状态。
 
 ## 手动配置
 
-也可直接在 `$AGENT_HOME/config.toml` 中配置。手写配置优先，禁用插件不会删除手写配置。
+由宿主管理员在 `$AGENT_HOME/config.toml` 中配置。插件不改动此文件；启停插件不会影响宿主模型配置。
 
 ```toml
 [runtimes.codex.provider]

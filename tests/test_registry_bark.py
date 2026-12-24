@@ -9,6 +9,7 @@ from conftest import APPLE, BARK, DEV_PROJECTS, REPO, TUNNEL, enable, new_host
 
 from backend.core import storage
 from backend.plugins import installer
+from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, "neko-plugin-custom-providers"}
@@ -62,12 +63,45 @@ def test_registry_integrity_and_reproducibility(source_registry):
         ] == installer.package_files(package)
 
 
-def test_published_registry_references_valid_archives():
-    entries = installer.registry_entries((REPO / "registry.json").read_bytes())
+def test_projects_manifest_contract(monkeypatch):
+    package = REPO / "plugins" / DEV_PROJECTS
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin_manifest, "HOST_VERSION", "1.1.0")
+        with pytest.raises(ValueError, match="宿主版本过低"):
+            load_manifest(package)
+    manifest = load_manifest(package)
+    assert manifest["min_pa_version"] == "1.2.0"
+    assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish"}
+    assert manifest["runtime"]["timeout_sec"] == 60
+    assert all(
+        tool["exposure"] == "secondary" and len(f"plugin__{DEV_PROJECTS}__{tool['name']}") <= 64
+        for tool in manifest["tools"]
+    )
+    assert manifest["tools"]
+    fields = manifest["config_schema"]["properties"]
+    assert {name for name, field in fields.items() if field.get("x-tier") == "primary"} == {
+        "codex_desktop_sync", "copilot_bridge_enabled",
+    }
+    actions = {
+        action["id"]: action for slot in manifest["ui_slots"] for action in slot.get("actions", [])
+    }
+    assert {name for name, action in actions.items() if action["tier"] == "primary"} == {"sync_codex_squads"}
+    assert actions["sync_copilot_bridge"]["x-visible-when"] == {"copilot_bridge_enabled": [True]}
+    assert not fields["copilot_bridge_enabled"]["default"]
+    docs = manifest["docs"]["entry"]
+    assert docs == "docs/guide.md" and (package / "README.md").is_file()
+    assert "![" not in (package / docs).read_text()  # No verified images shipped in this release.
+
+
+def test_published_registry_references_valid_archives(source_registry):
+    raw = (REPO / "registry.json").read_bytes()
+    assert raw == source_registry.read_bytes()
+    entries = installer.registry_entries(raw)
     assert set(entries) == PLUGIN_IDS
     assert entries[DEV_PROJECTS]["min_pa_version"] == "1.2.0"
     for key, item in entries.items():
         data = (REPO / item["download_url"]).read_bytes()
+        assert data == (source_registry.parent / item["download_url"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
         manifest = json.loads(files["plugin.json"])

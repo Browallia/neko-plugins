@@ -40,14 +40,14 @@
     {
       "id": "neko-plugin-dev-projects",
       "name": "研发项目与桌面伴侣",
-      "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥。",
+      "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "1.0.0",
+      "latest_version": "1.0.1",
       "min_pa_version": "1.2.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-1.0.0.tar.gz",
-      "sha256": "6ba4df0a75d64f4e1358e6b93bbecf70dd2b7f1973cbc6a3221205fb1e591aa1"
+      "download_url": "dist/neko-plugin-dev-projects-1.0.1.tar.gz",
+      "sha256": "a7f48e7eb54bfee13664a09365c365cdf19b9ce0ba2fddc99025d014e50868cb"
     },
     {
       "id": "neko-plugin-tunnel",
