@@ -80,19 +80,22 @@ def test_projects_registry_archive_installs_and_loads(root):
 
 
 def test_registry_integrity_and_reproducibility(source_registry):
-    assert version_key(HOST_VERSION) >= version_key("1.3.0")
+    assert version_key(HOST_VERSION) >= version_key("1.4.0")
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
     raw = source_registry.read_bytes()
+    assert json.loads(raw)["registry_version"] == "1.0"
     entries = installer.registry_entries(raw)
     assert set(entries) == PLUGIN_IDS
     for key, item in entries.items():
         package = REPO / "plugins" / key
         manifest = load_manifest(package)
-        assert manifest["min_pa_version"] == item["min_pa_version"] == "1.3.0"
+        pilot = key in {APPLE, DEV_PROJECTS}
+        assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
+        assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
         data = (source_registry.parent / item["download_url"]).read_bytes()
         assert builder.build_archive(package) == data
         assert manifest["version"] == item["latest_version"]
@@ -122,14 +125,58 @@ def test_registry_integrity_and_reproducibility(source_registry):
                 assert member.mode == 0o755
 
 
-def test_projects_manifest_contract(monkeypatch):
+def test_archive_builder_keeps_published_versions_immutable(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "build_registry", REPO / "scripts/build_registry.py"
+    )
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    previous = dist / "published.tar.gz"
+    previous.write_bytes(b"immutable")
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(builder, "DIST", dist)
+    monkeypatch.setattr(builder, "_collect_outputs", lambda: (
+        {"new.tar.gz": b"new", previous.name: b"replacement"}, "registry",
+    ))
+    with pytest.raises(ValueError, match="不可覆盖"):
+        builder.build()
+    assert previous.read_bytes() == b"immutable"
+    assert not (dist / "new.tar.gz").exists()
+    assert not (tmp_path / "registry.json").exists()
+
+
+@pytest.mark.parametrize("plugin_id", [APPLE, DEV_PROJECTS])
+def test_latest_pilot_requires_host_1_4(plugin_id, monkeypatch):
+    monkeypatch.setattr(plugin_manifest, "HOST_VERSION", "1.3.0")
+    with pytest.raises(ValueError, match="宿主版本过低"):
+        load_manifest(REPO / "plugins" / plugin_id)
+
+
+def test_health_registry_archive_installs_and_loads(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            await enable(host, APPLE, "registry")
+            package = host.get(APPLE)
+            assert package.manifest["version"] == "0.7.0"
+            assert package.manifest == json.loads(package.files["plugin.json"])
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
-    with monkeypatch.context() as patch:
-        patch.setattr(plugin_manifest, "HOST_VERSION", "1.2.0")
-        with pytest.raises(ValueError, match="宿主版本过低"):
-            load_manifest(package)
     manifest = load_manifest(package)
-    assert manifest["min_pa_version"] == "1.3.0"
+    assert manifest["min_pa_version"] == "1.4.0"
+    assert manifest["version"] == "1.2.0" and manifest["schema_version"] == "2.0"
+    assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
+    assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
+    assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
+    assert next(slot for slot in manifest["ui_slots"] if slot["slot"] == "workspace.nav")["isolation"] == "trusted_esm"
     assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish", "network:loopback"}
     assert manifest["runtime"]["timeout_sec"] == 60
     assert all(
@@ -155,6 +202,7 @@ def test_projects_manifest_contract(monkeypatch):
 def test_published_registry_references_valid_archives(source_registry):
     raw = (REPO / "registry.json").read_bytes()
     assert raw == source_registry.read_bytes()
+    assert json.loads(raw)["registry_version"] == "1.0"
     entries = installer.registry_entries(raw)
     assert set(entries) == PLUGIN_IDS
     for key, item in entries.items():
@@ -163,7 +211,9 @@ def test_published_registry_references_valid_archives(source_registry):
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
         manifest = json.loads(files["plugin.json"])
-        assert manifest["min_pa_version"] == item["min_pa_version"] == "1.3.0"
+        pilot = key in {APPLE, DEV_PROJECTS}
+        assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
+        assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
         assert manifest["version"] == item["latest_version"]
 
 
@@ -410,7 +460,7 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
-    assert manifest["min_pa_version"] == "1.3.0"
+    assert manifest["min_pa_version"] == "1.4.0"
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
         "health-weekly-review",

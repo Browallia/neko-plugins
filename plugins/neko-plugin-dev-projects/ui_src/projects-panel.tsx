@@ -7,11 +7,13 @@ import {
 import {
   errorText, GateCard, Notice, ProjectSheet, Pulse, useProjectDetail, useProjectEvents, type ProjectEvents,
 } from "./project-shared";
+import type { HostBridge } from "./workbench-bridge";
 import { ProjectRoom } from "./project-room";
 import "./projects.css";
 
-export default function ProjectsPanel({ api, subscribeEvents, routeHash, hash, writeHash }: {
+export default function ProjectsPanel({ api, subscribeEvents, bridge, routeHash, hash, writeHash }: {
   api: ProjectApi;
+  bridge?: HostBridge;
   subscribeEvents: ProjectEvents;
   routeHash: string;
   hash: string;
@@ -21,6 +23,7 @@ export default function ProjectsPanel({ api, subscribeEvents, routeHash, hash, w
   const { projectId, slotId } = parseProjectHash(hash, routeHash);
   return projectId
     ? <ProjectRoom key={projectId} client={client} id={projectId} subscribeEvents={subscribeEvents}
+      bridge={bridge} returnHash={projectHash(projectId, slotId, routeHash)}
       slotId={slotId} selectSlot={slot => writeHash(projectHash(projectId, slot, routeHash))} back={() => writeHash(routeHash)} />
     : <ProjectInbox client={client} subscribeEvents={subscribeEvents} open={id => writeHash(projectHash(id, undefined, routeHash))} />;
 }

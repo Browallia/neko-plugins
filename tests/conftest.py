@@ -11,7 +11,7 @@ import pytest
 
 HOST = Path(os.environ.get("PA_HOST", ".")).resolve()
 if not (HOST / "neko_plugin_sdk/__init__.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.3.0+ checkout")
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.4.0+ checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402
@@ -65,7 +65,7 @@ async def new_host(root, token=STRONG):
 
 
 async def enable(host, plugin_id, kind="local"):
-    location = REPO if kind == "local" else REPO / "registry.json"
+    location = REPO / "plugins" / plugin_id if kind == "local" else REPO / "registry.json"
     state = await host.external(kind, str(location), plugin_id)
     assert state["requires_trust"]
     state = await host.enable(plugin_id, True, state["fingerprint"], confirm=True)

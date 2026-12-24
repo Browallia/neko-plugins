@@ -1,4 +1,5 @@
 import type { Quote } from "./host-types";
+import type { HostBridge, PluginRequest } from "./workbench-bridge";
 
 export const PROJECT_PLUGIN_ID = "neko-plugin-dev-projects";
 
@@ -198,7 +199,7 @@ export type ProjectEvent = { project_id: string; slot_id: string | null } & (
   | (Turn & { type: "project_turn_done"; status: "done" | "failed" })
 );
 
-export type ProjectApi = (path: string, options?: RequestInit) => Promise<Response>;
+export type ProjectApi = HostBridge["api"]["fetch"];
 export class ProjectRequestError extends Error {
   status: number;
   current?: ProjectRoomDetail;
@@ -240,7 +241,7 @@ export function parseProjectHash(hash: string, root = "#projects"): { projectId?
 
 export function createProjectsClient(api: ProjectApi) {
   // The shell supplies the API prefix, agent credentials and auth failure handling.
-  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  async function request<T>(path: string, options?: PluginRequest): Promise<T> {
     const response = await api(`plugins/${PROJECT_PLUGIN_ID}/api/projects` + path, options);
     if (!response.ok) {
       const { detail } = await response.json().catch(() => ({}));
@@ -378,14 +379,15 @@ export function reconcileMessages(
 }
 
 const draftKey = (id: string) => "neko.projects.draft." + id;
-export function readProjectDraft(id: string): string {
-  try { return localStorage.getItem(draftKey(id)) ?? ""; }
-  catch { return ""; }
+export async function readProjectDraft(id: string, storage?: HostBridge["storage"]): Promise<string> {
+  const key = draftKey(id);
+  return (storage ? await storage.get(key) : localStorage.getItem(key)) ?? "";
 }
-export function saveProjectDraft(id: string, text: string): boolean {
-  try {
-    if (text) localStorage.setItem(draftKey(id), text);
-    else localStorage.removeItem(draftKey(id));
-    return true;
-  } catch { return false; }
+export async function saveProjectDraft(id: string, text: string, storage?: HostBridge["storage"]): Promise<void> {
+  const key = draftKey(id);
+  if (storage) {
+    if (text) await storage.set(key, text);
+    else await storage.remove(key);
+  } else if (text) localStorage.setItem(key, text);
+  else localStorage.removeItem(key);
 }

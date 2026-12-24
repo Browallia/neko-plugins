@@ -54,11 +54,12 @@ export function SlotRepoBadge({ repo, projectRepo }: { repo?: string | null; pro
   return <span className="pr-repo" title={name}>{name}</span>;
 }
 
-export function GateCard({ gate, revision, busy, resolve }: {
+export function GateCard({ gate, revision, busy, resolve, ask }: {
   gate: ProjectGate;
   revision: number;
   busy: boolean;
   resolve: (resolution: GateResolution) => void;
+  ask?: ReactNode;
 }) {
   const turnId = useId();
   const [note, setNote] = useState("");
@@ -73,7 +74,7 @@ export function GateCard({ gate, revision, busy, resolve }: {
   options.push({ id: "changes", label: "要求修改" });
 
   return <div className="pr-gate">
-    <strong>待拍板 · {gate.title} · v{revision}</strong>
+    <div className="pr-gate-head"><strong>待拍板 · {gate.title} · v{revision}</strong>{ask}</div>
     <textarea rows={1} aria-label="补充说明" placeholder="补充说明（可选）"
       value={note} disabled={busy} onChange={e => setNote(e.target.value)} />
     <DecisionCard turnId={turnId} disabled={busy} decision={{

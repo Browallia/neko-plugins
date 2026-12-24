@@ -1,17 +1,19 @@
-"""Briefing section builders and dual-mode plugin view renderers for Apple Health."""
+"""Digest builders and dual-mode plugin view renderers for Apple Health."""
 
 from __future__ import annotations
 
 import html
 import json
 from datetime import date, datetime, timedelta
+from math import isfinite
 from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from neko_plugin_sdk import (
-    BriefingRequest,
-    BriefingSection,
+    DigestFact,
+    DigestItem,
+    DigestRequest,
     ViewPayload,
     ViewRenderContext,
 )
@@ -258,16 +260,97 @@ def _extract_alerts(
     return alerts
 
 
-def build_daily_briefing(
-    store, request: BriefingRequest, today: date
-) -> BriefingSection:
-    # The host offsets the request range to yesterday and keeps the briefing date in period_key.
-    requested_day = _safe_date(request.end_date or request.start_date, today - ONE_DAY)
-    briefing_day = _safe_date(request.period_key, requested_day + ONE_DAY)
-    activity_day = briefing_day - ONE_DAY
+def _digest_facts(request, as_of, sleep, baselines, load):
+    if not request.include_facts or request.max_fact_chars <= 0:
+        return []
+    facts = []
+    remaining = min(320, request.max_fact_chars)
+
+    def add(fact_id, text, *, kind="metric", tone="neutral", observed=as_of):
+        nonlocal remaining
+        if len(text) <= min(120, remaining):
+            facts.append(
+                DigestFact(
+                    fact_id=fact_id,
+                    domain="health",
+                    text=text,
+                    kind=kind,
+                    tone=tone,
+                    sensitivity="personal",
+                    as_of=observed,
+                )
+            )
+            remaining -= len(text)
+
+    debt = sleep.get("sleep_debt_7d_hours")
+    if debt is not None and isfinite(debt):
+        add(
+            "sleep-debt-7d",
+            f"近 7 日有 {sleep['nights_recorded']} 晚睡眠记录；"
+            f"较每晚 {sleep['target_sleep_hours']:.1f} 小时目标累计少 {debt:.1f} 小时。",
+            tone="warn" if debt >= 3 else "neutral",
+        )
+    metrics = baselines.get("metrics", {})
+    for key, fact_id, label, unit in (
+        ("ln_hrv", "hrv-baseline", "HRV", "ms"),
+        ("resting_heart_rate", "resting-hr-baseline", "静息心率", "bpm"),
+    ):
+        if (
+            (metric := metrics.get(key))
+            and isfinite(metric["z_score"])
+            and isfinite(metric["current"])
+        ):
+            basis = "（对数）" if key == "ln_hrv" else ""
+            add(
+                fact_id,
+                f"最近 {label} 为 {metric['current']:.1f} {unit}，{basis}"
+                f"相对前 {metric['baseline_window_days']} 日基线 Z 值 {metric['z_score']:+.2f}"
+                f"（{metric['sample_days']} 个基线样本）。",
+                kind="trend",
+                observed=metric["as_of"],
+                tone=_tone_for_z(metric["z_score"], higher_better=key == "ln_hrv"),
+            )
+    acwr = load.get("acwr")
+    if load.get("mode") == "ewma_acwr" and acwr is not None and isfinite(acwr):
+        elevated = load.get("zone") in {"caution", "overload_risk"}
+        add(
+            "training-load-acwr",
+            f"近 7 日记录 {load['workouts_7d']} 次训练，"
+            f"急慢性训练负荷比（ACWR）为 {acwr:.2f}。",
+            kind="alert" if elevated else "trend",
+            tone="warn" if elevated else "neutral",
+        )
+    return facts
+
+
+def build_dreaming_digest(
+    store, request: DigestRequest, today: date
+) -> DigestItem | None:
+    end = _safe_date(request.end_date, today)
+    # Offline evidence only: read local measurements, not the card or its advice.
+    with store.connect() as connection:
+        facts = _digest_facts(
+            request,
+            end.isoformat(),
+            analytics.sleep_debt_and_consistency(connection, end),
+            analytics.rolling_baseline_zscores(connection, end),
+            analytics.training_load_acwr(connection, end),
+        )
+    if facts:
+        return DigestItem(
+            section_id="apple_health_dreaming", title="健康与训练事实", facts=facts
+        )
+    return None
+
+
+def build_daily_digest(store, request: DigestRequest, today: date) -> DigestItem:
+    # Activity follows the host's already-offset range; sleep is indexed by wake date.
+    activity_day = _safe_date(request.end_date or request.start_date, today - ONE_DAY)
+    briefing_day = _safe_date(request.period_key, activity_day + ONE_DAY)
     activity_iso = activity_day.isoformat()
     briefing_iso = briefing_day.isoformat()
-    activity_label = f"昨日活动（{activity_day:%m-%d}）"
+    prefix = "昨日" if activity_day == briefing_day - ONE_DAY else ""
+    activity_label = f"{prefix}活动（{activity_day:%m-%d}）"
     last_sync = store.last_success() or ""
 
     day_summary = analytics.summary(
@@ -281,7 +364,9 @@ def build_daily_briefing(
             recovery_day, recovery_row = briefing_day, morning_row
         else:
             recovery_day, recovery_row = activity_day, day_row
-        sleep_rows = analytics.sleep_series(connection, recovery_day - 6 * ONE_DAY, recovery_day)
+        sleep_rows = analytics.sleep_series(
+            connection, recovery_day - 6 * ONE_DAY, recovery_day
+        )
 
     workouts_resp = analytics.list_workouts(
         store,
@@ -291,7 +376,7 @@ def build_daily_briefing(
     day_workouts = workouts_resp.get("workouts") or []
 
     if not (recovery_row or day_workouts):
-        return BriefingSection(
+        return DigestItem(
             section_id="apple_health_daily",
             title="每日健康与恢复总结",
             subtitle=f"昨晚睡眠（{briefing_day:%m-%d} 醒来）待同步 · {activity_label}暂无记录",
@@ -315,7 +400,9 @@ def build_daily_briefing(
         recovery_label = f"今晨恢复（{briefing_day:%m-%d}）"
     else:
         sleep_label = (
-            f"上次睡眠（{recovery_day:%m-%d} 醒来）" if sleep_h is not None else "昨晚睡眠待同步"
+            f"上次睡眠（{recovery_day:%m-%d} 醒来）"
+            if sleep_h is not None
+            else "昨晚睡眠待同步"
         )
         recovery_label = f"恢复回顾（{recovery_day:%m-%d}）"
     subtitle = f"{sleep_label} · {recovery_label} · {activity_label}"
@@ -369,7 +456,9 @@ def build_daily_briefing(
             {
                 "label": "步数",
                 "value": _fmt_steps(steps),
-                "tone": "ok" if steps >= 8000 else ("neutral" if steps >= 4000 else "warn"),
+                "tone": "ok"
+                if steps >= 8000
+                else ("neutral" if steps >= 4000 else "warn"),
                 "delta": f"较均 {step_delta}" if step_delta else "",
             }
         )
@@ -430,7 +519,9 @@ def build_daily_briefing(
         summary_parts.append(f"步数 {_fmt_steps(steps)}")
     if day_workouts:
         summary_parts.append(f"训练 {len(day_workouts)} 次")
-    summary_text = "，".join(summary_parts) + "。" if summary_parts else "已同步健康记录。"
+    summary_text = (
+        "，".join(summary_parts) + "。" if summary_parts else "已同步健康记录。"
+    )
 
     spark_vals = [float(row["total_sleep_hours"]) for row in sleep_rows]
     sparkline = (
@@ -440,7 +531,7 @@ def build_daily_briefing(
     )
 
     badge_label = f"恢复 {score}" if score is not None else band_label
-    return BriefingSection(
+    return DigestItem(
         section_id="apple_health_daily",
         title="每日健康与恢复总结",
         subtitle=subtitle,
@@ -458,12 +549,17 @@ def build_daily_briefing(
         },
         ask_prompt=f"结合 {recovery_iso} 的睡眠与 HRV，以及 {activity_iso} 的活动，分析恢复情况并给出训练建议",
         data_as_of=last_sync or recovery_iso,
+        facts=_digest_facts(
+            request,
+            recovery_iso,
+            sd,
+            rec["baseline_zscores"],
+            rec["training_load_acwr"],
+        ),
     )
 
 
-def build_weekly_briefing(
-    store, request: BriefingRequest, today: date
-) -> BriefingSection:
+def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestItem:
     end = _safe_date(request.end_date, today)
     start = _safe_date(request.start_date, end - 6 * ONE_DAY)
     if start > end:
@@ -485,7 +581,7 @@ def build_weekly_briefing(
     goals = store.goal("list", None, None)
 
     if week_summary["days_with_data"] == 0 and not week_workouts:
-        return BriefingSection(
+        return DigestItem(
             section_id="apple_health_weekly",
             title="每周健康与训练复盘",
             subtitle=f"{start_iso} ~ {end_iso} · 暂无记录",
@@ -521,7 +617,9 @@ def build_weekly_briefing(
         1,
     )
 
-    enabled_goals = {g["goal_key"]: g["target_value"] for g in goals if g.get("enabled")}
+    enabled_goals = {
+        g["goal_key"]: g["target_value"] for g in goals if g.get("enabled")
+    }
     goal_notes: list[str] = []
     best_goal_pct: float | None = None
     if "weekly_workouts" in enabled_goals and enabled_goals["weekly_workouts"] > 0:
@@ -537,7 +635,11 @@ def build_weekly_briefing(
         goal_notes.append(
             f"周跑量 {running_km:.1f}/{enabled_goals['weekly_running_km']:.1f} km（{int(pct)}%）"
         )
-    if "daily_steps" in enabled_goals and avg_steps is not None and enabled_goals["daily_steps"] > 0:
+    if (
+        "daily_steps" in enabled_goals
+        and avg_steps is not None
+        and enabled_goals["daily_steps"] > 0
+    ):
         pct = round(100.0 * avg_steps / enabled_goals["daily_steps"], 0)
         if best_goal_pct is None:
             best_goal_pct = pct
@@ -615,7 +717,9 @@ def build_weekly_briefing(
         if zone_name == "overload_risk":
             highlights.append("下周建议：当前负荷偏高，优先安排减量周与补觉恢复。")
         elif zone_name == "sweet_spot":
-            highlights.append("下周建议：负荷处于甜点区，可稳步维持训练量（增幅≤10%）。")
+            highlights.append(
+                "下周建议：负荷处于甜点区，可稳步维持训练量（增幅≤10%）。"
+            )
         elif zone_name == "detraining":
             highlights.append("下周建议：近期负荷偏低，可循序增加 1–2 次有氧或力量课。")
         else:
@@ -625,7 +729,9 @@ def build_weekly_briefing(
             f"近 7 天累计训练 {total_workout_min} 分钟（训练历史不足 21 天，暂不计算 ACWR）。"
         )
     if isinstance(debt, (int, float)) and debt >= 3.0:
-        highlights.append(f"本周累计缺觉 {debt:.1f}h，建议下周每晚提前 30 分钟入睡偿还。")
+        highlights.append(
+            f"本周累计缺觉 {debt:.1f}h，建议下周每晚提前 30 分钟入睡偿还。"
+        )
 
     raw_alerts = _extract_alerts(rec, latest_sleep=avg_sleep, sleep_target=sleep_target)
     brief_alerts = [
@@ -661,7 +767,7 @@ def build_weekly_briefing(
         else None
     )
 
-    return BriefingSection(
+    return DigestItem(
         section_id="apple_health_weekly",
         title="每周健康与训练复盘",
         subtitle=f"{start_iso} ~ {end_iso}",
@@ -679,6 +785,7 @@ def build_weekly_briefing(
         },
         ask_prompt=f"复盘 {start_iso} 到 {end_iso} 这周的睡眠债务、训练负荷与健身目标达成情况，并给下周建议",
         data_as_of=last_sync or end_iso,
+        facts=_digest_facts(request, end_iso, sd, rec["baseline_zscores"], acwr),
     )
 
 

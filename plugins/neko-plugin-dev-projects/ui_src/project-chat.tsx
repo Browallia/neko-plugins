@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, SlidersHorizontal, X } from "lucide-react";
+import type { HostBridge } from "./workbench-bridge";
 import type { Quote } from "./host-types";
 import {
   CatThinking, cleanStreamingDecisionText, Markdown, QuoteBlock, QuoteButton, ToolChips,
@@ -15,6 +16,7 @@ type ChatProps = {
   id: string;
   subscribeEvents: ProjectEvents;
   archived: boolean | undefined;
+  bridge?: HostBridge;
   showSquad: () => void;
 };
 
@@ -123,10 +125,12 @@ const MessageBody = memo(function MessageBody({ message, readOnly, onQuote }: {
   </>;
 });
 
-export function ProjectChat({ client, id, subscribeEvents, archived, showSquad }: ChatProps) {
+export function ProjectChat({ client, id, subscribeEvents, archived, bridge, showSquad }: ChatProps) {
   const [feed, dispatch] = useReducer(reduceFeed, { messages: [], pending: new Map() });
   const [version, refresh] = useReducer(v => v + 1, 0);
-  const [draft, setDraft] = useState(() => readProjectDraft(id));
+  const [draft, setDraft] = useState("");
+  const draftRevision = useRef(0);
+  const draftStorage = bridge?.storage;
   const [quote, setQuote] = useState<Quote>();
   const input = useRef<HTMLTextAreaElement>(null);
   const selectQuote = useCallback((value: Quote) => {
@@ -134,6 +138,16 @@ export function ProjectChat({ client, id, subscribeEvents, archived, showSquad }
     input.current?.focus({ preventScroll: true });
   }, []);
   const [draftSaved, setDraftSaved] = useState(true);
+  useEffect(() => {
+    let active = true;
+    // A slow read must not replace a draft the user has already edited.
+    readProjectDraft(id, draftStorage).then(value => {
+      if (active && draftRevision.current === 0) setDraft(value);
+    }, () => {
+      if (active && draftRevision.current === 0) setDraftSaved(false);
+    });
+    return () => { active = false; };
+  }, [id, draftStorage]);
   const [error, setError] = useState("");
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [atEnd, setAtEnd] = useState(true);
@@ -189,7 +203,14 @@ export function ProjectChat({ client, id, subscribeEvents, archived, showSquad }
 
   function edit(text: string) {
     setDraft(text);
-    setDraftSaved(saveProjectDraft(id, text));
+    const revision = ++draftRevision.current;
+    saveProjectDraft(id, text, draftStorage).then(() => {
+      if (draftRevision.current === revision) setDraftSaved(true);
+    }, () => {
+      if (draftRevision.current !== revision) return;
+      setDraftSaved(false);
+      void bridge?.ui.toast("无法保存项目草稿，当前输入仍在。", "warn").catch(() => {});
+    });
   }
   async function send(local: OptimisticMessage) {
     follow.current = true;

@@ -1,0 +1,14 @@
+{
+  "name": "neko-plugins-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:ui": "node scripts/build_dev_projects_ui.mjs",
+    "test:ui": "node --test tests/*.test.mts tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "lucide-react": "0.562.0",
+    "typescript": "5.9.3"
+  }
+}

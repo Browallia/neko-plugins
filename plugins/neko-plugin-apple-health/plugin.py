@@ -7,6 +7,7 @@ import random
 import re
 import secrets
 import sqlite3
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,8 @@ from zoneinfo import ZoneInfo
 
 from neko_plugin_sdk import (
     ActionResult,
-    BriefingRequest,
+    DigestItem,
+    DigestRequest,
     PluginBase,
     ViewRenderContext,
 )
@@ -408,17 +410,21 @@ class AppleHealthPlugin(PluginBase):
         except InputError as exc:
             return {"ok": False, "error": str(exc), "skipped": "invalid_input"}
 
-    async def build_briefing_section(self, request: BriefingRequest):
+    async def collect_digest(
+        self, request: DigestRequest
+    ) -> Sequence[DigestItem] | DigestItem | None:
+        if request.max_items < 1 or (
+            request.scope == "dreaming"
+            and (not request.include_facts or request.max_fact_chars <= 0)
+        ):
+            return None
         today = datetime.now(self.zone).date()
-        if request.period_type == "daily":
-            return await asyncio.to_thread(
-                views.build_daily_briefing, self.store, request, today
-            )
-        if request.period_type == "weekly":
-            return await asyncio.to_thread(
-                views.build_weekly_briefing, self.store, request, today
-            )
-        return None
+        builder = {
+            "daily": views.build_daily_digest,
+            "weekly": views.build_weekly_digest,
+            "dreaming": views.build_dreaming_digest,
+        }[request.scope]
+        return await asyncio.to_thread(builder, self.store, request, today)
 
     async def render_view(self, view_id, params, ctx: ViewRenderContext):
         today = datetime.now(self.zone).date()
@@ -437,10 +443,6 @@ class AppleHealthPlugin(PluginBase):
                 self.zone,
             )
         return None
-
-    async def on_dreaming(self, event, data):
-        # Refresh the local status summary without sending health data over any channel.
-        await self.refresh_today()
 
     async def generate_ingest_token(self):
         token = secrets.token_urlsafe(32)

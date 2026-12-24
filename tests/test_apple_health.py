@@ -3,11 +3,13 @@ import hashlib
 import importlib
 import io
 import json
+import re
 import socket
 import sqlite3
 import stat
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import datetime
 from threading import Event, get_ident
 from zoneinfo import ZoneInfo
@@ -20,10 +22,12 @@ from conftest import APPLE, REPO, STRONG, enable, new_host
 from backend import app as web
 from backend.api.plugins import INTERNAL_PLUGIN_PATH
 from backend.core import events
+from backend.knowledge import dreaming
 from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION, version_key
 from backend.plugins.sdk import WebhookRequest
 from backend.safety.broker import get_approval_broker
+from neko_plugin_sdk import DigestFact, DigestItem, DigestRequest
 
 API = f"/api/plugins/{APPLE}"
 INGEST = f"{API}/webhooks/ingest"
@@ -506,7 +510,7 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind, sourc
         manager.set_host(host)
         try:
             async with host_client(kind) as client:
-                source = str(source_registry if kind == "registry" else REPO)
+                source = str(source_registry if kind == "registry" else REPO / "plugins" / APPLE)
                 installed = await client.post(
                     "/api/plugins/install",
                     headers=HOST_AUTH,
@@ -1479,8 +1483,8 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["min_pa_version"] == "1.3.0"
-    assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
+    assert manifest["min_pa_version"] == "1.4.0"
+    assert {"skills", "views", "digest"} <= set(manifest["capabilities"])
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
         "health-weekly-review",
@@ -1508,9 +1512,13 @@ def test_manifest_skills_and_host_loading(root):
 
     pkg = REPO / "plugins" / APPLE
     manifest = load_manifest(pkg)
-    assert manifest["min_pa_version"] == "1.3.0"
-    assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
-    assert "daily" in manifest["briefing"] and "weekly" in manifest["briefing"]
+    assert manifest["min_pa_version"] == "1.4.0"
+    assert {"skills", "views", "digest"} <= set(manifest["capabilities"])
+    assert manifest["schema_version"] == "2.0"
+    assert "briefing" not in manifest and "hooks" not in manifest
+    assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
+    assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "personal"
+    assert manifest["digest"]["scopes"]["dreaming"]["enabled_by_default"] is False
     view_map = {v["id"]: v for v in manifest["views"]}
     assert set(view_map) == {"daily_dashboard", "sleep_chronobiology"}
     assert view_map["daily_dashboard"]["mode"] == "declarative"
@@ -1548,7 +1556,7 @@ def test_manifest_skills_and_host_loading(root):
     asyncio.run(scenario())
 
 
-def test_briefing_daily_and_weekly_empty_and_populated(root):
+def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
     from datetime import date, timedelta
 
     async def scenario():
@@ -1595,6 +1603,10 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             assert weekly_empty[0]["status"] == "empty"
             assert weekly_empty[0]["icon"] == "activity"
             assert weekly_empty[0]["sparkline"] is None
+
+            dream = DigestRequest("dreaming", "2026-12-21", "2026-12-20", "2026-12-20",
+                                  "Asia/Shanghai", include_facts=True)
+            assert await plugin.collect_digest(dream) is None
 
             # Populate 25 days of realistic metrics, sleep & workouts + goals
             plugin.store.goal("set", "weekly_workouts", 4)
@@ -1704,6 +1716,36 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             assert any("目标进度" in h for h in wsec["highlights"])
             assert any("下周建议" in h for h in wsec["highlights"])
             assert wsec["detail_view"]["view_id"] == "daily_dashboard"
+            assert "facts" not in wsec and "facts" not in sec
+
+            daily_req = DigestRequest("daily", "2026-12-20", "2026-12-19", "2026-12-19",
+                                      "Asia/Shanghai", include_facts=True)
+            week_req = replace(dream, scope="weekly", period_key="2026-W51", start_date="2026-12-14")
+            expected = {"sleep-debt-7d", "hrv-baseline", "resting-hr-baseline", "training-load-acwr"}
+            for request in (daily_req, week_req, dream):
+                card = await plugin.collect_digest(request)
+                assert isinstance(card, DigestItem)
+                assert {fact.fact_id for fact in card.facts} == expected
+                assert card.facts == (await plugin.collect_digest(request)).facts
+                assert sum(len(fact.text) for fact in card.facts) <= request.max_fact_chars
+                for fact in card.facts:
+                    assert isinstance(fact, DigestFact)
+                    assert fact.domain == "health" and fact.sensitivity == "personal"
+                    assert re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,63}", fact.fact_id)
+                    assert 0 < len(fact.text) <= 120 and "建议" not in fact.text and "\n" not in fact.text
+                    assert fact.as_of == "2026-12-20"
+                limited = await plugin.collect_digest(replace(request, max_fact_chars=50))
+                assert 0 < sum(len(fact.text) for fact in limited.facts) <= 50
+            assert not (await plugin.collect_digest(replace(daily_req, include_facts=False))).facts
+            assert await plugin.collect_digest(replace(dream, include_facts=False)) is None
+            assert await plugin.collect_digest(replace(dream, max_fact_chars=0)) is None
+            assert await plugin.collect_digest(replace(daily_req, max_items=0)) is None
+
+            assert await dreaming._collect_plugin_dreaming_facts(host, dream) == []
+            await host.update_host_preferences(APPLE, {"digest": {"dreaming_enabled": True}})
+            signal, = await dreaming._collect_plugin_dreaming_facts(host, dream)
+            assert signal["plugin_id"] == APPLE and signal["sensitivity"] == "personal"
+            assert {fact["fact_id"] for fact in signal["facts"]} == expected
         finally:
             await host.close()
 

@@ -6,12 +6,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const hostNodeModules =
-  process.env.NEKO_FRONTEND_NODE_MODULES ||
-  (process.env.PA_HOST ? path.resolve(process.env.PA_HOST, "frontend/node_modules") : path.join(repoRoot, "node_modules"));
+const nodeModules = process.env.NEKO_FRONTEND_NODE_MODULES || path.join(repoRoot, "node_modules");
 
-const requireFromHost = createRequire(path.resolve(hostNodeModules, "_resolver.js"));
-const esbuild = requireFromHost("esbuild");
+const requireTool = createRequire(path.resolve(nodeModules, "_resolver.js"));
+const esbuild = requireTool("esbuild");
 
 const pluginDir = path.join(repoRoot, "plugins/neko-plugin-dev-projects");
 const entryPoint = path.join(pluginDir, "ui_src/projects-panel.tsx");
@@ -52,7 +50,7 @@ const result = await esbuild.build({
   minifySyntax: true,
   minifyWhitespace: true,
   legalComments: "none",
-  nodePaths: [path.resolve(hostNodeModules)],
+  nodePaths: [path.resolve(nodeModules)],
   plugins: [hostBridgePlugin],
 });
 

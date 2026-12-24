@@ -11,12 +11,12 @@ import {
   type ProjectRoomDetail, type ProjectSummary, type SlotView,
 } from "../plugins/neko-plugin-dev-projects/ui_src/projects-client.ts";
 
-import type { HostEvent as AppEvent } from "../plugins/neko-plugin-dev-projects/ui_src/host-types.ts";
+import type { ComposeRequest, HostBridge, ScopedEvent as AppEvent } from "../plugins/neko-plugin-dev-projects/ui_src/workbench-bridge.d.ts";
 if (!process.env.PA_HOST) throw new Error("Set PA_HOST to the Neko host checkout");
 const hostFrontend = path.resolve(process.env.PA_HOST, "frontend");
 const hostSource = (file: string) => pathToFileURL(path.join(hostFrontend, "src", file)).href;
 const hostRequire = createRequire(path.join(hostFrontend, "package.json"));
-const ts = hostRequire("typescript");
+const ts = createRequire(import.meta.url)("typescript");
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -123,14 +123,14 @@ test("optimistic, echoed, running and final messages share stable keys only with
   assert.equal(reconcileMessages([], [{ ...base, id: 3, request_id: null }, { ...base, id: 4, request_id: null }]).length, 2);
 });
 
-test("drafts survive remount, clear separately, and tolerate disabled storage", t => {
-  saveProjectDraft("a", " 保留空白 ");
-  saveProjectDraft("b", "另一条");
-  saveProjectDraft("b", "");
-  assert.equal(readProjectDraft("b"), "");
-  assert.equal(readProjectDraft("a"), " 保留空白 ");
+test("legacy draft storage remains available when there is no bridge", async t => {
+  await saveProjectDraft("a", " 保留空白 ");
+  await saveProjectDraft("b", "另一条");
+  await saveProjectDraft("b", "");
+  assert.equal(await readProjectDraft("b"), "");
+  assert.equal(await readProjectDraft("a"), " 保留空白 ");
   t.mock.method(localStorage, "setItem", () => { throw Error("quota"); });
-  assert.equal(saveProjectDraft("a", "x"), false);
+  await assert.rejects(saveProjectDraft("a", "x"), /quota/);
 });
 
 test("injected api gets relative routes, escaped cursors, revision guards and structured conflicts", async () => {
@@ -158,7 +158,7 @@ test("injected api gets relative routes, escaped cursors, revision guards and st
 });
 
 async function mount(t: TestContext, api: ProjectApi, hash = "#projects",
-  readArtifact?: Parameters<typeof MarkdownArtifactPreview>[0]["read"]) {
+  readArtifact?: Parameters<typeof MarkdownArtifactPreview>[0]["read"], bridge?: Pick<HostBridge, "chat" | "storage" | "ui">) {
   window.localStorage.clear();
   window.history.replaceState(null, "", "/" + hash);
   const host = window.document.createElement("div");
@@ -180,7 +180,7 @@ async function mount(t: TestContext, api: ProjectApi, hash = "#projects",
     const navigation = useAppHistory(view, useRef(null), setView, routes);
     const [path, open] = useState("");
     const panel = view === "#projects" ? createElement(ProjectsPanel, {
-      api, subscribeEvents, routeHash: view, hash: navigation.workspaceHash, writeHash: navigation.writeWorkspaceHash,
+      api, subscribeEvents, bridge, routeHash: view, hash: navigation.workspaceHash, writeHash: navigation.writeWorkspaceHash,
     }) : view;
     if (!readArtifact) return panel;
     return createElement(OpenMarkdownArtifact.Provider, { value: open }, panel,
@@ -211,6 +211,104 @@ async function mount(t: TestContext, api: ProjectApi, hash = "#projects",
     }),
   };
 }
+
+const draftKey = "neko.projects.draft.alpha";
+function bridgeFixture() {
+  const composed: ComposeRequest[] = [];
+  const toasts: [string, string | undefined][] = [];
+  const drafts = new Map<string, string>();
+  const bridge: Pick<HostBridge, "chat" | "storage" | "ui"> = {
+    chat: { async compose(payload) { composed.push(payload); } },
+    storage: {
+      async get(key) { return drafts.get(key) ?? null; },
+      async set(key, value) { drafts.set(key, value); },
+      async remove(key) { drafts.delete(key); },
+    },
+    ui: {
+      async toast(message, tone) { toasts.push([message, tone]); },
+      async copyText() {}, async openView() {},
+    },
+  };
+  return { bridge, composed, drafts, toasts };
+}
+
+function roomApi(project: ProjectRoomDetail, writes: string[] = []): ProjectApi {
+  return async (path, init) => {
+    if (init?.method && init.method !== "GET") writes.push(path);
+    if (isDetail(path)) return json(project);
+    if (path.endsWith("/alpha/messages")) return json({ message: base });
+    if (path.includes("/messages?")) return json({ messages: [], run_state: "idle", next_cursor: null });
+    return json({ items: [project.summary] });
+  };
+}
+
+test("room and Gate Ask Neko stage scoped quotes, preserve drafts and never send or resolve", async t => {
+  const fixture = bridgeFixture();
+  const project = room();
+  project.summary.title = "Phase 3";
+  project.state.intent = "对齐宿主契约\n" + "界".repeat(260);
+  project.state.active_gate = {
+    id: "g1", status: "open", options: [], question: "是否需要补证据？\u0007\n再检查构建。" + "界".repeat(400),
+    kind: "plan", title: "接口定稿", recommended_option_id: null, resolution_text: null, opened_at: "today", resolved_at: null,
+  };
+  const writes: string[] = [];
+  const ui = await mount(t, roomApi(project, writes), "#projects/alpha", undefined, fixture.bridge);
+  assert.deepEqual(fixture.composed, []);
+  await ui.click("问 Neko");
+  await ui.click("带门禁问 Neko");
+  assert.deepEqual(writes, []);
+  assert.deepEqual(fixture.composed.map(({ mode, quote }) => [mode, quote?.label, quote?.deep_link, quote?.entity_ref]), [
+    ["preserve", "项目：Phase 3", "#projects/alpha", "project:alpha"],
+    ["preserve", "门禁：接口定稿", "#projects/alpha", "project:alpha"],
+  ]);
+  assert.match(fixture.composed[0].quote!.summary!, /验收 1\/2.*门禁待拍板/);
+  assert.match(fixture.composed[1].quote!.summary!, /是否需要补证据？ 再检查构建/);
+  for (const { quote, text } of fixture.composed) {
+    assert.ok(quote!.summary!.length < 300 && !/[\n\u0007]/.test(quote!.summary!));
+    assert.doesNotMatch(quote!.summary!, /\/tmp\/repo/);
+    assert.match(text!, /^帮我梳理/);
+  }
+  fixture.bridge.chat.compose = async () => { throw Error("inactive"); };
+  await ui.click("问 Neko");
+  assert.deepEqual(fixture.toasts, [["无法带回主聊草稿，请重试。", "warn"]]);
+  assert.match(ui.host.querySelector('[role="alert"]')!.textContent!, /无法带回主聊草稿/);
+});
+
+test("project chat prefers scoped bridge storage and clears its draft after an explicit send", async t => {
+  const { bridge, drafts, toasts } = bridgeFixture();
+  drafts.set(draftKey, "桥接草稿");
+  const ui = await mount(t, roomApi(room()), "#projects/alpha", undefined, bridge);
+  assert.equal(ui.host.querySelector("textarea")!.value, "桥接草稿");
+  assert.equal(localStorage.getItem(draftKey), null);
+  await ui.type("textarea", "新的草稿");
+  assert.equal(drafts.get(draftKey), "新的草稿");
+  assert.equal(localStorage.getItem(draftKey), null);
+  await ui.click("返回项目列表");
+  await ui.click("alpha");
+  assert.equal(ui.host.querySelector("textarea")!.value, "新的草稿");
+  await ui.click("发送");
+  assert.equal(drafts.has(draftKey), false);
+  bridge.storage.set = async () => { throw Error("quota"); };
+  await ui.type("textarea", "不应丢失或绕过配额");
+  assert.equal(ui.host.querySelector("textarea")!.value, "不应丢失或绕过配额");
+  assert.equal(localStorage.getItem(draftKey), null);
+  assert.deepEqual(toasts, [["无法保存项目草稿，当前输入仍在。", "warn"]]);
+  assert.match(ui.host.textContent!, /浏览器无法保存草稿/);
+});
+
+test("late bridge hydration does not overwrite current input; Ask Neko hides without the bridge", async t => {
+  const pending = Promise.withResolvers<string | null>();
+  const { bridge } = bridgeFixture();
+  bridge.storage.get = () => pending.promise;
+  const ui = await mount(t, roomApi(room()), "#projects/alpha", undefined, bridge);
+  await ui.type("textarea", "刚输入的内容");
+  await act(async () => pending.resolve("过时草稿"));
+  assert.equal(ui.host.querySelector("textarea")!.value, "刚输入的内容");
+  const legacy = await mount(t, roomApi(room()), "#projects/alpha");
+  assert.equal(legacy.host.querySelectorAll(".pr-ask-neko").length, 0);
+  await legacy.type("textarea", "兼容草稿");
+  assert.equal(localStorage.getItem(draftKey), "兼容草稿");
+});
 
 test("overview resolves a Gate with the displayed revision and fetches archived cards only on expansion", async t => {
   const project = room();
@@ -264,12 +362,12 @@ test("mounted chat renders before POST settles, retries same UUID, excludes slot
   });
   await ui.click("alpha");
   await ui.type("textarea", "开工");
-  assert.equal(readProjectDraft("alpha"), "开工");
+  assert.equal(await readProjectDraft("alpha"), "开工");
   await ui.click("返回项目列表");
   await ui.click("alpha");
   assert.equal(ui.host.querySelector("textarea")!.value, "开工");
   await ui.click("发送");
-  assert.equal(readProjectDraft("alpha"), "");
+  assert.equal(await readProjectDraft("alpha"), "");
   assert.match(ui.host.textContent, /开工发送中/);
   const bubble = ui.host.querySelector(".pr-message");
   await act(async () => { first.reject(Error("网络断开")); });

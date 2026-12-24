@@ -1,17 +1,17 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-1.3.0-brightgreen)](https://github.com/Browallia/neko-agent)
+[![Neko Host](https://img.shields.io/badge/Neko-1.4.0-brightgreen)](https://github.com/Browallia/neko-agent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
-**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与 1.3.0 插件开发规范仓库。**
+**[Neko](https://github.com/Browallia/neko-agent) 官方开源插件市场与插件开发规范仓库。**
 
 本仓库统一维护官方可独立安装的插件源码、可复现打包归档（`dist/`）、宿主可读发布索引（`registry.json`）以及面向开发者和 AI 编程助手的插件开发标准。
 
-Neko 1.3.0 插件协议以「**主会话轻量**」为核心底盘（零新增常驻子进程、工具全部 `secondary` 按需发现、Skill 索引严格控预算、看板 HTML 不进入主模型上下文），现已落地 **12 项能力** 与声明式权限，分为三组：
+插件协议以「**主会话轻量**」为核心底盘（零新增常驻子进程、工具全部 `secondary` 按需发现、Skill 索引严格控预算、看板 HTML 不进入主模型上下文），现已落地 **12 项能力** 与声明式权限，分为三组：
 
 - **数据与自动化（`tools`、`webhooks`、`hooks`、`service`、`channel`）**：二级工具调用、受鉴权回调入口、10 类宿主领域事件异步订阅、看门狗托管的后台进程与去重通知通道；
-- **智能与聚合（`skills`、`briefing`、`views`、`runtime_provider`）**：只读热加载的领域 Skill、每日/每周简报与历史回看、原生声明式 + 严格离线沙箱 HTML 双模式看板，以及接入主聊与子任务路由的动态模型执行器；
+- **智能与聚合（`skills`、`digest` / 旧版 `briefing`、`views`、`runtime_provider`）**：只读热加载的领域 Skill、每日/每周简报与历史回看、原生声明式 + 严格离线沙箱 HTML 双模式看板，以及接入主聊与子任务路由的动态模型执行器；
 - **工作台与主会话联动（`api`、`attention`、`ui_slots` / `workspace.nav`）**：宿主同鉴权的插件 HTTP API、四级主会话提醒/决策卡与侧栏独立前端工作台。
 
 无论你想接入**自定义模型网关、多项目研发协作、苹果健康、股票/投资持仓、个人记账、阅读笔记、通知推送、内网穿透还是服务器监控**，都可以按同一套声明式契约快速构建并分发插件。
@@ -30,21 +30,31 @@ Neko 1.3.0 插件协议以「**主会话轻量**」为核心底盘（零新增�
 2. **GitHub 仓库**：填写 `https://github.com/Browallia/neko-plugins` 并指定目标插件 ID。
 3. **本地目录**：填写仓库根目录并指定插件 ID，或直接填写单个插件子目录 `<path-to-neko-plugins>/plugins/<plugin-id>`。
 
-> **安全与启用提示**：安装后请在插件详情页核对 **SHA-256 代码指纹** 与 **权限清单**，确认无误再启用。宿主会复制一份独立快照到自身安装目录并拒绝符号链接；从市场安装的外置插件均按非内置包校验信任与工具风险。声明 `workspace.nav` 的插件会在宿主同源页面挂载工作台脚本，启用前务必确认来源可信。
+> **安全与启用提示**：安装后请在插件详情页核对 **SHA-256 代码指纹** 与 **权限清单**，确认无误再启用。宿主会复制一份独立快照到自身安装目录并拒绝符号链接；从市场安装的外置插件均按非内置包校验信任与工具风险。`workspace.nav` 在 Manifest 2.0 中默认使用 `sandbox_iframe`；显式选择 `trusted_esm` 的工作台与宿主同源，启用前务必确认来源可信。
 
 ---
 
 ## 官方插件清单
 
-当前仓库全部 5 个官方插件最新版本均需要 **Neko 1.3.0+** 宿主（均遵循 MIT 协议；`dist/` 保留历史版本归档）：
+5 个官方插件均采用 MIT 协议。两个 Manifest 2.0 试点需要 **Neko 1.4.0+**，其余三个保留 **1.3.0+**；`dist/` 保留历史版本。
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.1.0` | `1.3.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
-| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.6.0` | `1.3.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.2.0` | `1.4.0` | `api` `attention` `ui_slots` `tools` `skills` `digest` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
+| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.7.0` | `1.4.0` | `webhooks` `tools` `ui_slots` `skills` `views` `digest` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.2.0` | `1.3.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
 | [**自定义模型与代理（Custom Providers）**](plugins/neko-plugin-custom-providers/README.md)<br>`neko-plugin-custom-providers` | `0.2.0` | `1.3.0` | `runtime_provider` `tools` `ui_slots` `views` | 接入 OpenAI / Anthropic 兼容中转站、本地模型网关及宿主托管的独立 Codex Profile（最多 16 个动态实例），通过插件 Vault 隔离管理凭证，供主聊与后台子任务选择及模型发现。 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.2.0` | `1.3.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
+
+---
+
+## Manifest 2.0 试点（Neko 1.4.0）
+
+- **摘要**：在 `digest.scopes` 声明 `daily`、`weekly` 或 `dreaming`，实现 SDK 的 `collect_digest(DigestRequest)`。日报/周报卡片可通过 `deep_link` 回到本插件工作台，或用 `detail_view` 打开宿主看板。`DigestItem.dedup_keys` 只消重同插件的摘要级提醒，不影响决策卡。
+- **Dreaming**：`DigestItem.facts` 仅在 `include_facts=True` 时生成，使用稳定 `fact_id`，每条不超过 120 字。健康事实标记为 `personal`，用户开启参与后才采集，不进入普通简报卡片；研发事实只包含计数。
+- **工作台**：项目插件留在 `trusted_esm`，通过宿主注入的 [HostBridge v1](plugins/neko-plugin-dev-projects/ui_src/workbench-bridge.d.ts) 使用作用域 API、事件和存储。「问 Neko」仅暂存主聊草稿，不发送消息。
+
+下方保留 Manifest 1.0 开发规范，适用于继续兼容 Neko 1.3.0 的插件。两个版本共用 `registry_version: "1.0"`。
 
 ---
 
@@ -606,6 +616,7 @@ return {
 
 ### 1. 本地调试与安装源
 - 在隔离测试宿主的 **「插件 → 安装外部插件 → 本地目录」** 中填入 `<path-to-neko-plugins>/plugins/<plugin-id>`。
+- 若已执行 `npm ci`，请用单个插件目录或 `registry.json` 安装，不要把包含 `node_modules/` 的仓库根目录用作本地安装源。
 - 宿主拒绝符号链接作为安装源或出现在包内；若路径包含软链，请先解析真实路径：
   ```bash
   realpath <path-to-neko-plugins>/plugins/<plugin-id>
@@ -615,12 +626,14 @@ return {
 测试套件全部在临时目录、临时数据库和模拟 CLI 中执行，不污染本机数据：
 
 ```bash
-# 指向已安装 Python 和前端依赖的 Neko 1.3.0+ 宿主仓库
+# 指向已安装 Python 和前端依赖的 Neko 1.4.0+ 宿主仓库
 export PA_HOST=/path/to/neko-agent
 
-# Node 24 构建工作台，运行 UI 及桌面 stdio 协议测试
-node scripts/build_dev_projects_ui.mjs
-node --test tests/*.test.mts tests/*.test.mjs
+# 从插件仓锁文件安装构建依赖；构建不依赖宿主前端
+npm ci
+npm run build:ui
+# UI 测试还会加载 PA_HOST 的共享组件；同命令运行桌面 stdio 测试
+npm run test:ui
 
 # 校验打包产物与 registry.json 一致性
 "$PA_HOST/.venv/bin/python" scripts/build_registry.py --check

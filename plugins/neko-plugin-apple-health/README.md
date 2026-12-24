@@ -1,6 +1,6 @@
 # 苹果健康与健身记录
 
-将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 1.3.0+，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
+将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 1.4.0+，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
 ## 同步模式概览
 
@@ -11,13 +11,15 @@
 
 > 升级提示：从 0.3.0 的旧同步方式升级到 0.4.0 时，建议先在 0.3.0 插件页将「同步方式」切为「坚果云」或「直连 Webhook」并保存后再升级；运行时若检测到未识别的旧 `sync_mode` 值会安全回退为 `webdav`。
 
-## 0.5.0 通用插件平台能力（需 Neko PA ≥ 0.9.0）
+## 看板、简报与 Dreaming
 
 - **内置 Skill（`bundled_skills`）**：随包提供 `skills/health-daily-coach.md`（日常恢复与训练指导）与 `skills/health-weekly-review.md`（周度/月度趋势复盘），启用后由宿主自动热加载，计算与推理分离并内置非医疗免责与缺数据降级协议。
 - **双模式可视化看板（`views`）**：
   - `daily_dashboard`（`declarative`，默认开启主会话快捷入口与实时渲染）：使用宿主原生 `kpi_grid`、`stacked_bar`、`bar_line_chart` 与 `alert_list` 展示恢复度、睡眠四分期、近 7 日睡眠与 HRV 趋势及异常建议，并随 `health_get_summary` / `health_recovery_analysis` 的 `_ui_view` 自动呈现于主会话。
   - `sleep_chronobiology`（`sandbox_html`，默认按需点击渲染）：离线零外链的近 14–21 晚睡眠时间轴甘特图与 HRV/静息心率趋势交互看板，适配宿主明暗主题 CSS Token 并支持时间窗切换。
-- **每日简报与每周复盘（`briefing`）**：实现 `build_briefing_section`，支持 `daily`（昨日睡眠、步数、HRV/RHR 基线偏离、恢复度、锻炼与预警，一键下钻 `daily_dashboard`）与 `weekly`（本周均睡、睡眠债务、训练目标达成率、ACWR 负荷趋势与下周建议），支持历史日期回看与空数据优雅降级。
+- **每日简报与每周复盘（`digest`）**：实现 `collect_digest`，支持 `daily`（昨日睡眠、步数、HRV/RHR 基线偏离、恢复度、锻炼与预警，一键下钻 `daily_dashboard`）与 `weekly`（本周均睡、睡眠债务、训练目标达成率、ACWR 负荷趋势与下周建议），支持历史日期回看与空数据优雅降级。
+
+- **Dreaming 健康事实**：默认不参与。开启后提供最多 4 条 `personal` 事实：近七日睡眠债、HRV / 静息心率的基线偏离、训练负荷比。只读本地数据，不阻塞同步；事实不进入普通简报卡片。
 
 ## 安装与设置
 

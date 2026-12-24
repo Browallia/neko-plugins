@@ -80,8 +80,16 @@ def _collect_outputs() -> tuple[dict[str, bytes], str]:
 def build() -> None:
     DIST.mkdir(exist_ok=True)
     archives, registry_text = _collect_outputs()
+    new_archives = {}
     for filename, archive in archives.items():
-        (DIST / filename).write_bytes(archive)
+        target = DIST / filename
+        if target.is_symlink() or (target.exists() and target.read_bytes() != archive):
+            raise ValueError(f"归档已发布，不可覆盖：dist/{filename}；请先提升插件版本")
+        if not target.exists():
+            new_archives[target] = archive
+    for target, archive in new_archives.items():
+        with target.open("xb") as output:
+            output.write(archive)
     (ROOT / "registry.json").write_text(registry_text)
 
 

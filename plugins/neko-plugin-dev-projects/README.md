@@ -1,10 +1,14 @@
 # 研发项目与桌面伴侣
 
-本插件适用于 **Neko 1.3.0+**，通过宿主的工作台、插件 API、attention 和运行时接口提供项目管理与桌面会话联动。
+本插件适用于 **Neko 1.4.0+**，通过宿主的工作台、插件 API、attention 和运行时接口提供项目管理与桌面会话联动。
 
 插件不启动桌面应用、Copilot 服务或常驻 Node 进程。如需 Copilot 模型，请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
 
-启用后在「项目」工作台查看会话、工作树与验收进度，也可以在主聊处理关注项目的决策卡。如需迁移，请先在高级设置中开启旧版数据库导入，再启用插件。仅在项目表为空时从旧版 `dev-projects/projects.sqlite3` 迁入项目数据到 `$AGENT_HOME/plugin_data/neko-plugin-dev-projects/projects.sqlite3`。不会接管旧版数据目录中的工作树。前端工作台源码位于 `ui_src/`，将 `PA_HOST` 指向已安装前端依赖的宿主，或设置 `NEKO_FRONTEND_NODE_MODULES` 后，由 `node scripts/build_dev_projects_ui.mjs` 确定性打包为 `ui/workbench.js` 与 `ui/workbench.css`。停用后保留插件数据，项目 API 返回 404。
+启用后在「项目」工作台查看会话、工作树与验收进度，也可以在主聊处理关注项目的决策卡。如需迁移，请先在高级设置中开启旧版数据库导入，再启用插件。仅在项目表为空时从旧版 `dev-projects/projects.sqlite3` 迁入项目数据到 `$AGENT_HOME/plugin_data/neko-plugin-dev-projects/projects.sqlite3`。不会接管旧版数据目录中的工作树。停用后保留插件数据，项目 API 返回 404。
+
+- **问 Neko**：从战情室或单条待拍板门禁把短引用和建议草稿带回主聊。已有草稿不会被覆盖，也不会自动发送或处理门禁。
+- **简报与 Dreaming**：日报、周报显示当前项目快照，并对同插件的摘要级提醒消重。Dreaming 默认启用，可在插件设置关闭；只提供项目、阻塞和冲刺负载计数，不附项目名称、路径或门禁正文。
+- **开发**：在仓库根目录运行 `npm ci && npm run build:ui`，从 `ui_src/` 确定性构建 `ui/workbench.js` 与 `ui/workbench.css`。工作台仍为高信任同源 `trusted_esm`，项目聊天草稿使用宿主作用域存储。
 
 ## ChatGPT Desktop 协议桥
 

@@ -204,6 +204,25 @@
 }
 .pr-archive svg:last-child { margin-left: auto; }
 .pr-gate { margin-block: 10px 4px; }
+.pr-gate-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.pr-root .pr-ask-neko {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding-inline: 9px;
+  min-width: 44px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  white-space: nowrap;
+}
+.pr-root .pr-ask-neko svg { width: 15px; height: 15px; }
+.pr-root .pr-ask-neko:hover:not(:disabled) { border-color: var(--accent-hover); }
+.pr-root .pr-ask-neko:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+.pr-gate .pr-ask-neko { background: var(--bg-surface); }
 .pr-gate textarea {
   display: block;
   width: 100%;

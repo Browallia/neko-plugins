@@ -1,12 +1,20 @@
 import asyncio
 import plistlib
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-from neko_plugin_sdk import ActionResult, BriefingSection, PluginBase, PluginHttpError
+from neko_plugin_sdk import (
+    ActionResult,
+    DigestFact,
+    DigestItem,
+    DigestRequest,
+    PluginBase,
+    PluginHttpError,
+)
 
 from .projects import api, codex_sync, host, models, runtime, store
 
@@ -214,13 +222,104 @@ class Companion(PluginBase):
             models.Update(expected_revision=expected_revision, resolve_gate=resolution),
         )
 
-    async def build_briefing_section(self, request):
-        items = [store.summary(p) for p in await asyncio.to_thread(store.projects)]
-        pending = [s for s in items if store.needs_notification(s)]
-        return BriefingSection(
-            section_id="projects",
-            title="研发项目",
-            status="ok" if items else "empty",
-            summary=f"{len(items)} 个项目，{len(pending)} 个需要处理",
-            highlights=[f"{s['title']} · {s['attention_summary']}" for s in pending],
+    async def collect_digest(self, request: DigestRequest) -> DigestItem | None:
+        if request.max_items < 1 or (
+            request.scope == "dreaming"
+            and (not request.include_facts or request.max_fact_chars <= 0)
+        ):
+            return None
+        return await asyncio.to_thread(project_digest, request)
+
+
+def project_digest(request: DigestRequest) -> DigestItem | None:
+    # This store has a live snapshot, not historical project state. Read it
+    # without refreshing Git, publishing attention, or starting any runtimes.
+    items = [store.summary(project) for project in store.projects()]
+    gates = [item for item in items if item["lifecycle"] == "needs_you"]
+    blocked = [item for item in items if item["lifecycle"] == "exception"]
+    running = sum(item["lifecycle"] == "active" for item in items)
+    open_criteria = sum(
+        item["criteria_progress"]["total"] - item["criteria_progress"]["verified"]
+        for item in items
+    )
+    running_slots = sum(
+        slot["activity"] == "running" for item in items for slot in item["slot_pulse"]
+    )
+    as_of = datetime.now(UTC).isoformat(timespec="seconds")
+    focus = gates or blocked
+    deep_link = f"#projects/{focus[0]['id']}" if len(focus) == 1 else "#projects"
+    facts = []
+    if request.include_facts and items:
+        remaining = min(320, request.max_fact_chars)
+        # Counts only: no repository names, paths, Gate prose or runtime transcripts.
+        for fact_id, text, kind, tone in (
+            (
+                "blocking-gates",
+                f"{len(gates)} 个项目有待拍板门禁，另有 {len(blocked)} 个项目有执行异常。",
+                "blocker" if focus else "metric",
+                "warn" if focus else "neutral",
+            ),
+            (
+                "active-projects",
+                f"项目工作台有 {len(items)} 个未归档项目，其中 {running} 个处于推进状态。",
+                "metric",
+                "neutral",
+            ),
+            (
+                "sprint-load",
+                f"冲刺负载：{running_slots} 个槽位正在执行，{open_criteria} 项验收尚未验证。",
+                "metric",
+                "neutral",
+            ),
+        ):
+            if len(text) <= min(120, remaining):
+                facts.append(
+                    DigestFact(
+                        fact_id,
+                        "dev",
+                        text,
+                        kind=kind,
+                        tone=tone,
+                        sensitivity="normal",
+                        as_of=as_of,
+                        deep_link="#projects",
+                    )
+                )
+                remaining -= len(text)
+    if request.scope == "dreaming":
+        return (
+            DigestItem(
+                section_id="projects_dreaming", title="研发项目事实", facts=facts
+            )
+            if facts
+            else None
         )
+    return DigestItem(
+        section_id="projects",
+        title="研发项目",
+        subtitle="当前工作台快照",
+        status="ok" if items else "empty",
+        summary=f"{len(items)} 个未归档项目，{len(gates)} 个待拍板，{len(blocked)} 个有执行异常。",
+        metrics=[
+            {"label": "推进中", "value": running},
+            {
+                "label": "待拍板",
+                "value": len(gates),
+                "tone": "warn" if gates else "neutral",
+            },
+            {"label": "未验证验收项", "value": open_criteria},
+        ]
+        if items
+        else [],
+        highlights=[
+            f"{item['title']} · {item['attention_summary']}"[:160]
+            for item in (gates + blocked)[:3]
+        ],
+        data_as_of=as_of,
+        deep_link=deep_link,
+        ask_prompt="帮我梳理项目工作台当前的推进进度、待拍板门禁和验收负载。"
+        if items
+        else "",
+        dedup_keys=("*",),
+        facts=facts,
+    )
