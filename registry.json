@@ -11,7 +11,7 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-apple-health-0.7.0.tar.gz",
-      "sha256": "b0c5e36df384719d62fee4747aaeca9b9b095a96c920cc3e2493030c4819a14d"
+      "sha256": "bdea6fc6f1116f6783fe20b36c30f03471da0a58cb47696eac8985f562b371cf"
     },
     {
       "id": "neko-plugin-bark",
@@ -47,7 +47,7 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.2.0.tar.gz",
-      "sha256": "ab1135ee6fb3bf2a83e1b5f04c8afd82ec90e1f5ac80e9d1073459b0bd161999"
+      "sha256": "f2cff1838c70e78a15719d59173d59c005b570616f79226d64e46460f0036937"
     },
     {
       "id": "neko-plugin-tunnel",

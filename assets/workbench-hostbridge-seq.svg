@@ -136,23 +136,23 @@
 
   <!-- 2.2 Storage -->
   <line x1="575" y1="491" x2="248" y2="491" stroke="#0D9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
-  <line x1="245" y1="491" x2="832" y2="491" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-teal)"/>
+  <line x1="245" y1="509" x2="832" y2="509" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-teal)"/>
   <rect x="270" y="474" width="280" height="15" fill="#F0FDF4"/>
   <text x="410" y="486" text-anchor="middle" class="sans msg">7. <tspan class="mono" fill="#047857">bridge.storage.get / set / remove</tspan></text>
-  <rect x="594" y="474" width="224" height="15" fill="#F0FDF4"/>
-  <text x="706" y="486" text-anchor="middle" class="sans msg-sub"><tspan class="mono">neko.plugin_ui.&lt;id&gt;</tspan>（≤ 64 KiB / 32 键）</text>
+  <rect x="594" y="494" width="224" height="13" fill="#F0FDF4"/>
+  <text x="706" y="505" text-anchor="middle" class="sans msg-sub"><tspan class="mono">neko.plugin_ui.&lt;id&gt;</tspan>（≤ 64 KiB / 32 键）</text>
 
-  <!-- 2.3 Host Push: Events, Theme, Hash, UI -->
+  <!-- 2.3 Host Push: Events, Theme, Hash -->
   <line x1="835" y1="530" x2="248" y2="530" stroke="#4F46E5" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-indigo)"/>
   <line x1="245" y1="540" x2="572" y2="540" stroke="#4F46E5" stroke-width="1.8" marker-end="url(#arr-indigo)"/>
   <rect x="280" y="513" width="520" height="15" fill="#F0FDF4"/>
-  <text x="540" y="525" text-anchor="middle" class="sans msg">8. 实时推送：<tspan class="mono" fill="#4338CA">plugin_event</tspan> · <tspan class="mono" fill="#4338CA">theme</tspan>（<tspan class="mono">--neko-*</tspan> 换肤）· <tspan class="mono" fill="#4338CA">hash</tspan> · <tspan class="mono" fill="#4338CA">ui.toast/openView</tspan></text>
+  <text x="540" y="525" text-anchor="middle" class="sans msg">8. 实时推送：<tspan class="mono" fill="#4338CA">plugin_event</tspan> · <tspan class="mono" fill="#4338CA">theme</tspan>（<tspan class="mono">--neko-*</tspan> 换肤）· <tspan class="mono" fill="#4338CA">hash</tspan></text>
 
   <!-- PHASE 3 MESSAGES -->
   <!-- 3.1 bridge.chat.compose -> Main Chat Composer (NEVER auto-send) -->
   <line x1="575" y1="600" x2="248" y2="600" stroke="#D97706" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <rect x="272" y="583" width="276" height="15" fill="#FFFBEB"/>
-  <text x="410" y="595" text-anchor="middle" class="sans msg">9. <tspan class="mono" fill="#92400E">bridge.chat.compose(text, quote)</tspan></text>
+  <rect x="256" y="583" width="308" height="15" fill="#FFFBEB"/>
+  <text x="410" y="595" text-anchor="middle" class="sans msg">9. <tspan class="mono" fill="#92400E">bridge.chat.compose({ text, mode, quote })</tspan></text>
 
   <line x1="245" y1="619" x2="1022" y2="619" stroke="#D97706" stroke-width="2" marker-end="url(#arr-amber)"/>
   <rect x="336" y="604" width="588" height="13" fill="#FFFBEB"/>

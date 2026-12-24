@@ -5,11 +5,28 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from conftest import APPLE, DEV_PROJECTS, enable, new_host
 
 from backend.core import storage
 from backend.knowledge import dreaming
 from neko_plugin_sdk import DigestFact, DigestItem, DigestRequest, WebhookRequest
+
+
+@pytest.mark.parametrize("plugin_id", [APPLE, DEV_PROJECTS])
+def test_pilot_digest_ignores_unknown_scope(root, plugin_id):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, plugin_id)
+            day = "2026-12-24"
+            # A newer protocol can supply a scope absent from today's SDK literal.
+            request = DigestRequest("future-scope", day, day, day, include_facts=True)
+            assert await plugin.collect_digest(request) is None
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
 
 
 def test_project_digest_facts_and_attention_dedup(root, monkeypatch):

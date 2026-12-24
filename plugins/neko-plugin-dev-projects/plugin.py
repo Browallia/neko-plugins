@@ -223,6 +223,8 @@ class Companion(PluginBase):
         )
 
     async def collect_digest(self, request: DigestRequest) -> DigestItem | None:
+        if request.scope not in ("daily", "weekly", "dreaming"):
+            return None
         if request.max_items < 1 or (
             request.scope == "dreaming"
             and (not request.include_facts or request.max_fact_chars <= 0)

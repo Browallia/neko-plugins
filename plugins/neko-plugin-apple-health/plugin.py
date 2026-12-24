@@ -418,12 +418,14 @@ class AppleHealthPlugin(PluginBase):
             and (not request.include_facts or request.max_fact_chars <= 0)
         ):
             return None
-        today = datetime.now(self.zone).date()
         builder = {
             "daily": views.build_daily_digest,
             "weekly": views.build_weekly_digest,
             "dreaming": views.build_dreaming_digest,
-        }[request.scope]
+        }.get(request.scope)
+        if builder is None:
+            return None
+        today = datetime.now(self.zone).date()
         return await asyncio.to_thread(builder, self.store, request, today)
 
     async def render_view(self, view_id, params, ctx: ViewRenderContext):
