@@ -20,9 +20,7 @@ class TailscaleServeDriver(SupervisedDriver):
         if not result.ready:
             return result
         try:
-            status = json.loads(
-                await self.probe(result.binary_path, "status", "--json")
-            )
+            status = json.loads(await self.probe(self.ctx.config, "status", "--json"))
             node = status.get("Self") or {}
             dns_name = node.get("DNSName", "").rstrip(".").lower()
             logged_in = status.get("BackendState") == "Running"
@@ -51,11 +49,11 @@ class TailscaleServeDriver(SupervisedDriver):
             )
         return replace(result, logged_in=True, dns_name=dns_name)
 
-    async def serve_config(self, binary):
-        config = json.loads(await self.probe(binary, "serve", "status", "--json")) or {}
-        if not isinstance(config, dict):
+    async def serve_config(self, config):
+        result = json.loads(await self.probe(config, "serve", "status", "--json")) or {}
+        if not isinstance(result, dict):
             raise ValueError("无效的 Tailscale Serve 配置")
-        return config
+        return result
 
     @staticmethod
     def uses_port(config, port):
@@ -82,10 +80,10 @@ class TailscaleServeDriver(SupervisedDriver):
         if not env.ready:
             raise PermanentError(env.detail)
         if not self.ctx.services:
-            raise PermanentError("需要 Neko PA 0.6.0 服务监督器")
+            raise PermanentError("需要 Neko PA 服务监督器")
         port = config["tailscale_https_port"]
         host_port = f"{env.dns_name}:{port}"
-        initial = await self.serve_config(env.binary_path)
+        initial = await self.serve_config(config)
         foreground = initial.get("Foreground") or {}
         if any(
             self.uses_port(entry, port) for entry in (initial, *foreground.values())
@@ -96,12 +94,10 @@ class TailscaleServeDriver(SupervisedDriver):
         process = None
         session = None
         try:
-            process = await self.spawn(
-                config, ["serve", f"--https={port}", local_url]
-            )
+            process = await self.spawn(config, ["serve", f"--https={port}", local_url])
             async with asyncio.timeout(15):
                 while process.returncode is None:
-                    status = await self.serve_config(env.binary_path)
+                    status = await self.serve_config(config)
                     if self.uses_port(status, port):
                         raise PermanentError(
                             "Tailscale 端口出现其他 Serve 或 Funnel 配置"
@@ -124,18 +120,18 @@ class TailscaleServeDriver(SupervisedDriver):
                     await asyncio.sleep(0.25)
             if session:
                 await self.watch_session(
-                    process, env, port, session, host_port, local_url
+                    process, config, port, session, host_port, local_url
                 )
         finally:
             if process:
                 await process.stop()
             if session:
-                await self.verify_session_closed(env.binary_path, session)
+                await self.verify_session_closed(config, session)
 
-    async def watch_session(self, process, env, port, session, host_port, local_url):
+    async def watch_session(self, process, config, port, session, host_port, local_url):
         ready_at = asyncio.get_running_loop().time()
         while process.returncode is None:
-            status = await self.serve_config(env.binary_path)
+            status = await self.serve_config(config)
             entry = (status.get("Foreground") or {}).get(session, {})
             if not self.matches(entry, host_port, local_url):
                 raise ValueError("Tailscale Serve 会话已失效")
@@ -145,13 +141,13 @@ class TailscaleServeDriver(SupervisedDriver):
                 self.reset_retry_count()
             await asyncio.sleep(2)
 
-    async def verify_session_closed(self, binary, session):
+    async def verify_session_closed(self, config, session):
         # tailscaled drops this session when its IPN bus watcher disconnects.
         # "serve off" targets persistent config and cannot remove this session.
         try:
             async with asyncio.timeout(3):
                 while session in (
-                    (await self.serve_config(binary)).get("Foreground") or {}
+                    (await self.serve_config(config)).get("Foreground") or {}
                 ):
                     await asyncio.sleep(0.2)
         except (OSError, ValueError, TimeoutError):

@@ -9,7 +9,7 @@ from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from backend.plugins.sdk import (
+from neko_plugin_sdk import (
     BriefingRequest,
     BriefingSection,
     ViewPayload,

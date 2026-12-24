@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import importlib.util
 import json
@@ -5,11 +6,12 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 HOST = Path(os.environ.get("PA_HOST", ".")).resolve()
-if not (HOST / "backend/plugins/sdk.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.2.0+ checkout")
+if not (HOST / "neko_plugin_sdk/__init__.py").is_file():
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.3.0+ checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402
@@ -69,3 +71,14 @@ async def enable(host, plugin_id, kind="local"):
     state = await host.enable(plugin_id, True, state["fingerprint"], confirm=True)
     assert state["enabled"] and host.get(plugin_id).instance
     return host.get(plugin_id).instance
+
+
+def mock_outbound(monkeypatch, http, handler, *, dns=None):
+    """Inject a transport, leaving the host's URL, DNS and tier checks active."""
+    monkeypatch.setattr(http, "_transport", httpx.MockTransport(handler))
+    if dns is not None:
+
+        async def lookup(host, port, **kwargs):
+            return [(0, 0, 0, "", (address, port)) for address in dns[host]]
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)

@@ -6,12 +6,11 @@ import time
 from functools import partial
 from urllib.parse import urlsplit
 
-import httpx
-
-from backend.plugins.sdk import (
+from neko_plugin_sdk import (
     ActionResult,
     FunctionRuntimeAdapter,
     PluginBase,
+    PluginHttpError,
     ProviderCapabilities,
     ProviderDescriptor,
     ProviderHealth,
@@ -77,7 +76,7 @@ class Provider:
 
     async def list_models(self):
         try:
-            models = await discovery.discover(self.entry, self.ctx.secret_vault)
+            models = await discovery.discover(self.entry, self.ctx.secret_vault, self.ctx.http)
             if self.models and not models:
                 raise ValueError("empty model refresh")
         except Exception:
@@ -106,21 +105,20 @@ class Provider:
                     self.probe_requested
                     and self.entry["model_discovery"]["mode"] != "models_endpoint"
                 ):
-                    async with httpx.AsyncClient(
-                        timeout=4, trust_env=False, follow_redirects=False
-                    ) as client:
-                        response = await client.head(
-                            self.entry["base_url"]
-                            + MODULES[self.entry["protocol"]].PATH,
-                            headers=hdr,
-                        )
-                        # Generation routes often accept only POST. A 405 still establishes reachability.
-                        if response.status_code not in (400, 404, 405, 501):
-                            response.raise_for_status()
+                    response = await self.ctx.http.head(
+                        self.entry["base_url"] + MODULES[self.entry["protocol"]].PATH,
+                        headers=hdr,
+                        timeout=4,
+                        max_response_bytes=0,
+                        **auth.network_options(self.entry),
+                    )
+                    # Generation routes often accept only POST. A 405 still establishes reachability.
+                    if response.status_code not in (400, 404, 405, 501):
+                        response.raise_for_status()
                 health = ProviderHealth(
                     bool(self.models), "ready" if self.models else "unconfigured"
                 )
-            except httpx.HTTPError:
+            except PluginHttpError:
                 health = ProviderHealth(False, "unavailable", "上游连通性检测失败")
             except ValueError:
                 health = ProviderHealth(False, "unconfigured", "请检查凭证", True)
@@ -138,6 +136,7 @@ class Provider:
                     self.entry | {"timeout_sec": self.timeout},
                     self.ctx.secret_vault,
                     MODULES[self.entry["protocol"]],
+                    self.ctx.http,
                 )
                 self.adapter = FunctionRuntimeAdapter(
                     self.entry["id"], run, self.health_check
@@ -145,7 +144,7 @@ class Provider:
         return self.adapter
 
     async def aclose(self):
-        # Per-turn clients and host-owned processes are closed by their active turn, not by unregistering.
+        # HTTP transport and Codex processes are owned by the host, not this instance.
         pass
 
 

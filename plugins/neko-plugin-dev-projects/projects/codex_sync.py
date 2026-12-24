@@ -16,8 +16,7 @@ from uuid import NAMESPACE_URL, uuid5
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
-from backend.runtime.step_summary import summarize_step
-from backend.safety.secret_detector import redact_secret_fields, redact_secrets
+from neko_plugin_sdk import redact_secret_fields, redact_secrets, summarize_step
 
 from . import activities, host, models, store
 from . import git_workspace as git

@@ -1,6 +1,6 @@
 # 苹果健康与健身记录
 
-将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 0.9.0，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
+将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 1.3.0+，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
 ## 同步模式概览
 

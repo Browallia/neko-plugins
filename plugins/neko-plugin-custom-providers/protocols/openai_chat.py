@@ -1,4 +1,4 @@
-from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
+from neko_plugin_sdk import RuntimeEvent, RuntimeFailure
 
 from .common import DONE, call, obj, thinking, usage
 

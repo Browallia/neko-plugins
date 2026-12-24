@@ -40,10 +40,6 @@ TOOLS = {
     "health_manage_goals",
     "health_sync_status",
 }
-pytestmark = pytest.mark.skipif(
-    version_key(HOST_VERSION) < version_key("0.9.0"),
-    reason="requires a >=0.9.0 host",
-)
 
 
 def shortcut(day="2026-12-18", steps="8420"):
@@ -1483,7 +1479,7 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["min_pa_version"] == "0.9.0"
+    assert manifest["min_pa_version"] == "1.3.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
@@ -1512,7 +1508,7 @@ def test_manifest_skills_and_host_loading(root):
 
     pkg = REPO / "plugins" / APPLE
     manifest = load_manifest(pkg)
-    assert manifest["min_pa_version"] == "0.9.0"
+    assert manifest["min_pa_version"] == "1.3.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert "daily" in manifest["briefing"] and "weekly" in manifest["briefing"]
     view_map = {v["id"]: v for v in manifest["views"]}

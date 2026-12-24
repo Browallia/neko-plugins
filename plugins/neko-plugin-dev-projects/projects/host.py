@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing, contextmanager
 
-from backend.plugins.sdk import PluginContext
+from neko_plugin_sdk import PluginContext
 
 from .schema import ensure_schema
 

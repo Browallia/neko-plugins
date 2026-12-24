@@ -1,6 +1,6 @@
 import json
 
-from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
+from neko_plugin_sdk import RuntimeEvent, RuntimeFailure
 
 from .common import call, obj, thinking, usage
 

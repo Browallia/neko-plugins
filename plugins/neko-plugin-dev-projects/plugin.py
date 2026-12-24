@@ -4,12 +4,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
 from fastapi import HTTPException
 
-from backend.core import config
-from backend.plugins.sdk import ActionResult, BriefingSection, PluginBase
-from backend.runtime import codex_catalog
+from neko_plugin_sdk import ActionResult, BriefingSection, PluginBase, PluginHttpError
 
 from .projects import api, codex_sync, host, models, runtime, store
 
@@ -31,7 +28,7 @@ def desktop_version(app):
 
 def loopback_bridge_url(url):
     # Match the whole authority, not a hostname suffix. Reject credentials,
-    # alternate IP spellings and ambiguous separators before handing off to HTTPX.
+    # alternate IP spellings and ambiguous separators before handing off to the managed HTTP port.
     if not isinstance(url, str) or re.search(r"[\s\\?#\x00-\x1f\x7f]", url):
         raise ValueError("Copilot 桥必须使用本机回环 HTTP(S) 地址")
     parts = urlsplit(url)
@@ -99,7 +96,7 @@ class Companion(PluginBase):
             self.bridge = "未开启诊断"
             return ActionResult(False, error=self.bridge)
         try:
-            provider = config.validate_codex_provider(
+            provider = self.ctx.runtime.validate_codex_provider(
                 {
                     "name": "codex-copilot",
                     "base_url": loopback_bridge_url(cfg["copilot_base_url"]),
@@ -110,13 +107,17 @@ class Companion(PluginBase):
             )
             if not provider:
                 raise ValueError
-            models = await asyncio.to_thread(codex_catalog.provider_models, provider)
+            models = await asyncio.to_thread(self.ctx.runtime.codex_provider_models, provider)
             if not models:
                 self.bridge = "模型目录不可用或没有可见模型"
                 return ActionResult(False, error=self.bridge)
-            async with httpx.AsyncClient(timeout=2, trust_env=False, follow_redirects=False) as client:
-                response = await client.get(provider["base_url"] + "/health")
-                health = response.raise_for_status().json()
+            response = await self.ctx.http.get(
+                provider["base_url"] + "/health",
+                timeout=2,
+                max_response_bytes=65536,
+                allow_loopback=True,
+            )
+            health = response.raise_for_status().json()
             if (
                 not isinstance(health, dict)
                 or health.get("bridge") != "codex-copilot"
@@ -124,7 +125,7 @@ class Companion(PluginBase):
             ):
                 self.bridge = "桥身份不匹配或未登录"
                 return ActionResult(False, error=self.bridge)
-        except (ValueError, OSError, httpx.HTTPError):
+        except (ValueError, OSError, PluginHttpError):
             self.bridge = "请检查桥地址、服务和模型目录"
             return ActionResult(False, error=self.bridge)
         self.bridge = f"已连接，{len(models)} 个可见模型"

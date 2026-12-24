@@ -1,6 +1,6 @@
 """The public tool trace excludes runner arguments, previews and raw outputs."""
 
-from backend.safety.secret_detector import redact_secret_fields
+from neko_plugin_sdk import redact_secret_fields
 
 
 def record(activities, step):

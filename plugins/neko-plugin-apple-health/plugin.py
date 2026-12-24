@@ -15,7 +15,7 @@ from threading import Event
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from backend.plugins.sdk import (
+from neko_plugin_sdk import (
     ActionResult,
     BriefingRequest,
     PluginBase,
@@ -26,7 +26,7 @@ from . import analytics, views
 from .adapters import InputError, parse_payload, timezone_of
 from .apple_export import import_history
 from .db import Store
-from .pullers import PullError, SafeOutboundClient, WebDAVPuller, https_endpoint
+from .pullers import PullError, WebDAVPuller, https_endpoint
 from .sync import sync_webdav
 
 WEBDAV_LABEL = "基础版（坚果云）"
@@ -132,7 +132,6 @@ class AppleHealthPlugin(PluginBase):
         self.pull_lock = asyncio.Lock()
         self.pull_reschedule = asyncio.Event()
         self.pull_task = None
-        self.pull_client = SafeOutboundClient()
         self.pull_state = {}
         self.webdav_position = ""
         self.pull_generation = 0
@@ -186,7 +185,7 @@ class AppleHealthPlugin(PluginBase):
     def make_puller(self):
         config = self.ctx.config
         return WebDAVPuller(
-            self.pull_client,
+            self.ctx.http,
             config["webdav_url"],
             config["webdav_username"],
             self.ctx.secrets["webdav_password"],

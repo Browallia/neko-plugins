@@ -2,13 +2,13 @@
   "schema_version": "1.0",
   "id": "neko-plugin-custom-providers",
   "name": "自定义模型与代理（Custom Providers）",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
   "author": {
     "name": "Neko contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.1.0",
+  "min_pa_version": "1.3.0",
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:CustomProvidersPlugin",
@@ -21,6 +21,8 @@
     "views"
   ],
   "permissions": [
+    "network:loopback",
+    "network:private",
     "runtime:provider",
     "runtime:codex_profile",
     "network:outbound:*",

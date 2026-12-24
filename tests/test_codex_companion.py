@@ -265,9 +265,9 @@ model_catalog_json = "models.json"
     "http://user@localhost", "http://[::1]:65536", "http://127.0.0.1:0", "file:///tmp/bridge",
 ])
 def test_bridge_rejects_non_loopback_before_network(home, monkeypatch, url):
-    import httpx
+    from types import SimpleNamespace
 
-    from backend.plugins.sdk import PluginContext
+    from neko_plugin_sdk import PluginContext, RuntimeExecutionPort
 
     monkeypatch.syspath_prepend(str(REPO))
     companion = importlib.import_module(f"plugins.{ID}.plugin").Companion
@@ -280,7 +280,8 @@ def test_bridge_rejects_non_loopback_before_network(home, monkeypatch, url):
     async def forbidden(*args, **kwargs):
         pytest.fail("invalid bridge URL reached network")
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    plugin.ctx.http = SimpleNamespace(get=forbidden)
+    plugin.ctx.runtime = RuntimeExecutionPort()
     assert not asyncio.run(plugin.sync_copilot_bridge()).ok
     assert not (home / "runtime/codex_provider.json").exists()
 

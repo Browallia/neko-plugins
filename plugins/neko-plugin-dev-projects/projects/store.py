@@ -11,8 +11,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from backend.runtime.runners import READ_ONLY_TASK_MODES
-from backend.safety.secret_detector import redact_secret_fields, redact_secrets
+from neko_plugin_sdk import READ_ONLY_TASK_MODES, redact_secret_fields, redact_secrets
 
 from . import git_workspace as git
 from . import host

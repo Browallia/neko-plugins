@@ -7,7 +7,7 @@ import tomllib
 
 import httpx
 import pytest
-from conftest import REPO, enable, new_host
+from conftest import REPO, enable, mock_outbound, new_host
 
 from backend.plugins.secrets import redact
 from backend.runtime.provider_registry import registry
@@ -62,14 +62,8 @@ def entry(protocol="openai-chat", **extra):
     )
 
 
-def mock_client(monkeypatch, handler):
-    client = httpx.AsyncClient
-
-    def make(**kwargs):
-        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
-        return client(transport=httpx.MockTransport(handler), **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", make)
+def mock_client(monkeypatch, plugin, handler):
+    mock_outbound(monkeypatch, plugin.ctx.http, handler, dns={"example.com": ["1.1.1.1"]})
 
 
 def test_discovery_and_credentials(root, monkeypatch):
@@ -92,7 +86,7 @@ def test_discovery_and_credentials(root, monkeypatch):
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, handler)
+            mock_client(monkeypatch, plugin, handler)
             name = "provider_my-gateway_api_key"
             ref = "provider_my-gateway_header"
             e = entry(
@@ -436,7 +430,7 @@ def test_defaults_apply_to_existing_entries_and_empty_refresh_preserves_catalog(
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, lambda _: httpx.Response(200, json={"data": data}))
+            mock_client(monkeypatch, plugin, lambda _: httpx.Response(200, json={"data": data}))
             await plugin._save(
                 [
                     entry(

@@ -1,18 +1,17 @@
-"""Outbound health transports with bounded responses and pinned HTTPS connections."""
+"""WebDAV sync over the host-managed public HTTPS transport."""
 
-import asyncio
 import base64
-import http.client
 import re
-import socket
-import time
 import xml.etree.ElementTree as ET
-from contextlib import suppress
 from dataclasses import dataclass
-from threading import Timer
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
-from backend.core.public_network import is_public_address
+from neko_plugin_sdk import (
+    PluginHttpError,
+    PluginHttpLimitError,
+    PluginHttpPermissionError,
+    PluginHttpPort,
+)
 
 MAX_PAYLOAD = 2 * 1024 * 1024
 DAV = "{DAV:}"
@@ -52,125 +51,6 @@ def https_endpoint(value):
         ) from None
 
 
-async def public_addresses(host, port):
-    try:
-        records = await asyncio.get_running_loop().getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )
-        addresses = list(dict.fromkeys(record[4][0] for record in records))
-        if addresses and all(
-            "%" not in address and is_public_address(address) for address in addresses
-        ):
-            return addresses
-    except (OSError, ValueError):
-        raise PullError("无法解析同步服务的域名") from None
-    raise PullError("同步服务必须解析为公网地址")
-
-
-class SafeOutboundClient:
-    async def request(self, method, url, *, headers=None, body=None, limit=MAX_PAYLOAD):
-        https_endpoint(url)
-        target = urlsplit(url)
-        host, port = target.hostname, target.port or 443
-        try:
-            async with asyncio.timeout(8):
-                deadline = time.monotonic() + 7
-                addresses = await public_addresses(host, port)
-                return await asyncio.to_thread(
-                    self.exchange,
-                    method,
-                    target,
-                    port,
-                    addresses,
-                    headers,
-                    body,
-                    limit,
-                    deadline,
-                )
-        except (OSError, http.client.HTTPException, ValueError, TimeoutError) as exc:
-            if isinstance(exc, PullError):
-                raise
-            raise PullError(
-                "无法直连同步服务，请检查 HTTPS 证书、公网出站和网络连通性"
-            ) from None
-
-    @staticmethod
-    def exchange(method, target, port, addresses, headers, body, limit, deadline):
-        def remaining_time():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            return remaining
-
-        def connect(_address, _timeout, source_address):
-            for address in addresses:
-                remaining = remaining_time()
-                try:
-                    sock = socket.create_connection(
-                        (address, port), min(2, remaining), source_address
-                    )
-                except OSError:
-                    continue
-                try:
-                    sock.settimeout(min(2, remaining_time()))
-                except OSError:
-                    sock.close()
-                    raise
-                return sock
-            raise OSError("connection unavailable")
-
-        connection = http.client.HTTPSConnection(
-            target.hostname, port, timeout=remaining_time()
-        )
-        # Retain the original origin for Host, TLS SNI and certificate validation.
-        connection._create_connection = connect
-        response = timer = None
-        try:
-            path = target.path or "/"
-            connection.connect()
-            # getresponse() can detach this socket for a Connection: close response.
-            sock = connection.sock
-
-            def stop_reading():
-                with suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-
-            # A single HTTP operation may perform several socket calls.
-            timer = Timer(remaining_time(), stop_reading)
-            timer.daemon = True
-            timer.start()
-            sock.settimeout(remaining_time())
-            connection.request(
-                method, path, body, {"Accept-Encoding": "identity", **(headers or {})}
-            )
-            sock.settimeout(remaining_time())
-            response = connection.getresponse()
-            remaining_time()
-            if 300 <= response.status < 400:
-                raise PullError("同步服务返回了重定向，请直接填写最终 HTTPS 地址")
-            if response.status >= 400 or limit == 0:
-                return response.status, response.headers, b""
-            length = response.getheader("Content-Length")
-            if length and (not length.isdecimal() or int(length) > limit):
-                raise PullError("同步响应超过大小限制")
-            data = bytearray()
-            while True:
-                sock.settimeout(remaining_time())
-                chunk = response.read1(min(65536, limit + 1 - len(data)))
-                remaining_time()
-                if not chunk:
-                    return response.status, response.headers, bytes(data)
-                data.extend(chunk)
-                if len(data) > limit:
-                    raise PullError("同步响应超过大小限制")
-        finally:
-            if timer is not None:
-                timer.cancel()
-            if response is not None:
-                response.close()
-            connection.close()
-
-
 def check_status(status, expected):
     if status in expected:
         return
@@ -201,8 +81,8 @@ def normalize_etag(value):
 
 
 class WebDAVPuller:
-    def __init__(self, client, base, username, password):
-        self.client = client
+    def __init__(self, http: PluginHttpPort, base, username, password):
+        self.http = http
         self.base = https_endpoint(base).rstrip("/") + "/"
         credential = base64.b64encode(f"{username}:{password}".encode()).decode()
         self.headers = {"Authorization": "Basic " + credential}
@@ -210,15 +90,32 @@ class WebDAVPuller:
     async def request(
         self, method, url, expected, *, headers=None, body=None, limit=MAX_PAYLOAD
     ):
-        status, response_headers, raw = await self.client.request(
-            method,
-            url,
-            headers={**self.headers, **(headers or {})},
-            body=body,
-            limit=limit,
-        )
-        check_status(status, expected)
-        return response_headers, raw
+        url = https_endpoint(url)
+        try:
+            # Read only approved response bodies. MKCOL/MOVE may return a body
+            # even on success; those calls deliberately ignore it.
+            async with self.http.stream(
+                method,
+                url,
+                headers={**self.headers, **(headers or {})},
+                content=body,
+                timeout=8,
+                connect_timeout=2,
+                max_response_bytes=MAX_PAYLOAD,
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise PullError("同步服务返回了重定向，请直接填写最终 HTTPS 地址")
+                check_status(response.status_code, expected)
+                raw = await response.aread(max_bytes=limit) if limit else b""
+                return response.headers, raw
+        except PluginHttpLimitError:
+            raise PullError("同步响应超过大小限制") from None
+        except PluginHttpPermissionError:
+            raise PullError("同步服务必须使用公网 HTTPS 地址") from None
+        except PluginHttpError:
+            raise PullError(
+                "无法直连同步服务，请检查 HTTPS 证书、公网出站和网络连通性"
+            ) from None
 
     async def list_files(self):
         _, raw = await self.request(

@@ -7,8 +7,7 @@ import time
 from collections import deque
 from dataclasses import asdict
 
-from backend.plugins.sdk import ActionResult, PluginBase
-from backend.plugins.secrets import redact
+from neko_plugin_sdk import ActionResult, PluginBase, RemoteEndpoint, redact
 
 from .drivers import TOKEN_FIELD, TunnelState, https_origin
 from .drivers.cloudflare import CloudflareDriver, clear_runtime
@@ -243,6 +242,12 @@ class TunnelPlugin(PluginBase):
             )
         return alerts
 
+    def get_remote_endpoints(self):
+        state = self.state
+        if state.phase != "running" or not state.public_url:
+            return ()
+        return (RemoteEndpoint(state.public_url, "远程 HTTPS 地址", state.ephemeral),)
+
     def get_status_panel(self):
         state = self.state
         label, tone = BADGES[state.phase]
@@ -277,6 +282,7 @@ class TunnelPlugin(PluginBase):
                 local_url = ""
             state = self.state
             checks = await run_checks(
+                self.ctx.http,
                 self.make_driver(self.ctx.config),
                 self.ctx.host_info,
                 local_url,

@@ -9,9 +9,7 @@ from uuid import uuid4
 from anyio import CancelScope
 from fastapi import HTTPException
 
-from backend.core import config
-from backend.runtime import codex_catalog, runners
-from backend.safety.secret_detector import redact_secrets
+from neko_plugin_sdk import redact_secrets
 
 from . import host, store
 from .models import Body, Name, Text
@@ -67,18 +65,19 @@ def _copilot_metadata(path_str: str) -> dict[str, dict]:
 
 
 def catalog():
-    routes = runners.available_routes().copy()
-    provider = config.codex_provider()
+    runtime = host.ctx.runtime
+    routes = runtime.available_routes().copy()
+    provider = runtime.codex_provider()
     copilot_meta: dict[str, dict] = {}
     if provider and provider["name"] == "codex-copilot" and "codex" in routes:
-        copilot = codex_catalog.provider_models(provider)
+        copilot = runtime.codex_provider_models(provider)
         routes["codex-copilot"] = list(copilot)
         copilot_meta = _copilot_metadata(provider["model_catalog_json"])
     else:
         provider = None
     # Native Codex is already advertised by app-server.
     routes.pop("codex", None)
-    efforts = codex_catalog.all_supported_efforts(routes)
+    efforts = runtime.supported_efforts(routes)
     if provider:
         efforts["codex-copilot"] = copilot
     models = [

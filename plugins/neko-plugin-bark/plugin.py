@@ -5,10 +5,15 @@ from dataclasses import replace
 from datetime import datetime
 from urllib.parse import urlsplit
 
-import httpx
-
-from backend.plugins.sdk import DeliveryResult, NotificationMessage, PluginBase
-from backend.plugins.secrets import redact
+from neko_plugin_sdk import (
+    DeliveryResult,
+    NotificationMessage,
+    PluginBase,
+    PluginHttpConnectError,
+    PluginHttpError,
+    PluginHttpTimeoutError,
+    redact,
+)
 
 LEVELS = {"info": "passive", "warning": "timeSensitive", "urgent": "timeSensitive"}
 
@@ -50,15 +55,6 @@ class BarkPlugin(PluginBase):
         if config["neko_web_base_url"]:
             validate_url(config["neko_web_base_url"])
 
-    async def on_load(self):
-        self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(8, connect=2), trust_env=False
-        )
-
-    async def on_unload(self):
-        if client := getattr(self, "client", None):
-            await client.aclose()
-
     async def send(self, message):
         cfg = self.ctx.config
         key = self.ctx.secrets.get("device_key")
@@ -95,10 +91,18 @@ class BarkPlugin(PluginBase):
                 )
             payload["url"] = url
         endpoint = cfg["server_url"].rstrip("/") + "/push"
+        loopback = urlsplit(endpoint).hostname in {"localhost", "127.0.0.1", "::1"}
         for delay in (0.25, 0.5, None):
             try:
-                async with asyncio.timeout(9):
-                    response = await self.client.post(endpoint, json=payload)
+                response = await self.ctx.http.post(
+                    endpoint,
+                    json=payload,
+                    timeout=8,
+                    connect_timeout=2,
+                    max_response_bytes=65536,
+                    allow_loopback=loopback,
+                    allow_private=not loopback,
+                )
                 response.raise_for_status()
                 data = response.json()
                 if isinstance(data, dict) and data.get("code") == 200:
@@ -106,12 +110,12 @@ class BarkPlugin(PluginBase):
                 return DeliveryResult(
                     False, self.channel_id, error="Bark 拒绝推送，请检查设备配置"
                 )
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except PluginHttpConnectError:
                 if delay is not None:
                     await asyncio.sleep(delay)
-            except (TimeoutError, httpx.TimeoutException):
+            except PluginHttpTimeoutError:
                 return DeliveryResult(False, self.channel_id, error="Bark 请求超时")
-            except (httpx.HTTPError, ValueError):
+            except (PluginHttpError, ValueError):
                 return DeliveryResult(
                     False, self.channel_id, error="Bark 请求失败，请检查服务地址"
                 )

@@ -7,8 +7,7 @@ import re
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from uuid import uuid4
 
-from backend.runtime.adapters import PendingMessage, TurnControl
-from backend.safety.secret_detector import redact_secrets
+from neko_plugin_sdk import PendingMessage, TurnControl, redact_secrets
 
 from . import activities, briefs, codex_sync, desktop_bridge, host, store
 from . import git_workspace as git

@@ -1,14 +1,11 @@
-import json
 import re
 from functools import lru_cache
 
-import httpx
 from pydantic_core import SchemaValidator, core_schema
 
-from backend.plugins.sdk import ModelDescriptor
-from backend.runtime.provider_security import catalog
+from neko_plugin_sdk import ModelDescriptor, read_provider_catalog
 
-from .auth import headers
+from .auth import headers, network_options
 
 
 @lru_cache(maxsize=128)
@@ -72,26 +69,19 @@ def descriptors(data, settings):
     return tuple(models.values())
 
 
-async def discover(entry, vault):
+async def discover(entry, vault, http):
     settings = entry["model_discovery"]
     if settings["mode"] == "models_endpoint":
-        async with httpx.AsyncClient(
-            timeout=5, trust_env=False, follow_redirects=False
-        ) as client:
-            async with client.stream(
-                "GET",
-                entry["base_url"] + settings.get("endpoint_path", "/models"),
-                headers=headers(entry, vault),
-            ) as response:
-                response.raise_for_status()
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(body) + len(chunk) > 2 * 1024 * 1024:
-                        raise ValueError("model catalog too large")
-                    body.extend(chunk)
-                data = json.loads(body)
+        response = await http.get(
+            entry["base_url"] + settings.get("endpoint_path", "/models"),
+            headers=headers(entry, vault),
+            timeout=5,
+            max_response_bytes=2 * 1024 * 1024,
+            **network_options(entry),
+        )
+        data = response.raise_for_status().json()
     elif settings["mode"] == "catalog_file":
-        data = catalog(settings["catalog_file"])
+        data = read_provider_catalog(settings["catalog_file"])
     else:
         data = settings["static_models"]
     return descriptors(data, settings)

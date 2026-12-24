@@ -4,10 +4,16 @@ import json
 import re
 from pathlib import Path
 
-from backend.plugins.sdk import BUILTIN_PROVIDER_IDS, PROVIDER_ID_RE
-from backend.plugins.secrets import redact
-from backend.runtime.codex_profiles import atomic_text
-from backend.runtime.provider_security import catalog, credential_env, endpoint, header
+from neko_plugin_sdk import (
+    BUILTIN_PROVIDER_IDS,
+    PROVIDER_ID_RE,
+    atomic_write_text,
+    read_credential_env,
+    read_provider_catalog,
+    redact,
+    validate_http_header,
+    validate_provider_endpoint,
+)
 
 from .discovery import descriptors, model_filter
 
@@ -47,7 +53,7 @@ def _validate(raw, config):
         or e["protocol"] not in PROTOCOLS
     ):
         raise ValueError("invalid provider ID or protocol")
-    e["base_url"] = endpoint(e["base_url"])
+    e["base_url"] = validate_provider_endpoint(e["base_url"])
     if e["base_url"].startswith("http:") and not config.get(
         "allow_loopback_http", True
     ):
@@ -71,14 +77,14 @@ def _validate(raw, config):
     )
     if auth["type"] not in ("none", "api_key", "custom_headers"):
         raise ValueError("invalid auth type")
-    header(
+    validate_http_header(
         auth.get("header_name", "Authorization"),
         auth.get("header_prefix", "") + "value",
     )
     if auth["type"] != "api_key" and (auth.get("secret_name") or auth.get("env_var")):
         raise ValueError("unexpected API credential reference")
     if auth.get("env_var"):
-        credential_env(auth["env_var"])
+        read_credential_env(auth["env_var"])
     names = [
         k.lower()
         for k in (*e.get("custom_headers", {}), *e.get("custom_header_secrets", {}))
@@ -95,9 +101,9 @@ def _validate(raw, config):
     if len(set(names)) != len(names):
         raise ValueError("duplicate header")
     for k, v in e.get("custom_headers", {}).items():
-        header(k, v, public=True)
+        validate_http_header(k, v, public=True)
     for k, v in e.get("custom_header_secrets", {}).items():
-        header(k, v)
+        validate_http_header(k, v)
     for ref in [auth.get("secret_name"), *e.get("custom_header_secrets", {}).values()]:
         if ref and not re.fullmatch(
             "provider_" + re.escape(pid) + r"_[A-Za-z0-9_-]{1,48}", ref
@@ -124,7 +130,7 @@ def _validate(raw, config):
     if ".." in d.get("endpoint_path", "").split("/"):
         raise ValueError("invalid discovery path")
     if d["mode"] == "catalog_file":
-        descriptors(catalog(d["catalog_file"]), d)
+        descriptors(read_provider_catalog(d["catalog_file"]), d)
     elif d["mode"] == "static_list":
         descriptors(d["static_models"], d)
     elif d["mode"] != "models_endpoint" or not re.fullmatch(
@@ -184,5 +190,5 @@ class Store:
     def save(self, entries):
         result = self.check(entries)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_text(self.path, json.dumps(list(result.values()), ensure_ascii=False))
+        atomic_write_text(self.path, json.dumps(list(result.values()), ensure_ascii=False))
         return result

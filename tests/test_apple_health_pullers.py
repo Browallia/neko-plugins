@@ -1,18 +1,13 @@
 import asyncio
 import importlib
 import json
-import socket
-import time
-from contextlib import suppress
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from http.client import HTTPException, HTTPMessage, HTTPResponse
-from threading import Event, Thread
-from types import SimpleNamespace
-from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
+import httpx
 import pytest
-from conftest import APPLE, enable, new_host
+from conftest import APPLE, enable, mock_outbound, new_host
 from test_apple_health import shortcut
 
 from backend.plugins.manager import PluginError
@@ -25,16 +20,23 @@ class MockOutbound:
     def __init__(self, handler):
         self.handler = handler
         self.calls = []
-        self.headers = HTTPMessage()
+        self.headers = httpx.Headers()
 
-    async def request(self, method, url, **kwargs):
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
         status, payload = self.handler(method, url, kwargs)
-        return (
-            status,
-            self.headers,
-            payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
-        )
+        content = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+        class Response:
+            status_code = status
+            headers = self.headers
+
+            async def aread(self, *, max_bytes):
+                assert len(content) <= max_bytes
+                return content
+
+        yield Response()
 
 
 def plugin_module(plugin, name):
@@ -87,7 +89,7 @@ def test_webdav_incremental_and_conditional_archive(root):
                 return move_status, {}
 
             client = MockOutbound(respond)
-            plugin.pull_client = client
+            plugin.ctx.http = client
             await host.configure(
                 APPLE,
                 {
@@ -140,11 +142,12 @@ def test_webdav_incremental_and_conditional_archive(root):
     asyncio.run(scenario())
 
 
-def test_outbound_pins_addresses_rejects_redirects_and_unsafe_dav(root, monkeypatch):
+def test_managed_outbound_rejects_mixed_dns_redirects_and_unsafe_dav(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
-            module = plugin_module(await enable(host, APPLE), "pullers")
+            plugin = await enable(host, APPLE)
+            module = plugin_module(plugin, "pullers")
             for bad in (
                 "http://dav.example",
                 "https://u:p@dav.example",
@@ -155,43 +158,22 @@ def test_outbound_pins_addresses_rejects_redirects_and_unsafe_dav(root, monkeypa
                 with pytest.raises(module.PullError):
                     module.https_endpoint(bad)
 
-            async def resolve(*args, **kwargs):
-                return [(0, 0, 0, "", (ip, 443)) for ip in addresses]
+            def redirect(request):
+                requests.append(request)
+                return httpx.Response(302, headers={"Location": "https://other.example"})
 
             addresses = ["1.1.1.1", "169.254.169.254"]
-            monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
-            client = module.SafeOutboundClient()
-            with pytest.raises(module.PullError, match="公网地址"):
-                await client.request("GET", WEBDAV)
+            requests = []
+            mock_outbound(monkeypatch, plugin.ctx.http, redirect, dns={"dav.example": addresses})
+            puller = module.WebDAVPuller(plugin.ctx.http, WEBDAV, "user", PASSWORD)
+            with pytest.raises(module.PullError, match="公网 HTTPS"):
+                await puller.list_files()
+            assert not requests
 
             addresses.pop()
-            connections = []
-
-            def connect(address, timeout, source):
-                connections.append(address)
-                return SimpleNamespace(settimeout=lambda _: None)
-
-            class HTTPSConnection:
-                def __init__(self, host, port, timeout):
-                    assert host == "dav.example" and port == 443
-
-                def connect(self):
-                    self.sock = self._create_connection(("dav.example", 443), 2, None)
-
-                def request(self, method, path, body, headers):
-                    pass
-
-                def getresponse(self):
-                    return SimpleNamespace(status=302, close=lambda: None)
-
-                def close(self):
-                    pass
-
-            monkeypatch.setattr(socket, "create_connection", connect)
-            monkeypatch.setattr(module.http.client, "HTTPSConnection", HTTPSConnection)
             with pytest.raises(module.PullError, match="重定向"):
-                await client.request("GET", WEBDAV)
-            assert connections == [("1.1.1.1", 443)]
+                await puller.list_files()
+            assert [str(request.url) for request in requests] == [WEBDAV]
 
             for raw in (
                 b'<!DOCTYPE x [<!ENTITY e "data">]><x>&e;</x>',
@@ -219,11 +201,13 @@ def test_scheduler_single_flight_and_switch_to_manual(root):
             entered = asyncio.Event()
 
             class BlockingOutbound:
-                async def request(self, *_args, **_kwargs):
+                @asynccontextmanager
+                async def stream(self, *_args, **_kwargs):
                     entered.set()
                     await asyncio.Future()
+                    yield
 
-            plugin.pull_client = BlockingOutbound()
+            plugin.ctx.http = BlockingOutbound()
             await host.configure(
                 APPLE,
                 {
@@ -267,12 +251,12 @@ def test_webdav_etag_case_quotes_and_weak_archive(root):
                 assert method == "GET"
                 assert url == WEBDAV + "a.json"
                 reads.append(request["headers"].get("If-Match"))
-                client.headers = HTTPMessage()
+                client.headers = httpx.Headers()
                 client.headers["eTAG"] = actual
                 return 200, shortcut()
 
             client = MockOutbound(respond)
-            plugin.pull_client = client
+            plugin.ctx.http = client
             await host.configure(
                 APPLE,
                 {
@@ -327,135 +311,34 @@ def test_webdav_etag_case_quotes_and_weak_archive(root):
     asyncio.run(scenario())
 
 
-def test_outbound_timeouts_shrink_even_when_response_detaches_socket(root, monkeypatch):
+@pytest.mark.parametrize("content_length", [True, False])
+def test_webdav_managed_response_limit(root, monkeypatch, content_length):
     async def scenario():
         host = await new_host(root)
         try:
-            module = plugin_module(await enable(host, APPLE), "pullers")
-            clock = [0]
-            timeouts = []
-            closed = []
+            plugin = await enable(host, APPLE)
+            module = plugin_module(plugin, "pullers")
+            closed = asyncio.Event()
 
-            class Reply:
-                status = 200
-                headers = {}
-                getheader = headers.get
+            class Oversized(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    assert not content_length, "oversized Content-Length must fail before reading"
+                    yield b"x" * module.MAX_PAYLOAD
+                    yield b"x"
 
-                def read1(self, limit):
-                    clock[0] += 1
-                    return b"x" if clock[0] == 4 else b""
+                async def aclose(self):
+                    closed.set()
 
-                def close(self):
-                    closed.append("response")
-
-            class Connection:
-                def __init__(self, *args, **kwargs):
-                    self.sock = None
-
-                def connect(self):
-                    self.sock = SimpleNamespace(settimeout=timeouts.append)
-
-                def request(self, *args):
-                    clock[0] = 1
-
-                def getresponse(self):
-                    self.sock = None
-                    clock[0] = 3
-                    return Reply()
-
-                def close(self):
-                    closed.append("connection")
-
-            monkeypatch.setattr(
-                module, "time", SimpleNamespace(monotonic=lambda: clock[0])
+            headers = {"Content-Length": str(module.MAX_PAYLOAD + 1)} if content_length else {}
+            mock_outbound(
+                monkeypatch, plugin.ctx.http,
+                lambda _: httpx.Response(207, headers=headers, stream=Oversized()),
+                dns={"dav.example": ["1.1.1.1"]},
             )
-            monkeypatch.setattr(module.http.client, "HTTPSConnection", Connection)
-            exchange = module.SafeOutboundClient.exchange
-            args = ("GET", urlsplit(WEBDAV), 443, [], None, None, 100)
-            assert exchange(*args, 7) == (200, {}, b"x")
-            assert timeouts == [7, 6, 4, 3]
-            assert closed == ["response", "connection"]
-            clock[0] = 0
-            with pytest.raises(TimeoutError):
-                exchange(*args, 4)
-            assert timeouts[-3:] == [4, 3, 1]
-        finally:
-            await host.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("slow_part", ["headers", "chunk"])
-def test_outbound_deadline_interrupts_socket_reads(root, monkeypatch, slow_part):
-    async def scenario():
-        host = await new_host(root)
-        try:
-            module = plugin_module(await enable(host, APPLE), "pullers")
-            client, server = socket.socketpair()
-            with client, server:
-                stop = Event()
-                started = Event()
-
-                def trickle():
-                    with suppress(OSError):
-                        for byte in wire:
-                            server.sendall(bytes([byte]))
-                            if stop.wait(0.03):
-                                break
-
-                class Connection:
-                    def __init__(self, *args, **kwargs):
-                        self.sock = client
-
-                    def connect(self):
-                        pass
-
-                    def request(self, *args):
-                        if slow_part == "chunk":
-                            server.sendall(
-                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                            )
-                        started.set()
-
-                    def getresponse(self):
-                        response = HTTPResponse(client)
-                        try:
-                            response.begin()
-                        except Exception:
-                            response.close()
-                            raise
-                        return response
-
-                    def close(self):
-                        pass
-
-                wire = (
-                    b"HTTP/1.1 200 OK\r\nX-Slow: " + b"x" * 100 + b"\r\n\r\n"
-                    if slow_part == "headers"
-                    else b"1;" + b"x" * 100 + b"\r\na\r\n0\r\n\r\n"
-                )
-                monkeypatch.setattr(module.http.client, "HTTPSConnection", Connection)
-                writer = Thread(
-                    target=lambda: started.wait(1) and trickle(), daemon=True
-                )
-                writer.start()
-                try:
-                    start = time.monotonic()
-                    with pytest.raises((OSError, HTTPException)):
-                        module.SafeOutboundClient.exchange(
-                            "GET",
-                            urlsplit(WEBDAV),
-                            443,
-                            [],
-                            None,
-                            None,
-                            100,
-                            start + 0.3,
-                        )
-                    assert time.monotonic() - start < 1.5
-                finally:
-                    stop.set()
-                    writer.join()
+            puller = module.WebDAVPuller(plugin.ctx.http, WEBDAV, "user", PASSWORD)
+            with pytest.raises(module.PullError, match="超过大小限制"):
+                await puller.list_files()
+            assert closed.is_set()
         finally:
             await host.close()
 
@@ -531,7 +414,7 @@ def test_unrecognized_runtime_mode_uses_webdav(root):
             )
             plugin.ctx.config = dict(plugin.ctx.config) | {"sync_mode": "legacy"}
             client = MockOutbound(lambda *_: (207, listing()))
-            plugin.pull_client = client
+            plugin.ctx.http = client
             assert plugin.sync_mode == "webdav"
             assert (await host.action(APPLE, "test_pull_connection"))["ok"]
             assert [(method, url) for method, url, _ in client.calls] == [

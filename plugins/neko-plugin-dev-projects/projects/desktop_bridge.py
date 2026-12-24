@@ -6,11 +6,15 @@ import math
 from pathlib import Path
 from urllib.parse import quote
 
-import httpx
+from neko_plugin_sdk import (
+    PluginHttpConnectError,
+    PluginHttpError,
+    PluginHttpResponse,
+    RunnerResult,
+    redact_secrets,
+)
 
-from backend.core import config
-from backend.runtime.runners import RunnerResult
-from backend.safety.secret_detector import redact_secrets
+from . import host
 
 _ACTIVE_STATES = frozenset({"running", "active", "inProgress", "waitingOnApproval", "waitingOnUserInput"})
 _INTERACTIVE_WAIT_STATES = frozenset({"waitingOnApproval", "waitingOnUserInput"})
@@ -23,7 +27,7 @@ _FAILURE_STATES = frozenset({"failed", "error", "cancelled", "canceled", "interr
 _DONE_STATES = frozenset({"idle", "completed", "done"})
 
 
-def _extract_error_reason(resp: httpx.Response) -> str:
+def _extract_error_reason(resp: PluginHttpResponse) -> str:
     try:
         payload = resp.json()
     except ValueError:
@@ -115,7 +119,7 @@ async def send_anchor_turn(
     Return None for an unavailable endpoint or denied/missing feed before sending.
     The caller can then resume the local CLI session (`require_session=True`).
     """
-    configured = float(config.SUBTASK_TIMEOUT)
+    configured = float(host.ctx.runtime.subtask_timeout)
     budget = (
         min(configured, _MAX_BRIDGE_TIMEOUT_SEC)
         if math.isfinite(configured) and configured > 0
@@ -126,8 +130,8 @@ async def send_anchor_turn(
     turn = asyncio.create_task(_send_anchor_turn(project, row, cancel_event, on_delta, on_step))
     cancelled = asyncio.create_task(cancel_event.wait())
     try:
-        # HTTPX timeouts are per I/O operation. Bound the entire turn (including
-        # a hung response or callback) independently of HTTP progress.
+        # Bound the complete turn, including polling and callbacks, independently
+        # of the managed deadline for each HTTP request.
         async with asyncio.timeout(budget):
             await asyncio.wait((turn, cancelled), return_when=asyncio.FIRST_COMPLETED)
             if cancelled.done():
@@ -155,196 +159,202 @@ async def _send_anchor_turn(project, row, cancel_event, on_delta, on_step):
         else row["text"]
     )
 
-    timeout = httpx.Timeout(12.0, connect=1.5)
+    http = host.ctx.http
+    options = dict(
+        timeout=12,
+        connect_timeout=1.5,
+        max_response_bytes=4 * 1024 * 1024,
+        allow_loopback=True,
+    )
     auth_headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-        try:
-            pre = await client.get(feed_url, headers=auth_headers)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            return None
-        except httpx.HTTPError as exc:
-            return RunnerResult(text=None, error=f"读取桌面主会话状态失败（{type(exc).__name__}）")
+    try:
+        pre = await http.get(feed_url, headers=auth_headers, **options)
+    except PluginHttpConnectError:
+        return None
+    except PluginHttpError as exc:
+        return RunnerResult(text=None, error=f"读取桌面主会话状态失败（{type(exc).__name__}）")
 
-        if pre.status_code in (401, 403, 404):
-            return None
-        if pre.status_code == 410:
-            return RunnerResult(text=None, error="桌面主会话已删除，无法继续发送。")
-        if not pre.is_success:
-            return RunnerResult(text=None, error=f"读取桌面主会话状态失败（HTTP {pre.status_code}）")
+    if pre.status_code in (401, 403, 404):
+        return None
+    if pre.status_code == 410:
+        return RunnerResult(text=None, error="桌面主会话已删除，无法继续发送。")
+    if not pre.is_success:
+        return RunnerResult(text=None, error=f"读取桌面主会话状态失败（HTTP {pre.status_code}）")
+    try:
+        baseline = pre.json()
+        messages = baseline.get("messages") if isinstance(baseline, dict) else None
+        if not isinstance(messages, list):
+            raise ValueError
+    except ValueError:
+        return RunnerResult(text=None, error="桌面主会话状态无效。")
+    if baseline.get("threadId") != project.get("anchor_thread_id"):
+        return RunnerResult(text=None, error="桌面主会话线程不匹配，未发送。")
+
+    loop = asyncio.get_running_loop()
+    baseline_status = str(baseline.get("status") or "")
+    if baseline_status in _INTERACTIVE_WAIT_STATES:
+        return RunnerResult(
+            text=None,
+            error="桌面主会话正在等待审批或交互确认，请先在桌面原会话处理后再发送。",
+        )
+    if baseline_status in _ACTIVE_STATES:
+        wait_deadline = loop.time() + _BUSY_WAIT_TIMEOUT_SEC
+        while baseline_status in _ACTIVE_STATES and loop.time() < wait_deadline:
+            if cancel_event.is_set():
+                return RunnerResult(text=None, error="已取消发送。")
+            await asyncio.sleep(_BUSY_POLL_INTERVAL_SEC)
+            try:
+                recheck = await http.get(feed_url, headers=auth_headers, **options)
+                if not recheck.is_success:
+                    break
+                candidate = recheck.json()
+                cand_msgs = candidate.get("messages") if isinstance(candidate, dict) else None
+                if not isinstance(cand_msgs, list):
+                    break
+            except (PluginHttpError, ValueError):
+                break
+            if candidate.get("threadId") != project.get("anchor_thread_id"):
+                return RunnerResult(text=None, error="桌面主会话线程不匹配，未发送。")
+            baseline = candidate
+            messages = cand_msgs
+            baseline_status = str(baseline.get("status") or "")
+            if baseline_status in _INTERACTIVE_WAIT_STATES:
+                return RunnerResult(
+                    text=None,
+                    error="桌面主会话正在等待审批或交互确认，请先在桌面原会话处理后再发送。",
+                )
+        if baseline_status in _ACTIVE_STATES:
+            return RunnerResult(
+                text=None,
+                error="桌面主会话正在运行中，请稍候空闲再发送。",
+            )
+
+    strict_turn_ids = baseline.get("messageTurnIds") is True
+    baseline_ids = {
+        item["id"] for item in messages
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+
+    if cancel_event.is_set():
+        return RunnerResult(text=None, error="已取消发送。")
+    try:
+        resp = await http.post(
+            send_url,
+            headers={**auth_headers, "X-Neko-Bridge": "desktop-anchor"},
+            json={"text": user_text, "requestId": row["request_id"]},
+            **options,
+        )
+    except PluginHttpError as exc:
+        return RunnerResult(text=None, error=f"发送结果未知（{type(exc).__name__}），请核实后再操作。")
+
+    if not resp.is_success:
+        reason = _extract_error_reason(resp)
+        suffix = f"：{reason}" if reason else ""
+        if resp.status_code == 409:
+            return RunnerResult(
+                text=None,
+                error=f"桌面主会话暂不可投递（HTTP 409）{suffix}",
+            )
+        return RunnerResult(
+            text=None,
+            error=f"桌面主会话投递失败（HTTP {resp.status_code}）{suffix}",
+        )
+
+    try:
+        receipt = resp.json()
+    except ValueError:
+        receipt = {}
+    receipt_req_id = receipt.get("requestId") if isinstance(receipt, dict) else None
+    req_id_ok = (
+        receipt_req_id == row["request_id"]
+        if (strict_turn_ids or "requestId" in (receipt if isinstance(receipt, dict) else {}))
+        else True
+    )
+    if (not isinstance(receipt, dict) or receipt.get("sent") is not True
+        or receipt.get("threadId") != project.get("anchor_thread_id")
+        or not req_id_ok
+        or not isinstance(receipt.get("turnId"), str) or not receipt["turnId"]):
+        return RunnerResult(text=None, error="桌面主会话回执不匹配，投递状态未知，请核实后再操作。")
+
+    feed_has_turn_ids = strict_turn_ids
+    streamed = ""
+    latest_text = ""
+    idle_polls = 0
+    saw_running = False
+    saw_scoped_message = False
+    seen_step_states: dict[str, tuple[str, str]] = {}
+    while True:
+        await asyncio.sleep(_POLL_INTERVAL_SEC)
         try:
-            baseline = pre.json()
-            messages = baseline.get("messages") if isinstance(baseline, dict) else None
+            poll = await http.get(feed_url, headers=auth_headers, **options)
+            if not poll.is_success:
+                return RunnerResult(text=None, error=f"读取桌面回复失败（HTTP {poll.status_code}）")
+            feed = poll.json()
+            messages = feed.get("messages") if isinstance(feed, dict) else None
             if not isinstance(messages, list):
                 raise ValueError
+        except PluginHttpError as exc:
+            return RunnerResult(text=None, error=f"读取桌面回复失败（{type(exc).__name__}）")
         except ValueError:
-            return RunnerResult(text=None, error="桌面主会话状态无效。")
-        if baseline.get("threadId") != project.get("anchor_thread_id"):
-            return RunnerResult(text=None, error="桌面主会话线程不匹配，未发送。")
+            return RunnerResult(text=None, error="桌面回复格式无效，请在桌面窗口核实进展。")
 
-        loop = asyncio.get_running_loop()
-        baseline_status = str(baseline.get("status") or "")
-        if baseline_status in _INTERACTIVE_WAIT_STATES:
-            return RunnerResult(
-                text=None,
-                error="桌面主会话正在等待审批或交互确认，请先在桌面原会话处理后再发送。",
-            )
-        if baseline_status in _ACTIVE_STATES:
-            wait_deadline = loop.time() + _BUSY_WAIT_TIMEOUT_SEC
-            while baseline_status in _ACTIVE_STATES and loop.time() < wait_deadline:
-                if cancel_event.is_set():
-                    return RunnerResult(text=None, error="已取消发送。")
-                await asyncio.sleep(_BUSY_POLL_INTERVAL_SEC)
-                try:
-                    recheck = await client.get(feed_url, headers=auth_headers)
-                    if not recheck.is_success:
-                        break
-                    candidate = recheck.json()
-                    cand_msgs = candidate.get("messages") if isinstance(candidate, dict) else None
-                    if not isinstance(cand_msgs, list):
-                        break
-                except (httpx.HTTPError, ValueError):
-                    break
-                if candidate.get("threadId") != project.get("anchor_thread_id"):
-                    return RunnerResult(text=None, error="桌面主会话线程不匹配，未发送。")
-                baseline = candidate
-                messages = cand_msgs
-                baseline_status = str(baseline.get("status") or "")
-                if baseline_status in _INTERACTIVE_WAIT_STATES:
-                    return RunnerResult(
-                        text=None,
-                        error="桌面主会话正在等待审批或交互确认，请先在桌面原会话处理后再发送。",
-                    )
-            if baseline_status in _ACTIVE_STATES:
-                return RunnerResult(
-                    text=None,
-                    error="桌面主会话正在运行中，请稍候空闲再发送。",
-                )
+        messages = [m for m in messages if isinstance(m, dict)]
+        if feed.get("threadId") != project.get("anchor_thread_id"):
+            return RunnerResult(text=None, error="桌面主会话线程已变化，无法确认回复。")
+        status = str(feed.get("status") or "")
+        if status in _INTERACTIVE_WAIT_STATES:
+            return RunnerResult(text=None, error="消息已发送，请在桌面原会话处理审批或交互确认。")
+        if status in _FAILURE_STATES:
+            return RunnerResult(text=None, error="桌面主会话异常结束，请在桌面窗口核实进展。")
+        if status in _ACTIVE_STATES:
+            saw_running = True
 
-        strict_turn_ids = baseline.get("messageTurnIds") is True
-        baseline_ids = {
-            item["id"] for item in messages
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        }
-
-        if cancel_event.is_set():
-            return RunnerResult(text=None, error="已取消发送。")
-        try:
-            resp = await client.post(
-                send_url,
-                headers={**auth_headers, "X-Neko-Bridge": "desktop-anchor"},
-                json={"text": user_text, "requestId": row["request_id"]},
-            )
-        except httpx.HTTPError as exc:
-            return RunnerResult(text=None, error=f"发送结果未知（{type(exc).__name__}），请核实后再操作。")
-
-        if not resp.is_success:
-            reason = _extract_error_reason(resp)
-            suffix = f"：{reason}" if reason else ""
-            if resp.status_code == 409:
-                return RunnerResult(
-                    text=None,
-                    error=f"桌面主会话暂不可投递（HTTP 409）{suffix}",
-                )
-            return RunnerResult(
-                text=None,
-                error=f"桌面主会话投递失败（HTTP {resp.status_code}）{suffix}",
-            )
-
-        try:
-            receipt = resp.json()
-        except ValueError:
-            receipt = {}
-        receipt_req_id = receipt.get("requestId") if isinstance(receipt, dict) else None
-        req_id_ok = (
-            receipt_req_id == row["request_id"]
-            if (strict_turn_ids or "requestId" in (receipt if isinstance(receipt, dict) else {}))
-            else True
+        new_msgs = [m for m in messages if m.get("id") not in baseline_ids]
+        has_turn_ids = feed.get("messageTurnIds") is True or any(
+            isinstance(m.get("turnId"), str) and m.get("turnId") for m in new_msgs
         )
-        if (not isinstance(receipt, dict) or receipt.get("sent") is not True
-            or receipt.get("threadId") != project.get("anchor_thread_id")
-            or not req_id_ok
-            or not isinstance(receipt.get("turnId"), str) or not receipt["turnId"]):
-            return RunnerResult(text=None, error="桌面主会话回执不匹配，投递状态未知，请核实后再操作。")
+        if has_turn_ids and not feed_has_turn_ids:
+            # Discard unscoped evidence once this peer starts reporting IDs.
+            feed_has_turn_ids = True
+            latest_text = ""
+            saw_scoped_message = False
+            idle_polls = 0
+        scoped_msgs = (
+            [m for m in new_msgs if m.get("turnId") == receipt["turnId"]]
+            if feed_has_turn_ids
+            else new_msgs
+        )
+        saw_scoped_message |= bool(scoped_msgs)
+        assistant_candidates = [m for m in scoped_msgs if m.get("role") == "assistant"]
+        if assistant_candidates:
+            current = assistant_candidates[-1]
+            activities = current.get("activities")
+            for raw_act in activities if isinstance(activities, list) else []:
+                mapped = _map_activity(raw_act)
+                if mapped:
+                    sig = (mapped["status"], mapped["summary"])
+                    if seen_step_states.get(mapped["id"]) != sig:
+                        seen_step_states[mapped["id"]] = sig
+                        if on_step is not None:
+                            await on_step(mapped)
+            candidate_text = str(current.get("text") or "")
+            phase = current.get("phase")
+            if candidate_text and phase in (None, "final_answer", "final"):
+                latest_text = candidate_text
+                if candidate_text.startswith(streamed):
+                    diff = candidate_text[len(streamed) :]
+                    if diff:
+                        streamed = candidate_text
+                        if on_delta is not None:
+                            await on_delta(diff)
 
-        feed_has_turn_ids = strict_turn_ids
-        streamed = ""
-        latest_text = ""
-        idle_polls = 0
-        saw_running = False
-        saw_scoped_message = False
-        seen_step_states: dict[str, tuple[str, str]] = {}
-        while True:
-            await asyncio.sleep(_POLL_INTERVAL_SEC)
-            try:
-                poll = await client.get(feed_url, headers=auth_headers)
-                if not poll.is_success:
-                    return RunnerResult(text=None, error=f"读取桌面回复失败（HTTP {poll.status_code}）")
-                feed = poll.json()
-                messages = feed.get("messages") if isinstance(feed, dict) else None
-                if not isinstance(messages, list):
-                    raise ValueError
-            except httpx.HTTPError as exc:
-                return RunnerResult(text=None, error=f"读取桌面回复失败（{type(exc).__name__}）")
-            except ValueError:
-                return RunnerResult(text=None, error="桌面回复格式无效，请在桌面窗口核实进展。")
-
-            messages = [m for m in messages if isinstance(m, dict)]
-            if feed.get("threadId") != project.get("anchor_thread_id"):
-                return RunnerResult(text=None, error="桌面主会话线程已变化，无法确认回复。")
-            status = str(feed.get("status") or "")
-            if status in _INTERACTIVE_WAIT_STATES:
-                return RunnerResult(text=None, error="消息已发送，请在桌面原会话处理审批或交互确认。")
-            if status in _FAILURE_STATES:
-                return RunnerResult(text=None, error="桌面主会话异常结束，请在桌面窗口核实进展。")
-            if status in _ACTIVE_STATES:
-                saw_running = True
-
-            new_msgs = [m for m in messages if m.get("id") not in baseline_ids]
-            has_turn_ids = feed.get("messageTurnIds") is True or any(
-                isinstance(m.get("turnId"), str) and m.get("turnId") for m in new_msgs
-            )
-            if has_turn_ids and not feed_has_turn_ids:
-                # Discard unscoped evidence once this peer starts reporting IDs.
-                feed_has_turn_ids = True
-                latest_text = ""
-                saw_scoped_message = False
-                idle_polls = 0
-            scoped_msgs = (
-                [m for m in new_msgs if m.get("turnId") == receipt["turnId"]]
-                if feed_has_turn_ids
-                else new_msgs
-            )
-            saw_scoped_message |= bool(scoped_msgs)
-            assistant_candidates = [m for m in scoped_msgs if m.get("role") == "assistant"]
-            if assistant_candidates:
-                current = assistant_candidates[-1]
-                activities = current.get("activities")
-                for raw_act in activities if isinstance(activities, list) else []:
-                    mapped = _map_activity(raw_act)
-                    if mapped:
-                        sig = (mapped["status"], mapped["summary"])
-                        if seen_step_states.get(mapped["id"]) != sig:
-                            seen_step_states[mapped["id"]] = sig
-                            if on_step is not None:
-                                await on_step(mapped)
-                candidate_text = str(current.get("text") or "")
-                phase = current.get("phase")
-                if candidate_text and phase in (None, "final_answer", "final"):
-                    latest_text = candidate_text
-                    if candidate_text.startswith(streamed):
-                        diff = candidate_text[len(streamed) :]
-                        if diff:
-                            streamed = candidate_text
-                            if on_delta is not None:
-                                await on_delta(diff)
-
-            # With turn IDs, require evidence for this receipt before treating
-            # idle as completion. Legacy feeds can only use observed activity.
-            observed = saw_scoped_message or (not feed_has_turn_ids and saw_running)
-            if status in _DONE_STATES and latest_text:
-                return RunnerResult(text=latest_text, meta={"thread_id": project["anchor_thread_id"]})
-            # A fast turn can finish between polls; give its final answer a
-            # short grace period to appear after the feed first reports idle.
-            idle_polls = idle_polls + 1 if observed and status in _DONE_STATES else 0
-            if idle_polls >= 3:
-                return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")
+        # With turn IDs, require evidence for this receipt before treating
+        # idle as completion. Legacy feeds can only use observed activity.
+        observed = saw_scoped_message or (not feed_has_turn_ids and saw_running)
+        if status in _DONE_STATES and latest_text:
+            return RunnerResult(text=latest_text, meta={"thread_id": project["anchor_thread_id"]})
+        # A fast turn can finish between polls; give its final answer a
+        # short grace period to appear after the feed first reports idle.
+        idle_polls = idle_polls + 1 if observed and status in _DONE_STATES else 0
+        if idle_polls >= 3:
+            return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")

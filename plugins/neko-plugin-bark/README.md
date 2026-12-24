@@ -1,5 +1,7 @@
 # Bark iOS 推送
 
+当前版本需要 Neko PA 1.3.0 或更新版本。
+
 1. 在 iPhone 安装 Bark、允许系统通知，并从 Bark 首页复制 Device Key。
 2. 在 Neko 的左侧导航「插件」页选择 Bark，保存 Device Key 并启用插件。可使用默认的 `https://api.day.app` 或自建 HTTPS Bark 服务。本机回环服务也支持 HTTP。
 3. 点击「发送测试推送」，确认 Bark 接收请求且 iPhone 收到系统通知。

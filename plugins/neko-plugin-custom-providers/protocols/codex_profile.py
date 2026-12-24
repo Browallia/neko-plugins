@@ -1,4 +1,4 @@
-from backend.plugins.sdk import CodexProfileSpec
+from neko_plugin_sdk import CodexProfileSpec
 
 
 def profile(entry, models):

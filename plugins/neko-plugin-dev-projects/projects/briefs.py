@@ -3,7 +3,7 @@
 import json
 import re
 
-from backend.runtime import closeout
+from neko_plugin_sdk import extract_closeout
 
 from . import store
 
@@ -161,7 +161,7 @@ def _deliverable(line):
 
 
 def parse_receipt(text):
-    native, visible = closeout.extract_closeout(text)
+    native, visible = extract_closeout(text)
     native = native or {}
     sections = {"verification": [], "unrequested_additions": [], "deliverables": []}
     current = None

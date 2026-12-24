@@ -140,7 +140,7 @@ def test_tool_rounds(root, monkeypatch, protocol):
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, handler)
+            mock_client(monkeypatch, plugin, handler)
             ref = "provider_my-gateway_api_key"
             await plugin.ctx.secret_vault.set(ref, credential)
             await plugin._save(
@@ -227,7 +227,7 @@ def test_sanitized_errors(root, monkeypatch, status):
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, lambda req: httpx.Response(status, text=secret))
+            mock_client(monkeypatch, plugin, lambda req: httpx.Response(status, text=secret))
             await plugin._save([entry()])
             with pytest.raises(RuntimeFailure, match=str(status)) as caught:
                 async for _ in registry.get("my-gateway").adapter.stream(
@@ -257,7 +257,7 @@ def test_stalled_stream_cancels_and_closes_transport(root, monkeypatch):
 
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, lambda req: httpx.Response(200, stream=Stalled()))
+            mock_client(monkeypatch, plugin, lambda req: httpx.Response(200, stream=Stalled()))
             await plugin._save([entry()])
             cancel = asyncio.Event()
             stream = registry.get("my-gateway").adapter.stream(
@@ -268,6 +268,45 @@ def test_stalled_stream_cancels_and_closes_transport(root, monkeypatch):
             cancel.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(read, 1)
+            await stream.aclose()
+            assert closed.is_set()
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["deadline", "close", "cancel"])
+def test_stream_can_resume_in_another_task_and_closes_after_first_frame(root, monkeypatch, finish):
+    async def run():
+        manager = await new_host(root)
+        closed = asyncio.Event()
+
+        class StalledAfterFrame(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\r\n\r\n'
+                await asyncio.Future()
+
+            async def aclose(self):
+                closed.set()
+
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(monkeypatch, plugin, lambda _: httpx.Response(200, stream=StalledAfterFrame()))
+            await plugin._save([entry(timeout_sec=1)])
+            cancel = asyncio.Event()
+            stream = registry.get("my-gateway").adapter.stream(RuntimeTurn([], model="sample"), cancel)
+            first = await asyncio.wait_for(anext(stream), 1)
+            assert first.kind == "delta" and first.value == "hello"
+            if finish == "deadline":
+                with pytest.raises(RuntimeFailure, match="上游连接或响应无效"):
+                    await asyncio.wait_for(anext(stream), 2)
+            elif finish == "cancel":
+                cancel.set()
+                # Cancel the transport even before the consumer asks for another event.
+                await asyncio.wait_for(closed.wait(), 1)
+                with pytest.raises(asyncio.CancelledError):
+                    await anext(stream)
             await stream.aclose()
             assert closed.is_set()
         finally:
@@ -366,7 +405,7 @@ def test_nullable_compatibility_frames(root, monkeypatch, protocol):
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, handler)
+            mock_client(monkeypatch, plugin, handler)
             await plugin._save([entry(protocol)])
             turn = RuntimeTurn([{"role": "user", "content": "test"}])
             result = {
@@ -423,7 +462,7 @@ def test_nonstream_history_and_tool_results(root, monkeypatch, protocol):
         manager = await new_host(root)
         try:
             plugin = await enable(manager, PLUGIN)
-            mock_client(monkeypatch, handler)
+            mock_client(monkeypatch, plugin, handler)
             await plugin._save([entry(protocol)])
             history = [
                 {"role": "user", "content": "test"},
@@ -460,6 +499,7 @@ def test_failed_response_reports_generation_failure(root, monkeypatch):
             plugin = await enable(manager, PLUGIN)
             mock_client(
                 monkeypatch,
+                plugin,
                 lambda _: httpx.Response(
                     200, text='data: {"type":"response.failed"}\n\n'
                 ),

@@ -66,7 +66,7 @@ class CloudflareDriver(SupervisedDriver):
 
     async def run_once(self, local_url, config, count):
         if not self.ctx.services or not self.ctx.data_dir:
-            raise PermanentError("需要 Neko PA 0.6.0 服务监督器")
+            raise PermanentError("需要 Neko PA 服务监督器")
         self.ctx.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         runtime = self.ctx.data_dir / "runtime"
         runtime.mkdir(mode=0o700, exist_ok=True)

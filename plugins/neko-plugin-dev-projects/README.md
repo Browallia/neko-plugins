@@ -1,6 +1,6 @@
 # 研发项目与桌面伴侣
 
-本插件适用于 **Neko 1.2.0+**，通过宿主的工作台、插件 API、attention 和运行时接口提供项目管理与桌面会话联动。
+本插件适用于 **Neko 1.3.0+**，通过宿主的工作台、插件 API、attention 和运行时接口提供项目管理与桌面会话联动。
 
 插件不启动桌面应用、Copilot 服务或常驻 Node 进程。如需 Copilot 模型，请先启动并登录自己的 Copilot Responses 桥，确认 Neko 能找到 Codex CLI。若使用 ChatGPT.app 内置版本，可将宿主环境变量 `CODEX_BIN` 指向 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`。
 

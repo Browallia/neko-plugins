@@ -1,31 +1,37 @@
 """Unit checks for the bridge wire contract, without loading a plugin package."""
 
 import asyncio
-import importlib.util
-from pathlib import Path
+import importlib
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from conftest import DEV_PROJECTS, REPO, mock_outbound
+
+from backend.plugins.outbound_http import PluginHttpClient
 
 
-def bridge_module():
-    path = Path(__file__).resolve().parents[1] / "plugins/neko-plugin-dev-projects/projects/desktop_bridge.py"
-    spec = importlib.util.spec_from_file_location("isolated_desktop_bridge_contract", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_guarded(monkeypatch):
-    bridge = bridge_module()
+@pytest.fixture
+def bridge(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO))
+    bridge = importlib.import_module(f"plugins.{DEV_PROJECTS}.projects.desktop_bridge")
+    ctx = SimpleNamespace(
+        http=PluginHttpClient(["network:loopback"]),
+        runtime=SimpleNamespace(subtask_timeout=0),
+    )
+    monkeypatch.setattr(bridge, "host", SimpleNamespace(ctx=ctx))
     monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
+    return bridge
+
+
+def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_guarded(bridge, monkeypatch):
     calls = []
 
-    async def send_waiting(_client, request, **_kwargs):
+    async def send_waiting(request):
         calls.append(request.method)
         return httpx.Response(200, json={"threadId": "thread", "status": "waitingOnApproval", "messages": []})
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send_waiting)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send_waiting)
     result = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
@@ -35,13 +41,13 @@ def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_g
     assert calls == ["GET"]
 
     calls.clear()
-    async def send_409(_client, request, **_kwargs):
+    async def send_409(request):
         calls.append(request.method)
         if request.method == "GET":
             return httpx.Response(200, json={"threadId": "thread", "status": "idle", "messages": []})
         return httpx.Response(409, json={"error": "主对话运行中或暂不可用，空闲后可发送。"})
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send_409)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send_409)
     conflict = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
@@ -50,7 +56,7 @@ def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_g
     assert "HTTP 409" in conflict.error and "空闲后可发送" in conflict.error
 
     calls.clear()
-    async def send_legacy_ok(_client, request, **_kwargs):
+    async def send_legacy_ok(request):
         calls.append(request.method)
         if len(calls) == 1:
             return httpx.Response(200, json={"threadId": "thread", "status": "idle", "messages": [{"id": "m0", "role": "assistant", "text": "old"}]})
@@ -62,7 +68,7 @@ def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_g
             {"id": "a1", "role": "assistant", "text": "legacy reply", "phase": "final_answer"},
         ]})
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send_legacy_ok)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send_legacy_ok)
     ok = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
@@ -71,13 +77,11 @@ def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_g
     assert ok.text == "legacy reply"
 
 
-def test_only_receipt_turn_is_returned_when_identical_messages_interleave(monkeypatch):
-    bridge = bridge_module()
-    monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
+def test_only_receipt_turn_is_returned_when_identical_messages_interleave(bridge, monkeypatch):
     calls = []
     deltas = []
 
-    async def send(_client, request, **_kwargs):
+    async def send(request):
         calls.append(request.method)
         if len(calls) == 1:
             return httpx.Response(200, json={"threadId": "thread", "messageTurnIds": True, "messages": []})
@@ -93,7 +97,7 @@ def test_only_receipt_turn_is_returned_when_identical_messages_interleave(monkey
     async def delta(value):
         deltas.append(value)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send)
     result = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
@@ -113,20 +117,18 @@ def test_only_receipt_turn_is_returned_when_identical_messages_interleave(monkey
         {"requestId": None},
     ],
 )
-def test_receipt_must_identify_the_same_thread_request_and_turn(monkeypatch, change):
-    bridge = bridge_module()
-    monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
+def test_receipt_must_identify_the_same_thread_request_and_turn(bridge, monkeypatch, change):
     calls = []
     receipt = {"sent": True, "threadId": "thread", "requestId": "request", "turnId": "turn"}
     receipt.update(change)
 
-    async def send(_client, request, **_kwargs):
+    async def send(request):
         calls.append(request)
         if request.method == "GET":
             return httpx.Response(200, json={"threadId": "thread", "messageTurnIds": True, "messages": []})
         return httpx.Response(200, json=receipt)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send)
     result = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},
@@ -138,14 +140,11 @@ def test_receipt_must_identify_the_same_thread_request_and_turn(monkeypatch, cha
 
 
 @pytest.mark.parametrize("status", ["idle", "waitingOnApproval", "waitingOnUserInput"])
-def test_fast_turn_without_final_reply_is_bounded(monkeypatch, status):
-    bridge = bridge_module()
-    monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
-    monkeypatch.setattr(bridge.config, "SUBTASK_TIMEOUT", 0)
+def test_fast_turn_without_final_reply_is_bounded(bridge, monkeypatch, status):
     deltas = []
     calls = []
 
-    async def send(_client, request, **_kwargs):
+    async def send(request):
         calls.append(request.method)
         if len(calls) == 1:
             return httpx.Response(200, json={"threadId": "thread", "messageTurnIds": True, "messages": []})
@@ -160,7 +159,7 @@ def test_fast_turn_without_final_reply_is_bounded(monkeypatch, status):
     async def delta(text):
         deltas.append(text)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, bridge.host.ctx.http, send)
     result = asyncio.run(bridge.send_anchor_turn(
         {"id": "project", "anchor_thread_id": "thread"},
         {"reply_to": None, "text": "hello", "request_id": "request"},

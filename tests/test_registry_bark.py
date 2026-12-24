@@ -8,7 +8,16 @@ import tarfile
 
 import httpx
 import pytest
-from conftest import APPLE, BARK, DEV_PROJECTS, REPO, TUNNEL, enable, new_host
+from conftest import (
+    APPLE,
+    BARK,
+    DEV_PROJECTS,
+    REPO,
+    TUNNEL,
+    enable,
+    mock_outbound,
+    new_host,
+)
 
 from backend.core import storage
 from backend.plugins import installer
@@ -71,7 +80,7 @@ def test_projects_registry_archive_installs_and_loads(root):
 
 
 def test_registry_integrity_and_reproducibility(source_registry):
-    assert version_key(HOST_VERSION) >= version_key("0.6.0")
+    assert version_key(HOST_VERSION) >= version_key("1.3.0")
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
@@ -82,11 +91,8 @@ def test_registry_integrity_and_reproducibility(source_registry):
     assert set(entries) == PLUGIN_IDS
     for key, item in entries.items():
         package = REPO / "plugins" / key
-        manifest = (
-            json.loads((package / "plugin.json").read_bytes())
-            if key == APPLE and version_key(HOST_VERSION) < version_key("0.8.0")
-            else load_manifest(package)
-        )
+        manifest = load_manifest(package)
+        assert manifest["min_pa_version"] == item["min_pa_version"] == "1.3.0"
         data = (source_registry.parent / item["download_url"]).read_bytes()
         assert builder.build_archive(package) == data
         assert manifest["version"] == item["latest_version"]
@@ -119,12 +125,12 @@ def test_registry_integrity_and_reproducibility(source_registry):
 def test_projects_manifest_contract(monkeypatch):
     package = REPO / "plugins" / DEV_PROJECTS
     with monkeypatch.context() as patch:
-        patch.setattr(plugin_manifest, "HOST_VERSION", "1.1.0")
+        patch.setattr(plugin_manifest, "HOST_VERSION", "1.2.0")
         with pytest.raises(ValueError, match="宿主版本过低"):
             load_manifest(package)
     manifest = load_manifest(package)
-    assert manifest["min_pa_version"] == "1.2.0"
-    assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish"}
+    assert manifest["min_pa_version"] == "1.3.0"
+    assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish", "network:loopback"}
     assert manifest["runtime"]["timeout_sec"] == 60
     assert all(
         tool["exposure"] == "secondary" and len(f"plugin__{DEV_PROJECTS}__{tool['name']}") <= 64
@@ -151,14 +157,13 @@ def test_published_registry_references_valid_archives(source_registry):
     assert raw == source_registry.read_bytes()
     entries = installer.registry_entries(raw)
     assert set(entries) == PLUGIN_IDS
-    assert entries[DEV_PROJECTS]["min_pa_version"] == "1.2.0"
     for key, item in entries.items():
         data = (REPO / item["download_url"]).read_bytes()
         assert data == (source_registry.parent / item["download_url"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
         manifest = json.loads(files["plugin.json"])
-        assert manifest["min_pa_version"] == item["min_pa_version"]
+        assert manifest["min_pa_version"] == item["min_pa_version"] == "1.3.0"
         assert manifest["version"] == item["latest_version"]
 
 
@@ -188,7 +193,7 @@ def test_host_installation_for_both_plugins(root, kind):
     asyncio.run(scenario())
 
 
-def test_bark_sends_mock_notification(root):
+def test_bark_sends_mock_notification(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
@@ -203,10 +208,7 @@ def test_bark_sends_mock_notification(root):
                 seen.append((request.url.host, json.loads(request.content)))
                 return httpx.Response(200, json={"code": 200})
 
-            await bark.client.aclose()
-            bark.client = httpx.AsyncClient(
-                transport=httpx.MockTransport(request_handler), trust_env=False
-            )
+            mock_outbound(monkeypatch, bark.ctx.http, request_handler, dns={"api.day.app": ["1.1.1.1"]})
             result = await host.action(BARK, "test_connection")
             assert result["ok"]
             assert seen[0][0] == "api.day.app"
@@ -220,7 +222,37 @@ def test_bark_sends_mock_notification(root):
     asyncio.run(scenario())
 
 
-def test_bark_event_prefixes_groups_and_attention_dedup(root):
+@pytest.mark.parametrize("server_url", ["http://127.0.0.1:8080", "https://bark.lan"])
+def test_bark_retries_only_connection_failures_on_self_hosted_servers(root, monkeypatch, server_url):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            bark = await enable(host, BARK)
+            await host.configure(BARK, {"server_url": server_url, "device_key": "test-device-key"}, [])
+            requests = []
+            failure = httpx.ConnectError
+
+            def send(request):
+                requests.append(str(request.url))
+                if len(requests) == 1:
+                    raise failure("mock transport failure")
+                return httpx.Response(200, json={"code": 200})
+
+            mock_outbound(monkeypatch, bark.ctx.http, send, dns={"bark.lan": ["192.168.1.30"]})
+            assert (await host.action(BARK, "test_connection"))["ok"]
+            assert requests == [server_url + "/push"] * 2
+            failure = httpx.ReadTimeout
+            requests.clear()
+            result = await host.action(BARK, "test_connection")
+            assert not result["ok"] and "超时" in result["error"]
+            assert requests == [server_url + "/push"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_bark_event_prefixes_groups_and_attention_dedup(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
@@ -248,10 +280,7 @@ def test_bark_event_prefixes_groups_and_attention_dedup(root):
                 seen.append(json.loads(request.content))
                 return httpx.Response(200, json={"code": 200})
 
-            await bark.client.aclose()
-            bark.client = httpx.AsyncClient(
-                transport=httpx.MockTransport(request_handler)
-            )
+            mock_outbound(monkeypatch, bark.ctx.http, request_handler, dns={"api.day.app": ["1.1.1.1"]})
             task = {
                 "subtask_id": 9,
                 "attempt": 1,
@@ -324,7 +353,7 @@ def test_bark_event_prefixes_groups_and_attention_dedup(root):
     asyncio.run(scenario())
 
 
-def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root):
+def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root, monkeypatch):
     async def scenario():
         host = await new_host(root)
         try:
@@ -340,10 +369,7 @@ def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root):
                 seen.append(json.loads(request.content))
                 return httpx.Response(200, json={"code": 200})
 
-            await bark.client.aclose()
-            bark.client = httpx.AsyncClient(
-                transport=httpx.MockTransport(request_handler)
-            )
+            mock_outbound(monkeypatch, bark.ctx.http, request_handler, dns={"api.day.app": ["1.1.1.1"]})
             day = "2026-12-18"
             due = f"{day}T14:00:00"
             moved = f"{day}T16:00:00"
@@ -384,7 +410,7 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
-    assert manifest["min_pa_version"] == "0.9.0"
+    assert manifest["min_pa_version"] == "1.3.0"
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
         "health-weekly-review",

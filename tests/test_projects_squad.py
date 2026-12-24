@@ -10,13 +10,14 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from conftest import mock_outbound
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from backend.api.plugins import router
 from backend.core import config, events, storage
 from backend.plugins import manager
-from backend.runtime import runners
+from backend.runtime import codex_catalog, runners
 
 SECRET = "sk-1234abcdefGH567890XYZ"
 REPO = Path(__file__).resolve().parents[1]
@@ -2821,11 +2822,11 @@ def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live,
     (live.parent.parent / "studio.json").write_text(json.dumps({"port": 1234, "token": "test"}))
     methods = []
 
-    async def denied(self, request, **kwargs):
+    async def denied(request):
         methods.append(request.method)
         return httpx.Response(code)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", denied)
+    mock_outbound(monkeypatch, manager.host().get(ID).instance.ctx.http, denied)
     url = BASE + "/desk/messages"
     assert client.post(url, json={"text": "继续", "request_id": str(uuid4())}).is_success
     wait_until(lambda: not module("runtime")._workers)
@@ -2843,13 +2844,13 @@ def test_imported_anchor_post_failure_never_runs_cli(client, live, monkeypatch, 
     (live.parent.parent / "studio.json").write_text(json.dumps({"port": 1234, "token": "test"}))
     methods = []
 
-    async def send(self, request, **kwargs):
+    async def send(request):
         methods.append(request.method)
         if request.method == "GET":
             return httpx.Response(200, json=dict(threadId="desktop", messages=[], status="idle"))
         return httpx.Response(code)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, manager.host().get(ID).instance.ctx.http, send)
     url = BASE + "/desk/messages"
     assert client.post(url, json={"text": "继续", "request_id": str(uuid4())}).is_success
     wait_until(lambda: not module("runtime")._workers)
@@ -2866,7 +2867,7 @@ def test_imported_anchor_post_failure_never_runs_cli(client, live, monkeypatch, 
         ("waitingOnUserInput", "交互确认", 1),
         ("interrupted", "异常结束", 1),
         ("invalid-feed", "格式无效", 1),
-        ("network-error", "ReadError", 1),
+        ("network-error", "PluginHttpError", 1),
         ("hung", "超时", 1),
         ("cancel", "已停止等待", 1),
     ],
@@ -2876,7 +2877,7 @@ def test_anchor_bridge_polling_has_bounded_terminal_results(client, monkeypatch,
 
     bridge = module("desktop_bridge")
     monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", SECRET))
-    monkeypatch.setattr(bridge.config, "SUBTASK_TIMEOUT", 0)
+    monkeypatch.setattr(config, "SUBTASK_TIMEOUT", 0)
     monkeypatch.setattr(bridge, "_DEFAULT_BRIDGE_TIMEOUT_SEC", 0.2)
     monkeypatch.setattr(bridge, "_POLL_INTERVAL_SEC", 0)
     row = dict(reply_to=None, text="消息", request_id="id")
@@ -2887,7 +2888,7 @@ def test_anchor_bridge_polling_has_bounded_terminal_results(client, monkeypatch,
         poll_closed = asyncio.Event()
         strict = outcome != "legacy-idle"
 
-        async def send(self, request, **kwargs):
+        async def send(request):
             calls.append(request.method)
             if len(calls) == 1:
                 return httpx.Response(200, json=dict(threadId="thread", messages=[], messageTurnIds=strict))
@@ -2911,7 +2912,7 @@ def test_anchor_bridge_polling_has_bounded_terminal_results(client, monkeypatch,
                 threadId="thread", messages=[msg], status="idle" if outcome == "legacy-idle" else outcome,
             ))
 
-        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        mock_outbound(monkeypatch, manager.host().get(ID).instance.ctx.http, send)
         result = await asyncio.wait_for(bridge.send_anchor_turn(
             dict(id="p", anchor_thread_id="thread"), row, cancel_event, None, None,
         ), timeout=2)
@@ -2933,7 +2934,7 @@ def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
     row = dict(reply_to=None, text="消息", request_id="id")
     calls = []
 
-    async def send(self, request, **kwargs):
+    async def send(request):
         assert request.headers["Authorization"] == "Bearer " + SECRET
         calls.append(request.method)
         code = codes.pop(0)
@@ -2941,7 +2942,7 @@ def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
             code, json={"messages": [], "messageTurnIds": True, "sent": True, "threadId": "thread", "requestId": "id", "turnId": "turn", "error": SECRET}
         )
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, manager.host().get(ID).instance.ctx.http, send)
     for codes in ([401], [403], [404], [502], [200, 401], [200, 302], [200, 200, 500]):
         calls.clear()
         status = codes[-1]
@@ -2965,11 +2966,11 @@ def test_anchor_rejects_wrong_thread_and_receipt(client, monkeypatch):
     responses = []
     calls = []
 
-    async def send(self, request, **kwargs):
+    async def send(request):
         calls.append(request.method)
         return httpx.Response(200, json=responses.pop(0))
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mock_outbound(monkeypatch, manager.host().get(ID).instance.ctx.http, send)
     project = dict(id="p", anchor_thread_id="expected")
     responses.append(dict(threadId="other", messages=[]))
     result = asyncio.run(bridge.send_anchor_turn(project, row, asyncio.Event(), None, None))
@@ -3010,7 +3011,7 @@ def test_desktop_turns_resume_and_redact(client, repo, monkeypatch):
         runners, "available_routes", lambda: {"claude": ["test"], "codex": ["native"]}
     )
     monkeypatch.setattr(
-        module("desktop").codex_catalog, "cli_effort_levels", lambda _: ("high",)
+        codex_catalog, "cli_effort_levels", lambda _: ("high",)
     )
     model = "neko/claude/test"
     assert client.get(BASE + "/desktop-models").json()["models"] == [

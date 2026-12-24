@@ -14,7 +14,7 @@ from time import monotonic
 
 from fastapi import HTTPException
 
-from backend.safety.secret_detector import redact_secrets
+from neko_plugin_sdk import redact_secrets
 
 from . import host
 

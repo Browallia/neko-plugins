@@ -1,15 +1,13 @@
 import asyncio
-import importlib
 import json
 import os
 import signal
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
-from conftest import STRONG, TUNNEL, TUNNEL_TOKEN, enable, new_host
+from conftest import STRONG, TUNNEL, TUNNEL_TOKEN, enable, mock_outbound, new_host
 
 NAMED = {
     "mode": "cloudflare_named",
@@ -183,87 +181,31 @@ def test_missing_cli_keeps_status_panel_available_after_reload(
     asyncio.run(scenario())
 
 
-def test_legacy_supervisor_only_falls_back_to_same_executable(root, fake_bin):
+def test_cli_probe_uses_host_port_and_binary_override(root, monkeypatch, fake_bin):
     async def scenario():
         host = await new_host(root)
         try:
             plugin = await enable(host, TUNNEL)
+            override = str(fake_bin / "tailscale")
+            await host.configure(TUNNEL, {"binary_override": override}, [])
             driver = plugin.make_driver(plugin.ctx.config)
             calls = []
+            probe = plugin.ctx.services.probe
 
-            async def legacy_spawn(binary, args, *, secret_env=None):
-                calls.append((binary, args, secret_env))
+            async def tracked(binary, args, *, binary_path, timeout):
+                calls.append((binary, args, binary_path, timeout))
+                return await probe(binary, args, binary_path=binary_path, timeout=timeout)
 
-            driver.ctx = SimpleNamespace(services=SimpleNamespace(spawn=legacy_spawn))
-            same = root / "tailscale"
-            same.symlink_to(fake_bin / "tailscale")
-            await driver.spawn({}, ["serve"])
-            await driver.spawn({"binary_override": str(same)}, ["serve"])
-            assert calls == [("tailscale", ["serve"], None)] * 2
-            same.unlink()
-            same.write_text("different executable")
-            same.chmod(0o700)
-            with pytest.raises(ValueError, match="不支持自定义"):
-                await driver.spawn({"binary_override": str(same)}, ["serve"])
-            assert len(calls) == 2
-        finally:
-            await host.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("parent_exits", [False, True])
-def test_probe_kills_grandchild_holding_stdout(root, monkeypatch, parent_exits):
-    pid_file = root / "grandchild.pid"
-    # A newly created executable may still be under OS inspection when
-    # the probe expires. Run the same parent/child script with Python directly.
-    script = (
-        "import subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        f"with open({str(pid_file)!r}, 'w') as file: file.write(str(child.pid))\n"
-        + ("sys.exit(0)\n" if parent_exits else "time.sleep(60)\n")
-    )
-
-    async def scenario():
-        host = await new_host(root)
-        try:
-            plugin = await enable(host, TUNNEL)
-            driver = plugin.make_driver(plugin.ctx.config)
-            module = importlib.import_module(type(driver).__module__.rsplit(".", 1)[0])
-            monkeypatch.setattr(module, "PROBE_TIMEOUT", 0.5)
-            probe = asyncio.create_task(driver.probe(sys.executable, "-c", script))
-            done, _ = await asyncio.wait({probe}, timeout=3)
-            assert probe in done, "CLI 探测超过清理窗口"
-            with pytest.raises(TimeoutError):
-                probe.result()
-            pid = int(pid_file.read_text())
-            async with asyncio.timeout(2):
-                while True:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        break
-                    await asyncio.sleep(0.02)
-        finally:
-            if pid_file.exists():
-                try:
-                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            await host.close()
-
-    asyncio.run(scenario())
-
-
-def test_probe_rejects_binary_outside_spawn_allowlist(root):
-    async def scenario():
-        host = await new_host(root)
-        try:
-            plugin = await enable(host, TUNNEL)
-            driver = plugin.make_driver(plugin.ctx.config)
-            driver.ctx = SimpleNamespace(spawn_allowed=frozenset())
-            with pytest.raises(ValueError, match="未授权"):
-                await driver.probe(str(root / "nonexistent-executable"))
+            monkeypatch.setattr(plugin.ctx.services, "probe", tracked)
+            env = await driver.detect_env()
+            assert env.ready and env.binary_path == override
+            assert calls == [
+                ("tailscale", ("--version",), override, 5),
+                ("tailscale", ("status", "--json"), override, 5),
+            ]
+            monkeypatch.setattr(plugin.ctx.services, "allowed", frozenset())
+            with pytest.raises(ValueError, match="无权"):
+                await driver.probe(plugin.ctx.config, "--version")
         finally:
             await host.close()
 
@@ -290,6 +232,8 @@ def test_driver_lifecycle_with_host_watchdog(root, fake_bin, settings, expected,
             assert panel["access_url"]["url"] == expected
             assert panel["access_url"]["show_qr"]
             assert panel["access_url"]["ephemeral"] == (settings == QUICK)
+            endpoint, = plugin.get_remote_endpoints()
+            assert (endpoint.url, endpoint.ephemeral) == (expected, settings == QUICK)
             binding = host.binding("plugin__neko-plugin-tunnel__tunnel_get_access_url")
             link = await host.invoke(
                 "plugin__neko-plugin-tunnel__tunnel_get_access_url", {}, binding
@@ -312,6 +256,7 @@ def test_driver_lifecycle_with_host_watchdog(root, fake_bin, settings, expected,
                 await host.close()
             else:
                 await host.enable(TUNNEL, False)
+            assert not plugin.get_remote_endpoints()
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
             assert not list((root / "plugin_data" / TUNNEL / "runtime").glob("cf-*"))
@@ -444,17 +389,10 @@ def test_health_checks_without_credentials(
                 assert response.status_code == 401
                 return response
 
-            client = httpx.AsyncClient
-
-            def mock_client(**opts):
-                assert opts == {
-                    "trust_env": False,
-                    "follow_redirects": False,
-                    "verify": True,
-                }
-                return client(**opts, transport=httpx.MockTransport(send))
-
-            monkeypatch.setattr(httpx, "AsyncClient", mock_client)
+            mock_outbound(monkeypatch, plugin.ctx.http, send, dns={
+                "neko.example.com": ["1.1.1.1"],
+                "mock-cat-1234.trycloudflare.com": ["1.1.1.1"],
+            })
             result = await host.action(TUNNEL, "run_health_check")
             checks = {item["id"]: item["status"] for item in result["data"]["checks"]}
             assert checks == {
@@ -462,7 +400,7 @@ def test_health_checks_without_credentials(
                 "auth": "pass",
                 "local": "pass",
                 "https": "pass",
-                "auth_boundary": "pass" if remote_status == 401 else "fail",
+                "auth_boundary": "pass" if remote_status == 401 and not headers.get("content-encoding") else "fail",
                 "sse": sse,
             }
             assert result["data"]["overall"] == sse
@@ -477,6 +415,38 @@ def test_health_checks_without_credentials(
                 )
             assert {request.url.scheme for request in requests} == {"http", "https"}
             assert TUNNEL_TOKEN not in json.dumps(result)
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("settings", [NAMED, TAIL], ids=["cloudflare", "tailscale"])
+def test_only_tailscale_health_checks_opt_in_to_private_https(root, fake_bin, monkeypatch, settings):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            await host.configure(TUNNEL, settings, [])
+            assert (await host.action(TUNNEL, START))["ok"]
+            await phase(plugin, "running")
+            observed = []
+
+            def send(request):
+                assert "authorization" not in request.headers
+                observed.append(request.url.scheme)
+                if request.url.path == "/manifest.webmanifest":
+                    return httpx.Response(200, json={"name": "Neko"})
+                return httpx.Response(401)
+
+            mock_outbound(monkeypatch, plugin.ctx.http, send, dns={
+                "neko.example.com": ["100.100.30.40"],
+                "mock-node.example.ts.net": ["100.100.30.40"],
+            })
+            result = await plugin.diagnose(True)
+            assert result["ok"] == (settings == TAIL)
+            assert observed.count("http") == 2
+            assert observed.count("https") == (2 if settings == TAIL else 0)
         finally:
             await host.close()
 
@@ -512,17 +482,11 @@ def test_health_checks_local_sse_first_frame_without_token(
             200, headers={"content-type": content_type}, stream=EventStream()
         )
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **opts: client(**opts, transport=httpx.MockTransport(send)),
-    )
-
     async def scenario():
         host = await new_host(root, "")
         try:
             plugin = await enable(host, TUNNEL)
+            mock_outbound(monkeypatch, plugin.ctx.http, send)
             result = await plugin.diagnose(False)
             checks = {item["id"]: item["status"] for item in result["checks"]}
             assert checks["sse"] == status

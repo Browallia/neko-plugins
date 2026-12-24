@@ -4,11 +4,14 @@ import asyncio
 import json
 from contextlib import aclosing
 
-import httpx
+from neko_plugin_sdk import (
+    PluginHttpError,
+    PluginHttpStatusError,
+    RuntimeEvent,
+    RuntimeFailure,
+)
 
-from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
-
-from ..auth import headers
+from ..auth import headers, network_options
 
 
 def obj(value):
@@ -60,35 +63,31 @@ async def frames(response):
         yield DONE if parts == ["[DONE]"] else json.loads("\n".join(parts))
 
 
-async def exchange(entry, vault, module, turn):
+async def exchange(entry, vault, module, http, turn, emit):
     try:
         payload = module.payload(turn, entry["protocol_options"])
-        async with (
-            httpx.AsyncClient(
-                trust_env=False,
-                follow_redirects=False,
-                timeout=entry.get("timeout_sec", 180),
-            ) as client,
-            client.stream(
-                "POST",
-                entry["base_url"] + module.PATH,
-                json=payload,
-                headers=headers(entry, vault),
-            ) as response,
-        ):
+        async with http.stream(
+            "POST",
+            entry["base_url"] + module.PATH,
+            json=payload,
+            headers=headers(entry, vault),
+            timeout=entry.get("timeout_sec", 180),
+            max_response_bytes=16 * 1024 * 1024,
+            **network_options(entry),
+        ) as response:
             response.raise_for_status()
             if not payload["stream"]:
-                for event in module.complete(json.loads(await response.aread())):
-                    yield event
+                for event in module.complete(await response.json()):
+                    await emit(event)
                 return
             async with (
                 aclosing(frames(response)) as source,
                 aclosing(module.events(source)) as parsed,
             ):
                 async for event in parsed:
-                    yield event
-    except httpx.HTTPStatusError as exc:
-        code = exc.response.status_code
+                    await emit(event)
+    except PluginHttpStatusError as exc:
+        code = exc.status_code
         detail = {
             401: "鉴权失败，请检查密钥",
             403: "鉴权失败，请检查权限",
@@ -96,40 +95,54 @@ async def exchange(entry, vault, module, turn):
             429: "上游限流",
         }.get(code, "上游服务异常")
         raise RuntimeFailure(f"{code}: {detail}") from None
+    except RuntimeFailure:
+        raise
     except (
-        httpx.HTTPError,
+        PluginHttpError,
         ValueError,
         KeyError,
         IndexError,
         TypeError,
         AttributeError,
-    ) as exc:
-        if isinstance(exc, RuntimeFailure):
-            raise
+    ):
         raise RuntimeFailure("上游连接或响应无效") from None
 
 
-async def stream(entry, vault, module, turn, cancel):
-    """Race even the first (possibly stalled) HTTP read against cancellation."""
-    waiter = asyncio.create_task(cancel.wait()) if cancel else None
+async def stream(entry, vault, module, http, turn, cancel):
+    if cancel is not None and cancel.is_set():
+        raise asyncio.CancelledError
+    # The managed deadline and HTTP context must enter and exit in the same
+    # task, even if the caller advances the generator from different tasks.
+    events = asyncio.Queue(maxsize=1)
+    reader = asyncio.create_task(exchange(entry, vault, module, http, turn, events.put))
+
+    async def stop_on_cancel():
+        await cancel.wait()
+        reader.cancel()
+
+    waiter = asyncio.create_task(stop_on_cancel()) if cancel is not None else None
     pending = None
-    async with aclosing(exchange(entry, vault, module, turn)) as events:
-        try:
-            while not cancel or not cancel.is_set():
-                pending = asyncio.create_task(anext(events))
-                if waiter:
-                    await asyncio.wait(
-                        (pending, waiter), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if waiter.done():
-                        raise asyncio.CancelledError
-                try:
-                    yield await pending
-                except StopAsyncIteration:
-                    return
-            raise asyncio.CancelledError
-        finally:
-            tasks = [t for t in (pending, waiter) if t]
-            for task in tasks:
+    try:
+        while cancel is None or not cancel.is_set():
+            if not events.empty():
+                yield events.get_nowait()
+            elif reader.done():
+                reader.result()
+                return
+            else:
+                pending = asyncio.create_task(events.get())
+                await asyncio.wait(
+                    (pending, reader), return_when=asyncio.FIRST_COMPLETED
+                )
+                if pending.done() and (cancel is None or not cancel.is_set()):
+                    yield pending.result()
+                else:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+        raise asyncio.CancelledError
+    finally:
+        tasks = [task for task in (reader, waiter, pending) if task is not None]
+        for task in tasks:
+            if not task.done() and not task.cancelling():
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
