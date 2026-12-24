@@ -362,7 +362,7 @@ def delete(pid):
                        deleted_at=excluded.deleted_at""",
                     (
                         pid,
-                        max(project["_source_revision"], project["state"]["revision"]),
+                        project["_source_revision"],
                         now(),
                     ),
                 )
@@ -424,17 +424,14 @@ def check_revision(project, expected):
 
 
 @contextmanager
-def editing(pid, expected, restore=False, sid=None, *, export=False):
-    with ExitStack() as writes, database(True) as db:
+def editing(pid, expected, restore=False, sid=None):
+    # Codex Desktop does not share our SQLite lock. Never write its source files.
+    with database(True) as db:
         project = load(db, pid)
         check_revision(project, expected)
         require(restore or not project["archived_at"], "请先恢复项目", 409)
         yield db, project
         project["state"]["revision"] += 1
-        if export and "_source_revision" in project:
-            from . import codex_sync
-
-            writes.enter_context(codex_sync.export_state(project))
         save(db, project)
     publish(project, sid)
 
@@ -572,7 +569,7 @@ def watch(pid, body):
 
 
 def update(pid, body):
-    with editing(pid, body.expected_revision, body.archive is False, export=True) as (
+    with editing(pid, body.expected_revision, body.archive is False) as (
         db,
         p,
     ):

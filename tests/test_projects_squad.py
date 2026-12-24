@@ -1320,6 +1320,7 @@ def test_import_squad_and_integrate_checked_out_target(
     source = write_squad(
         squads, parent, pid, thread, slots=slots, integrations=integrations
     )
+    before = source.read_bytes()
     rollout(home, thread, native("user", "anchor"))
     rollout(home, "native-web", native("assistant", "member"))
     role = folder / "roles/web"
@@ -1429,8 +1430,8 @@ def test_import_squad_and_integrate_checked_out_target(
     )
     assert git(api, "rev-parse", "integration") == git(api, "rev-parse", "main") != tip
     assert git(target, "status", "--porcelain") == "?? .codex-squad/"
-    before = source.read_bytes()
-    assert json.loads(before)["state"]["title"] == "updated"
+    assert client.get(room).json()["summary"]["title"] == "updated"
+    assert source.read_bytes() == before
     assert client.delete(room).json() == {"ok": True, "deleted_id": pid}
     for path in (role, target):
         assert git(path, "rev-parse", "HEAD") == tip
@@ -1859,12 +1860,7 @@ def test_live_auto_discovery_ttl_and_no_git(
 
 def test_live_tombstone_revision_and_explicit_reimport(client, live, room):
     assert sync_desktop(client) == ["desk"]
-    # An unavailable source cannot acknowledge a local edit.
-    backup = live.rename(live.with_name("paused"))
-    assert client.patch(
-        BASE + "/desk/state", json=dict(expected_revision=12, patch=dict(title="local"))
-    ).status_code == 409
-    backup.rename(live)
+    # Local edits do not advance the desktop source revision.
     assert client.patch(
         BASE + "/desk/state", json=dict(expected_revision=12, patch=dict(title="local"))
     ).is_success
@@ -1875,7 +1871,7 @@ def test_live_tombstone_revision_and_explicit_reimport(client, live, room):
         (tomb,) = db.execute("SELECT * FROM project_tombstones").fetchall()
         assert (
             tomb["id"] == "desk"
-            and tomb["source_revision"] == 13
+            and tomb["source_revision"] == 12
             and tomb["deleted_at"]
         )
     assert not client.get(BASE).json()["items"]
@@ -1883,9 +1879,6 @@ def test_live_tombstone_revision_and_explicit_reimport(client, live, room):
     assert not client.post(IMPORT, json={}).json()["project_ids"]
     data = json.loads(live.read_text())
     data["state"]["revision"] = 13
-    live.write_text(json.dumps(data))
-    assert not sync_desktop(client)
-    data["state"]["revision"] = 14
     live.write_text(json.dumps(data))
     assert sync_desktop(client) == ["desk"]
     with module("host").database() as db:
@@ -1899,83 +1892,33 @@ def test_live_tombstone_revision_and_explicit_reimport(client, live, room):
     assert len(client.get(BASE + "/desk/messages").json()["messages"]) == 1
 
 
-def test_live_state_export_round_trip(client, live):
+def test_imported_state_changes_are_local(client, live):
     sync_desktop(client)
+    before = live.read_bytes()
     url = BASE + "/desk/state"
-    md = live.with_name("STATE.md")
     result = client.patch(
         url,
         json=dict(
             expected_revision=12,
-            patch=dict(
-                title="New " + SECRET,
-                intent="Ship",
-                invariants=["one"],
-                contracts=["two"],
-                open_blockers=[dict(id="b2", summary="wait", slot_id="web")],
-            ),
-            resolve_gate=dict(
-                id="g", status="approved", resolution_text="go " + SECRET
-            ),
+            patch=dict(title="New " + SECRET, intent="Ship"),
+            resolve_gate=dict(id="g", status="approved", resolution_text="go " + SECRET),
             verify_criteria=["c1"],
             accept_slots=["web"],
         ),
     )
     assert result.is_success, result.text
-    data = json.loads(live.read_text())
-    state = data["state"]
-    assert state["revision"] == 13 and state["squadId"] == "desk"
-    assert state["title"] == "New [已脱敏]" and state["intent"] == "Ship"
-    assert state["invariants"] == ["one"] and state["contracts"] == ["two"]
-    assert state["criteria"][0]["verifiedBy"] == "user" and isinstance(
-        state["criteria"][0]["verifiedAt"], int
-    )
-    assert state["criteria"][1]["verifiedAt"] == 1710000000000
-    assert (
-        state["activeGate"]["resolutionText"] == "go [已脱敏]"
-        and state["activeGate"]["status"] == "approved"
-    )
-    assert isinstance(state["activeGate"]["resolvedAt"], int)
-    assert (
-        state["openBlockers"][0]["slotId"] == "web"
-        and state["openBlockers"][0]["summary"] == "wait"
-    )
-    assert data["slots"][0]["rounds"][-1]["stage"] == "accepted"
-    assert (
-        data["anchorThreadId"] == "desktop" and data["slots"][0]["threadId"] == "member"
-    )
-    assert SECRET not in live.read_text() + md.read_text()
-    assert all(
-        s in md.read_text()
-        for s in ("rev.13", "Ship", "wait", "approved", "accepted", "[x] c1")
-    )
     current = module("store").read("desk")
-    assert current["_source_revision"] == current["_import_revision"] == 13
-    client.published.clear()
-    assert not sync_desktop(client) and not sync_desktop(client, "desk")
-    data["updatedAt"] += 1
-    data["state"]["updatedAt"] += 1
-    live.write_text(json.dumps(data, sort_keys=True))
+    assert current["state"]["revision"] == 13
+    assert current["_source_revision"] == current["_import_revision"] == 12
+    assert current["title"] == "New [已脱敏]"
+    assert current["state"]["intent"] == "Ship"
+    assert current["state"]["criteria"][0]["verified_by"] == "user"
+    assert current["state"]["active_gate"]["resolution_text"] == "go [已脱敏]"
+    assert current["slots"][0]["stage"] == "accepted"
     assert not sync_desktop(client)
-    assert (
-        client.get(BASE).json()["items"][0]["revision"] == 13 and not client.published
-    )
-    assert client.patch(
-        url, json=dict(expected_revision=13, archive=True, retire_slots=["web"])
-    ).is_success
-    data = json.loads(live.read_text())
-    assert data["status"] == "closed" and data["slots"][0]["retired"]
-    assert data["slots"][0]["rounds"][-1]["stage"] == "retired"
-    assert client.patch(
-        url,
-        json=dict(expected_revision=14, archive=False, patch=dict(active_gate=None)),
-    ).is_success
-    restored = json.loads(live.read_text())
-    assert restored["status"] == "active" and restored["state"]["activeGate"] is None
-    assert (
-        not sync_desktop(client)
-        and module("store").read("desk")["state"]["revision"] == 15
-    )
+    assert client.patch(url, json=dict(expected_revision=13, archive=True, retire_slots=["web"])).is_success
+    assert client.patch(url, json=dict(expected_revision=14, archive=False)).is_success
+    assert live.read_bytes() == before and not live.with_name("STATE.md").exists()
 
 
 @pytest.mark.parametrize("change", ["running", "gate"])
@@ -2004,7 +1947,7 @@ def test_live_archive_requires_newer_active_source(client, live, change):
     assert module("store").read("desk")["archived_at"] is None
 
 
-def test_live_resolution_requires_source_and_new_round_is_merged(client, live, codex_dirs):
+def test_local_resolution_without_source_and_new_round_is_merged(client, live, codex_dirs):
     _, home = codex_dirs
     sync_desktop(client)
     paused = live.rename(live.with_name("paused"))
@@ -2013,15 +1956,11 @@ def test_live_resolution_requires_source_and_new_round_is_merged(client, live, c
         resolve_gate=dict(id="g", status="approved"),
         patch=dict(title="keep"),
     )
-    assert client.patch(BASE + "/desk/state", json=request).status_code == 409
+    assert client.patch(BASE + "/desk/state", json=request).is_success
     offline = module("store").read("desk")
-    assert offline["state"]["active_gate"]["status"] == "open"
+    assert offline["state"]["active_gate"]["status"] == "approved"
     assert not offline["archived_at"]
     paused.rename(live)
-    assert client.patch(
-        BASE + "/desk/state",
-        json=request,
-    ).is_success
     data = json.loads(live.read_text())
     data["slots"][0]["rounds"].append(dict(round=2, goal="new", stage="running"))
     data["slots"].append(
@@ -2046,108 +1985,47 @@ def test_live_resolution_requires_source_and_new_round_is_merged(client, live, c
         )
 
 
-@pytest.mark.parametrize("failure", ["json", "sqlite"])
-def test_live_reverse_write_rolls_back_pair_and_sqlite(
-    client, live, monkeypatch, failure
-):
+def test_concurrent_desktop_state_and_local_edit_never_overwrite_source(client, live, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
     sync_desktop(client)
     md = live.with_name("STATE.md")
     md.write_text("original summary")
-    before = live.read_bytes()
-    original = module("codex_state").replace
+    desktop = json.loads(live.read_text())
+    desktop["state"].update(revision=13, title="new desktop state")
+    store = module("store")
+    save = store.save
 
-    def fail_json(path, content):
-        if path == live:
-            assert "replaced" in md.read_text()
-            raise OSError("offline")
-        original(path, content)
+    def desktop_update():
+        live.write_text(json.dumps(desktop))
+        md.write_text("new desktop summary")
 
-    def fail_save(*args):
-        assert json.loads(live.read_text())["state"]["title"] == "replaced"
-        raise OSError("full")
+    def concurrent_save(db, project):
+        # Desktop is independent of the SQLite writer transaction.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(desktop_update).result(timeout=2)
+        save(db, project)
 
-    if failure == "json":
-        monkeypatch.setattr(module("codex_state"), "replace", fail_json)
-    else:
-        monkeypatch.setattr(module("store"), "save", fail_save)
-    client.published.clear()
-    response = client.patch(
-        BASE + "/desk/state",
-        json=dict(expected_revision=12, patch=dict(title="replaced")),
-    )
-    assert response.status_code == 409
-    assert live.read_bytes() == before and md.read_text() == "original summary"
-    assert set(live.parent.iterdir()) == {md, live}
-    assert (
-        module("store").read("desk")["state"]["revision"] == 12 and not client.published
-    )
-
-
-def test_live_reverse_write_refuses_newer_source_and_symlinks(client, live, tmp_path):
-    sync_desktop(client)
-    data = json.loads(live.read_text())
-    data["state"].update(revision=13, title="newer")
-    live.write_text(json.dumps(data))
     url = BASE + "/desk/state"
-    body = dict(expected_revision=12, patch=dict(title="proposed"))
-    response = client.patch(url, json=body)
-    assert (
-        response.status_code == 409
-        and response.json()["detail"]["current"]["state"]["revision"] == 12
-    )
-    assert json.loads(live.read_text()) == data
-    assert sync_desktop(client) == ["desk"]
-    target = tmp_path / "keep"
-    target.write_text("keep")
-    md = live.with_name("STATE.md")
-    md.symlink_to(target)
-    body["expected_revision"] = 13
-    assert client.patch(url, json=body).status_code == 409
-    assert (
-        target.read_text() == "keep"
-        and md.is_symlink()
-        and json.loads(live.read_text()) == data
-    )
-    md.unlink()
-    remote = live.rename(tmp_path / "outside.json")
-    live.symlink_to(remote)
-    assert client.patch(url, json=body).status_code == 409
-    assert (
-        live.is_symlink() and json.loads(remote.read_text()) == data and not md.exists()
-    )
-    current = module("store").read("desk")
-    assert current["state"]["revision"] == 13 and current["_source_revision"] == 13
-
-
-@pytest.mark.parametrize("change", ["missing", "same_revision", "older_revision"])
-def test_live_reverse_write_rejects_unavailable_or_changed_source(client, live, change):
-    sync_desktop(client)
-    data = json.loads(live.read_text())
-    if change == "missing":
-        live.unlink()
-    else:
-        if change == "same_revision":
-            data["state"]["title"] = "external edit"
-        else:
-            data["state"]["revision"] -= 1
-        live.write_text(json.dumps(data))
-    result = client.patch(BASE + "/desk/state", json=dict(
-        expected_revision=12, resolve_gate=dict(id="g", status="approved", resolution_text="go")
-    ))
-    assert result.status_code == 409
-    assert module("store").read("desk")["state"]["revision"] == 12
-    if change != "missing":
-        assert json.loads(live.read_text()) == data
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save", concurrent_save)
+        assert client.patch(url, json=dict(expected_revision=12, patch=dict(title="local"))).is_success
+    assert json.loads(live.read_text()) == desktop
+    assert md.read_text() == "new desktop summary"
+    assert store.read("desk")["title"] == "local"
+    assert client.patch(url, json=dict(expected_revision=12, patch=dict(title="stale"))).status_code == 409
+    assert store.read("desk")["title"] == "local"
 
 
 def test_live_deleted_closed_squad_can_be_explicitly_reimported(client, live):
+    data = json.loads(live.read_text())
     sync_desktop(client)
-    assert client.patch(
-        BASE + "/desk/state", json=dict(expected_revision=12, archive=True)
-    ).is_success
+    data.update(status="closed", updatedAt=data["updatedAt"] + 10)
+    data["state"]["revision"] += 1
+    live.write_text(json.dumps(data))
     assert client.delete(BASE + "/desk").is_success
     assert not sync_desktop(client)
-    result = client.post(IMPORT, json=dict(squad_ids=["desk"])).json()
+    result = client.post(IMPORT, json=dict(squad_ids=["desk"], include_archived_as_archived=True)).json()
     assert result["imported_count"] == 1 and result["items"][0]["archived_at"]
     with module("host").database() as db:
         assert db.execute("SELECT count(*) FROM project_tombstones").fetchone()[0] == 0

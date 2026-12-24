@@ -7,7 +7,6 @@ import os
 import re
 import sqlite3
 from collections import OrderedDict
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -20,7 +19,7 @@ from pydantic import TypeAdapter
 from backend.runtime.step_summary import summarize_step
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
-from . import activities, codex_state, host, models, store
+from . import activities, host, models, store
 from . import git_workspace as git
 from .git_workspace import require
 
@@ -901,52 +900,6 @@ def imported_project(item, data, *, snapshot=True):
             imported_slot(project, data, raw, last, snapshot=snapshot)
         )
     return redact_secret_fields(project)
-
-
-@contextmanager
-def export_state(project):
-    """Run inside the STATE transaction, rolling back both files on failure."""
-    pid = identity(project["id"])
-    for directory in source_dirs():
-        if project.get("_source_dir", str(directory)) != str(directory):
-            continue
-        path = directory / pid / "state.json"
-        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-            continue
-        try:
-            original = path.read_bytes()
-            data = json.loads(original)
-            state = data["state"]
-            require(
-                state["squadId"] == pid
-                and data.get("anchorThreadId") == project["anchor_thread_id"],
-                "Codex 小队标识已变更",
-                409,
-            )
-            if state["revision"] != project["_source_revision"]:
-                raise HTTPException(
-                    409,
-                    dict(
-                        message="Codex 已有新版，请同步后重试",
-                        current=store.detail(store.read(pid)),
-                    ),
-                )
-            require(source_hash(data) == project.get("_source_hash"), "Codex 状态已变更，请同步后重试", 409)
-            encoded = codex_state.encode(project, data)
-            with codex_state.write_pair(path, original, data, encoded):
-                project.update(
-                    _source_revision=project["state"]["revision"],
-                    _import_revision=project["state"]["revision"],
-                    _source_updated=timestamp(data["updatedAt"]),
-                    _source_live=data["status"] == "active",
-                    _source_hash=source_hash(data),
-                    _source_dir=str(directory),
-                )
-                yield
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise HTTPException(409, "无法安全回写 Codex 小队状态") from exc
-        return
-    raise HTTPException(409, "Codex 来源不可用，无法安全回写")
 
 
 def merge_slots(db, current, incoming):
