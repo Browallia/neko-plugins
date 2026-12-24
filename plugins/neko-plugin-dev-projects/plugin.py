@@ -1,9 +1,6 @@
 import asyncio
-import json
-import os
 import plistlib
 import re
-import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,21 +44,6 @@ def loopback_bridge_url(url):
     return url.rstrip("/")
 
 
-def register(path, provider):
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    if path.parent.is_symlink() or path.is_symlink():
-        raise ValueError
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(json.dumps({**provider, "host_pid": os.getpid()}).encode())
-            stream.close()
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-
 def default_catalog():
     path = Path("~/.codex-copilot/models.json").expanduser()
     return str(path)
@@ -70,12 +52,6 @@ def default_catalog():
 class Companion(PluginBase):
     version = None
     bridge = "未检测"
-    registered = None
-
-    @property
-    def path(self):
-        return config.ROOT / "runtime/codex_provider.json"
-
     session = None
 
     def validate_config(self, config):
@@ -101,15 +77,11 @@ class Companion(PluginBase):
     async def on_config_changed(self, old, new):
         if new.get("codex_desktop_sync"):
             await self.probe_desktop()
-        await self.sync_copilot_bridge()
-
-    def unregister(self):
-        if self.registered and config.runtime_codex_provider() == self.registered:
-            self.path.unlink(missing_ok=True)
-        self.registered = None
+        else:
+            self.version = None
+        self.bridge = "待检测" if new.get("copilot_bridge_enabled") else "未开启诊断"
 
     async def on_unload(self):
-        self.unregister()
         if self.session:
             await self.session.__aexit__(None, None, None)
             self.session = None
@@ -124,8 +96,7 @@ class Companion(PluginBase):
     async def sync_copilot_bridge(self):
         cfg = self.ctx.config
         if not cfg["copilot_bridge_enabled"]:
-            self.unregister()
-            self.bridge = "已关闭"
+            self.bridge = "未开启诊断"
             return ActionResult(False, error=self.bridge)
         try:
             provider = config.validate_codex_provider(
@@ -141,7 +112,6 @@ class Companion(PluginBase):
                 raise ValueError
             models = await asyncio.to_thread(codex_catalog.provider_models, provider)
             if not models:
-                self.unregister()
                 self.bridge = "模型目录不可用或没有可见模型"
                 return ActionResult(False, error=self.bridge)
             async with httpx.AsyncClient(timeout=2, trust_env=False, follow_redirects=False) as client:
@@ -152,18 +122,13 @@ class Companion(PluginBase):
                 or health.get("bridge") != "codex-copilot"
                 or health.get("status") != "ok"
             ):
-                self.unregister()
                 self.bridge = "桥身份不匹配或未登录"
                 return ActionResult(False, error=self.bridge)
-            register(self.path, provider)
-            self.registered = provider
         except (ValueError, OSError, httpx.HTTPError):
-            self.unregister()
-            self.bridge = "请检查桥地址、服务和注册文件权限"
+            self.bridge = "请检查桥地址、服务和模型目录"
             return ActionResult(False, error=self.bridge)
         self.bridge = f"已连接，{len(models)} 个可见模型"
-        if config.codex_provider() != provider:
-            self.bridge += "，当前由 config.toml 控制路由"
+        self.bridge += "（仅诊断；模型路由由宿主管理）"
         return ActionResult(True, self.bridge)
 
     async def sync_codex_squads(self):

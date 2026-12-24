@@ -197,6 +197,7 @@ def test_lifecycle(home, gateway, monkeypatch):
                 ID,
                 dict(
                     app_path=str(app),
+                    copilot_bridge_enabled=True,
                     copilot_base_url=gateway,
                     copilot_model_catalog_json=str(home / "models.json"),
                 ),
@@ -204,10 +205,24 @@ def test_lifecycle(home, gateway, monkeypatch):
             )
             await host.enable(ID, True)
             panel = host.get(ID).instance.get_status_panel()
-            assert "1.23" in panel["summary"] and "已连接" in panel["summary"]
+            assert "1.23" in panel["summary"] and "待检测" in panel["summary"]
             for action in ("probe_desktop", "sync_copilot_bridge", "sync_codex_squads"):
                 assert (await host.action(ID, action))["ok"]
+            assert not codex_catalog.provider_for(MODEL)
+            registry = home / "runtime/codex_provider.json"
+            assert not registry.exists()
+            # Models are still discoverable when the host operator configures
+            # the provider; the plugin is not the owner of this routing.
+            owner_config = f"""
+[runtimes.codex.provider]
+name = "codex-copilot"
+base_url = "{gateway}"
+model_catalog_json = "models.json"
+"""
+            (home / "config.toml").write_text(owner_config)
             assert codex_catalog.provider_for(MODEL)["base_url"] == gateway
+            registry.parent.mkdir(exist_ok=True)
+            registry.write_text("host-owned sentinel")
             desktop = importlib.import_module(
                 host.get(ID).modules.namespace + ".projects.desktop"
             )
@@ -228,14 +243,17 @@ def test_lifecycle(home, gateway, monkeypatch):
             await host.configure(
                 ID, {"copilot_model_catalog_json": str(home / "missing.json")}, []
             )
-            assert not config.codex_provider()
             assert not (await host.action(ID, "sync_copilot_bridge"))["ok"]
             await host.configure(
                 ID, {"copilot_model_catalog_json": str(home / "models.json")}, []
             )
-            assert config.codex_provider()
+            assert (await host.action(ID, "sync_copilot_bridge"))["ok"]
+            assert registry.read_text() == "host-owned sentinel"
+            await host.configure(ID, {"copilot_bridge_enabled": False}, [])
             await host.enable(ID, False)
-            assert not (home / "runtime/codex_provider.json").exists()
+            assert registry.read_text() == "host-owned sentinel"
+            assert (home / "config.toml").read_text() == owner_config
+            assert codex_catalog.provider_for(MODEL)["base_url"] == gateway
         finally:
             await host.close()
 
