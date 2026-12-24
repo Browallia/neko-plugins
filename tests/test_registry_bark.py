@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
 import importlib.util
+import io
 import json
+import tarfile
 
 import httpx
 import pytest
@@ -58,9 +60,21 @@ def test_registry_integrity_and_reproducibility(source_registry):
                 "免打扰与触发规则",
             }
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
-        assert installer.pick_package(installer.archive_files(data), key)[
-            1
-        ] == installer.package_files(package)
+        archived = installer.pick_package(installer.archive_files(data), key)[1]
+        assert all(
+            not rel.startswith("ui_src/") and "/ui_src/" not in rel
+            for rel in archived
+        )
+        expected = {
+            rel: content
+            for rel, content in installer.package_files(package).items()
+            if not rel.startswith("ui_src/") and "/ui_src/" not in rel
+        }
+        assert archived == expected
+        if key == DEV_PROJECTS:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                member = archive.getmember(f"{key}/desktop_app_server.mjs")
+                assert member.mode == 0o755
 
 
 def test_projects_manifest_contract(monkeypatch):

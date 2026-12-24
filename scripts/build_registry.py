@@ -1,18 +1,21 @@
 """Build reproducible plugin archives and their host-readable registry."""
 
+import argparse
 import gzip
 import hashlib
 import io
 import json
+import sys
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "plugins"
 DIST = ROOT / "dist"
+EXCLUDED_PARTS = frozenset({"__pycache__", "ui_src", "node_modules"})
 
 
-def build_archive(package):
+def build_archive(package: Path) -> bytes:
     data = io.BytesIO()
     with gzip.GzipFile(fileobj=data, mode="wb", filename="", mtime=0) as zipped:
         with tarfile.open(
@@ -21,7 +24,7 @@ def build_archive(package):
             for source in sorted(package.rglob("*")):
                 relative = source.relative_to(package)
                 if any(
-                    part.startswith(".") or part == "__pycache__"
+                    part.startswith(".") or part in EXCLUDED_PARTS
                     for part in relative.parts
                 ):
                     continue
@@ -31,18 +34,14 @@ def build_archive(package):
                     continue
                 content = source.read_bytes()
                 info = tarfile.TarInfo(f"{package.name}/{relative.as_posix()}")
-                info.mode = (
-                    0o755
-                    if relative.as_posix() == "desktop_app_server.mjs"
-                    else 0o644
-                )
+                info.mode = 0o755 if (source.stat().st_mode & 0o111) else 0o644
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
     return data.getvalue()
 
 
-def build():
-    DIST.mkdir(exist_ok=True)
+def _collect_outputs() -> tuple[dict[str, bytes], str]:
+    archives: dict[str, bytes] = {}
     entries = []
     for package in sorted(PACKAGES.glob("*/plugin.json")):
         manifest = json.loads(package.read_text())
@@ -52,7 +51,7 @@ def build():
             raise ValueError(f"插件目录与 ID 不符 {package.parent}")
         archive = build_archive(package.parent)
         filename = f"{plugin_id}-{version}.tar.gz"
-        (DIST / filename).write_bytes(archive)
+        archives[filename] = archive
         entries.append(
             {
                 "id": plugin_id,
@@ -67,7 +66,7 @@ def build():
                 "sha256": hashlib.sha256(archive).hexdigest(),
             }
         )
-    (ROOT / "registry.json").write_text(
+    registry_text = (
         json.dumps(
             {"registry_version": "1.0", "plugins": entries},
             ensure_ascii=False,
@@ -75,7 +74,50 @@ def build():
         )
         + "\n"
     )
+    return archives, registry_text
+
+
+def build() -> None:
+    DIST.mkdir(exist_ok=True)
+    archives, registry_text = _collect_outputs()
+    for filename, archive in archives.items():
+        (DIST / filename).write_bytes(archive)
+    (ROOT / "registry.json").write_text(registry_text)
+
+
+def check() -> int:
+    archives, registry_text = _collect_outputs()
+    mismatches: list[str] = []
+    for filename, archive in archives.items():
+        target = DIST / filename
+        if not target.is_file() or target.read_bytes() != archive:
+            mismatches.append(f"dist/{filename}")
+    registry_path = ROOT / "registry.json"
+    if not registry_path.is_file() or registry_path.read_text() != registry_text:
+        mismatches.append("registry.json")
+    if mismatches:
+        print(
+            "打包产物或索引已过期，请重新运行 python3 scripts/build_registry.py："
+            + ", ".join(mismatches),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify dist/ archives and registry.json are up to date without writing.",
+    )
+    args = parser.parse_args(argv)
+    if args.check:
+        return check()
+    build()
+    return 0
 
 
 if __name__ == "__main__":
-    build()
+    raise SystemExit(main())
