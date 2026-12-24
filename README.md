@@ -40,11 +40,11 @@ Neko 1.2.0 插件协议以「**主会话轻量**」为核心底盘（零新增�
 
 | 插件 | 最新版本 | 最低宿主版本 | 核心能力 | 亮点与适用场景 |
 | --- | --- | --- | --- | --- |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.1` | `1.2.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
-| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.1` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
-| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.3` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
-| [**自定义模型与代理（Custom Providers）**](plugins/neko-plugin-custom-providers/README.md)<br>`neko-plugin-custom-providers` | `0.1.1` | `1.1.0` | `runtime_provider` `tools` `ui_slots` `views` | 接入 OpenAI / Anthropic 兼容中转站、本地模型网关及宿主托管的独立 Codex Profile（最多 16 个动态实例），通过插件 Vault 隔离管理凭证，供主聊与后台子任务选择及模型发现。 |
-| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.1.0` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md)<br>`neko-plugin-dev-projects` | `1.0.2` | `1.2.0` | `api` `attention` `ui_slots` `tools` `skills` `briefing` | 为多项目研发提供独立「项目」工作台、Squad V2 协作槽位与 Git Worktree 安全合流，联动主会话跨端决策卡，并支持桌面原生选模、成员会话自动收口与 MCP 桥。 |
+| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md)<br>`neko-plugin-apple-health` | `0.5.2` | `0.9.0` | `webhooks` `tools` `hooks` `ui_slots` `skills` `views` `briefing` | 本地同步苹果健康与体能训练（支持 Health Auto Export 坚果云 WebDAV、直连 Webhook 推送与历史归档导入），自带日常/周度健康分析 Skill、声明式概览看板 + 离线睡眠节律看板，以及每日/每周健康简报。 |
+| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md)<br>`neko-plugin-bark` | `0.1.4` | `0.5.0` | `channel` `hooks` `tools` `ui_slots` | 通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认与安全审批分类推送。 |
+| [**自定义模型与代理（Custom Providers）**](plugins/neko-plugin-custom-providers/README.md)<br>`neko-plugin-custom-providers` | `0.1.2` | `1.1.0` | `runtime_provider` `tools` `ui_slots` `views` | 接入 OpenAI / Anthropic 兼容中转站、本地模型网关及宿主托管的独立 Codex Profile（最多 16 个动态实例），通过插件 Vault 隔离管理凭证，供主聊与后台子任务选择及模型发现。 |
+| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md)<br>`neko-plugin-tunnel` | `0.1.1` | `0.6.0` | `service` `tools` `ui_slots` | 零服务器成本的家庭主机远程 HTTPS 隧道（支持 Cloudflare Tunnel 与 Tailscale Serve），提供一键启停、安全自检与手机扫码连接。 |
 
 ---
 
@@ -200,8 +200,8 @@ neko-plugins/
 - **受支持的扩展属性**：`x-secret`、`x-widget`、`x-group`、`x-tier`（`primary` / `advanced`）、`x-collapsed`、`x-placeholder`、`x-enum-labels`、`x-visible-when`、`x-required-when`。
 - **控件渲染规则（与宿主前端实测一致）**：
   - `x-widget` 显式识别 `segmented`（分段切换）、`textarea`（多行文本）、`time`（时间输入）、`url`（URL 输入）；
-  - **单选下拉**：声明了 `enum` 的字符串字段默认渲染为下拉选择框（可配 `x-enum-labels` 提供中文文案）；
-  - **多选复选框**：宿主根据 `type: "array"` 且包含 `items.enum` **自动渲染多选框**（可在字段或 `items` 上提供 `x-enum-labels`），前端并未单独分支判断 `x-widget: "multiselect"`。
+  - **单选下拉**：声明了 `enum` 的字符串字段默认渲染为下拉选择框，在字段上用 `x-enum-labels` 为每个选项声明中文标签；
+  - **多选复选框**：宿主根据 `type: "array"` 且包含 `items.enum` **自动渲染多选框**，在 `items` 上用 `x-enum-labels` 为每个选项声明中文标签，无需声明 `x-widget: "multiselect"`。
 - **字段名与条件约束**：字段名不得以 `_configured` 结尾；所有条件表达式（`x-visible-when` / `x-required-when` / `match_config`）严禁引用 `x-secret` 字段。
 
 #### `get_status_panel()` 状态面板与 `ActionResult.data.copy_items` 契约
@@ -405,6 +405,7 @@ return {
 
 - **清单字段约束**：`target_offset_days`（仅 `daily`）为 `-30` 至 `0` 的整数（默认 `-1`）；`priority` 为 `0–100`（越小越靠前）；`supports_history` 声明是否支持历史日期/历史周回看。
 - **返回结构（`BriefingSection`）**：包含 `section_id`、`title`、`subtitle`、`status`（`ok`/`empty`/`stale`/`error`）、`badge`、`summary`、`metrics`（≤ **4** 项）、`highlights`（≤ **3** 条）、`alerts`（≤ **3** 条）、`sparkline`（≤ **31** 点）、`detail_view`（`{"view_id", "params", "label"}`）、`ask_prompt` 与 `data_as_of`。
+- **声明式展示**：简报图标由清单 `icon` 指定（支持 `activity`、`folder-git-2`、`heart-pulse`、`puzzle`）；有趋势时由提供者返回 `sparkline: {"label": "每日耗时", "values": [1, 2], "unit": "小时"}`，无可用趋势时省略。
 - **只查本地快读（≤ 3.0 秒）**：宿主对单插件采集施加 `BRIEFING_TIMEOUT = 3.0s` 超时隔离；仅读取插件本地库或轻量缓存，**严禁在简报构建中阻塞发起慢速外网同步**。
 - **空数据降级与详情抽屉**：目标日/周无数据时返回 `status="empty"` 或 `None`，严禁抛未捕获异常；非连续数据源若回退至最近有效日，须在 `subtitle` 与 `data_as_of` 如实标注；复杂图表通过 `detail_view` 打开 `briefing_drawer` 详情抽屉。
 - **1.2.0 聚合现状与 `attention(level="digest")` 边界**：
@@ -429,7 +430,7 @@ return {
   "weekly": {
     "enabled_by_default": true,
     "title": "每周趋势复盘",
-    "icon": "calendar",
+    "icon": "activity",
     "supports_history": true,
     "priority": 30
   }

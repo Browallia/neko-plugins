@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-apple-health",
   "name": "苹果健康与健身记录",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "本地同步苹果健康与体能训练，支持 Health Auto Export 基础版（坚果云 WebDAV）、高级版（直连推送）和历史归档导入。",
   "author": {
     "name": "Neko PA contributors"
@@ -69,7 +69,7 @@
           "webhook": "高级版（直连推送）"
         },
         "x-tier": "primary",
-        "description": "基础版（¥22 买断）通过两步 iPhone 快捷指令上传至坚果云，由 Neko 定时拉取。高级版通过 Health Auto Export 的 REST API 自动化直接推送至 Neko。"
+        "description": "基础版从坚果云拉取数据，高级版由 Health Auto Export 直接推送。"
       },
       "pull_interval_minutes": {
         "type": "integer",
@@ -245,6 +245,13 @@
           "daily_sleep_hours",
           "target_weight_kg"
         ],
+        "x-enum-labels": {
+          "daily_steps": "每日步数",
+          "weekly_running_km": "每周跑步距离（公里）",
+          "weekly_workouts": "每周锻炼次数",
+          "daily_sleep_hours": "每日睡眠时长（小时）",
+          "target_weight_kg": "目标体重（公斤）"
+        },
         "x-group": "健身目标",
         "x-widget": "select",
         "x-collapsed": true,

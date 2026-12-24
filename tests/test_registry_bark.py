@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import tarfile
 
 import httpx
@@ -17,6 +18,29 @@ from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, "neko-plugin-custom-providers"}
 
 
+@pytest.mark.parametrize("plugin_id", sorted(PLUGIN_IDS))
+def test_official_config_declares_chinese_labels(plugin_id):
+    manifest = load_manifest(REPO / "plugins" / plugin_id)
+    for name, field in manifest["config_schema"]["properties"].items():
+        location = f"{plugin_id}.{name}"
+        assert re.search(r"[\u4e00-\u9fff]", field.get("title", "")), location
+        if description := field.get("description"):
+            assert re.search(r"[\u4e00-\u9fff]", description), location
+            assert not re.search(
+                r"Device Key|Cloudflare Tunnel Token|\b(?:active|timeSensitive|passive)=",
+                description,
+            ), location
+        for options in (field, field.get("items", {})):
+            if "enum" not in options:
+                continue
+            labels = options["x-enum-labels"]
+            assert set(labels) == set(options["enum"]), location
+            assert all(re.search(r"[\u4e00-\u9fff]", label) for label in labels.values()), location
+    for tool in manifest.get("tools", []):
+        assert tool["exposure"] == "secondary"
+        assert len(f"plugin__{plugin_id}__{tool['name']}") <= 64
+
+
 def test_projects_registry_archive_installs_and_loads(root):
     async def check():
         host = await new_host(root)
@@ -25,6 +49,21 @@ def test_projects_registry_archive_installs_and_loads(root):
             assert instance is not None
             files = host.get(DEV_PROJECTS).files
             assert b"messageTurnIds" in files["projects/desktop_bridge.py"]
+            for period, key, start in (
+                ("daily", "2026-12-20", "2026-12-19"),
+                ("weekly", "2026-W51", "2026-12-14"),
+            ):
+                section, = await host.collect_briefing_sections(
+                    period_type=period,
+                    period_key=key,
+                    start_date=start,
+                    end_date="2026-12-20",
+                    plugin_id=DEV_PROJECTS,
+                )
+                assert section["status"] == "empty"
+                assert section["title"] == "研发项目"
+                assert section["icon"] == "folder-git-2"
+                assert section["sparkline"] is None
         finally:
             await host.close()
 
@@ -342,7 +381,6 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     from backend.plugins.manifest import markdown_path
 
     entries = installer.registry_entries(source_registry.read_bytes())
-    assert entries[APPLE]["latest_version"] == "0.5.1"
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])

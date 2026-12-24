@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-bark",
   "name": "Bark iOS 推送",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认和安全审批分类推送。",
   "author": {
     "name": "Neko PA contributors"
@@ -50,8 +50,8 @@
       },
       "device_key": {
         "type": "string",
-        "title": "Device Key",
-        "description": "从 iPhone 的 Bark App 复制 Device Key，凭证以 0600 权限单独保存在服务端。",
+        "title": "设备密钥",
+        "description": "从 iPhone 上的 Bark 应用首页复制设备密钥。",
         "x-secret": true,
         "x-group": "连接配置",
         "minLength": 8,
@@ -81,19 +81,36 @@
           "newmail",
           "telegraph"
         ],
+        "x-enum-labels": {
+          "": "关闭提示音",
+          "alarm": "警报",
+          "anticipate": "期待",
+          "bell": "铃声",
+          "calypso": "卡利普索",
+          "chime": "风铃",
+          "glass": "玻璃轻响",
+          "minuet": "小步舞曲",
+          "newmail": "新邮件",
+          "telegraph": "电报"
+        },
         "x-widget": "select",
         "x-group": "通知样式"
       },
       "default_level": {
         "type": "string",
         "title": "默认提醒级别",
-        "description": "active=亮屏提示，timeSensitive=时效性通知（可穿透专注模式），passive=静默收纳。",
+        "description": "普通提醒会亮屏，时效性提醒可在允许时穿透专注模式，静默提醒只进入通知中心。",
         "default": "active",
         "enum": [
           "active",
           "timeSensitive",
           "passive"
         ],
+        "x-enum-labels": {
+          "active": "普通提醒",
+          "timeSensitive": "时效性提醒",
+          "passive": "静默提醒"
+        },
         "x-widget": "select",
         "x-group": "通知样式"
       },
@@ -149,7 +166,16 @@
             "todo.due",
             "approval.required",
             "dreaming.report_ready"
-          ]
+          ],
+          "x-enum-labels": {
+            "subtask.completed": "后台子任务完成",
+            "subtask.failed": "后台子任务失败",
+            "subtask.stalled": "后台子任务卡住",
+            "echo.due": "复盘到期",
+            "todo.due": "待办到期",
+            "approval.required": "需要安全审批",
+            "dreaming.report_ready": "梦境报告已生成"
+          }
         },
         "x-widget": "multiselect",
         "x-group": "免打扰与触发规则",

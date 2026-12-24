@@ -1483,7 +1483,6 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["version"] == "0.5.1"
     assert manifest["min_pa_version"] == "0.9.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
@@ -1513,7 +1512,6 @@ def test_manifest_skills_and_host_loading(root):
 
     pkg = REPO / "plugins" / APPLE
     manifest = load_manifest(pkg)
-    assert manifest["version"] == "0.5.1"
     assert manifest["min_pa_version"] == "0.9.0"
     assert {"skills", "views", "briefing"} <= set(manifest["capabilities"])
     assert "daily" in manifest["briefing"] and "weekly" in manifest["briefing"]
@@ -1585,6 +1583,8 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             daily_empty = await daily_sections()
             assert len(daily_empty) == 1
             assert daily_empty[0]["status"] == "empty"
+            assert daily_empty[0]["icon"] == "heart-pulse"
+            assert daily_empty[0]["sparkline"] is None
             assert daily_empty[0]["detail_view"]["view_id"] == "daily_dashboard"
 
             weekly_empty = await host.collect_briefing_sections(
@@ -1597,6 +1597,8 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             )
             assert len(weekly_empty) == 1
             assert weekly_empty[0]["status"] == "empty"
+            assert weekly_empty[0]["icon"] == "activity"
+            assert weekly_empty[0]["sparkline"] is None
 
             # Populate 25 days of realistic metrics, sleep & workouts + goals
             plugin.store.goal("set", "weekly_workouts", 4)
@@ -1672,7 +1674,12 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             assert metrics["步数"] == fallback_metrics["步数"] == "8,900"
             assert any("静息心率 55 bpm" in h for h in sec["highlights"])
             assert any("合计 42 分钟" in h for h in sec["highlights"])
-            assert sec["sparkline"]["values"][-2:] == [10.2, 6.8]
+            assert sec["icon"] == "heart-pulse"
+            assert sec["sparkline"] == {
+                "label": "近 7 天睡眠时长",
+                "values": [7.3] * 5 + [10.2, 6.8],
+                "unit": "小时",
+            }
             for day, values in (("2026-12-19", fallback_metrics), ("2026-12-20", metrics)):
                 recovery = await plugin.invoke_tool(
                     "health_recovery_analysis", {"days": 1, "end_date": day}
@@ -1691,6 +1698,12 @@ def test_briefing_daily_and_weekly_empty_and_populated(root):
             assert len(weekly) == 1
             wsec = weekly[0]
             assert wsec["status"] == "ok"
+            assert wsec["icon"] == "activity"
+            assert wsec["sparkline"] == {
+                "label": "本周每日睡眠时长",
+                "values": [7.3] * 5 + [10.2, 6.8],
+                "unit": "小时",
+            }
             assert "本周" in wsec["title"] or "每周" in wsec["title"]
             assert any("目标进度" in h for h in wsec["highlights"])
             assert any("下周建议" in h for h in wsec["highlights"])

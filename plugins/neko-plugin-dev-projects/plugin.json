@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目与桌面伴侣",
   "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -37,8 +37,8 @@
     "properties": {
       "import_legacy_database": {
         "type": "boolean",
-        "title": "启用时从旧版 dev-projects 只读导入",
-        "description": "只在本插件项目表为空时迁入。默认不访问旧版插件数据目录。",
+        "title": "从旧版插件只读导入",
+        "description": "开启后仅在项目表为空时从旧版研发项目插件迁入数据。",
         "default": false,
         "x-tier": "advanced"
       },
@@ -144,10 +144,16 @@
     "skills/dev-projects.md"
   ],
   "briefing": {
-    "supports_daily": true,
-    "supports_weekly": true,
-    "title": "研发项目",
-    "enabled_by_default": true
+    "daily": {
+      "enabled_by_default": true,
+      "title": "研发项目",
+      "icon": "folder-git-2"
+    },
+    "weekly": {
+      "enabled_by_default": true,
+      "title": "研发项目",
+      "icon": "folder-git-2"
+    }
   },
   "tools": [
     {

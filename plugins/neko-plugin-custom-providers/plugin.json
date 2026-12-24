@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-custom-providers",
   "name": "自定义模型与代理（Custom Providers）",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
   "author": {
     "name": "Neko contributors"
@@ -148,28 +148,37 @@
     "properties": {
       "default_timeout_sec": {
         "type": "integer",
+        "title": "默认请求超时（秒）",
         "minimum": 1,
         "maximum": 600,
-        "default": 180
+        "default": 180,
+        "x-tier": "advanced"
       },
       "model_cache_ttl_sec": {
         "type": "integer",
+        "title": "模型列表缓存时长（秒）",
         "minimum": 1,
         "maximum": 3600,
-        "default": 60
+        "default": 60,
+        "x-tier": "advanced"
       },
       "allow_loopback_http": {
         "type": "boolean",
-        "default": true
+        "title": "允许本机回环地址使用 HTTP",
+        "description": "非回环地址始终要求使用 HTTPS。",
+        "default": true,
+        "x-tier": "advanced"
       },
       "quick_edit_json": {
         "type": "string",
         "title": "多实例 JSON 草稿（不要填写凭证值）",
-        "maxLength": 65536
+        "maxLength": 65536,
+        "x-widget": "textarea",
+        "x-tier": "advanced"
       },
       "credential_name": {
         "type": "string",
-        "title": "草稿中的凭证引用"
+        "title": "凭证引用名称"
       },
       "credential_value": {
         "type": "string",
@@ -182,18 +191,25 @@
       },
       "wizard_protocol": {
         "type": "string",
-        "title": "标准协议",
+        "title": "接口协议",
         "default": "openai-chat",
         "enum": [
           "openai-chat",
           "openai-responses",
           "anthropic-messages",
           "codex-cli-profile"
-        ]
+        ],
+        "x-enum-labels": {
+          "openai-chat": "OpenAI 聊天补全接口",
+          "openai-responses": "OpenAI 响应接口",
+          "anthropic-messages": "Anthropic 消息接口",
+          "codex-cli-profile": "独立 Codex CLI 配置"
+        }
       },
       "wizard_url": {
         "type": "string",
-        "title": "服务 URL"
+        "title": "服务地址",
+        "x-widget": "url"
       },
       "wizard_model": {
         "type": "string",

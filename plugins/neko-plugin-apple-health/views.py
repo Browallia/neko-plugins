@@ -434,7 +434,7 @@ def build_daily_briefing(
 
     spark_vals = [float(row["total_sleep_hours"]) for row in sleep_rows]
     sparkline = (
-        {"label": "近7日睡眠", "values": spark_vals, "unit": "h"}
+        {"label": "近 7 天睡眠时长", "values": spark_vals, "unit": "小时"}
         if len(spark_vals) >= 2
         else None
     )
@@ -656,7 +656,7 @@ def build_weekly_briefing(
         if r.get("total_sleep_hours") is not None
     ]
     sparkline = (
-        {"label": "本周睡眠", "values": spark_vals, "unit": "h"}
+        {"label": "本周每日睡眠时长", "values": spark_vals, "unit": "小时"}
         if len(spark_vals) >= 2
         else None
     )

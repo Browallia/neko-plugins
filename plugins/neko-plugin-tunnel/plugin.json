@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-tunnel",
   "name": "家庭主机远程连接",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "零服务器成本的家庭主机远程 HTTPS 隧道插件，支持 Cloudflare Tunnel 与 Tailscale Serve，提供一键启停、安全自检与手机扫码连接。",
   "author": {
     "name": "Neko PA contributors"
@@ -36,7 +36,7 @@
       "mode": {
         "type": "string",
         "title": "远程连接模式",
-        "description": "Tailscale Serve 纯免费且零公网暴露（手机需装 Tailscale，不与代理 App 共存）；Cloudflare Named 固定自有域名、手机免装客户端；Cloudflare Quick 零域名临时体验（重启换域名，不适合长期 PWA）。",
+        "description": "私网访问需在手机安装 Tailscale，固定隧道需自有域名，临时隧道重启会更换地址。",
         "default": "tailscale_serve",
         "enum": [
           "tailscale_serve",
@@ -46,22 +46,23 @@
         "x-widget": "select",
         "x-group": "连接模式",
         "x-enum-labels": {
-          "tailscale_serve": "Tailscale Serve（零域名 · 私有组网 · 推荐）",
-          "cloudflare_named": "Cloudflare Named Tunnel（自有域名 · 持久化 PWA）",
-          "cloudflare_quick": "Cloudflare Quick Tunnel（免域名 · 临时体验）"
+          "tailscale_serve": "Tailscale 私网访问（推荐）",
+          "cloudflare_named": "Cloudflare 固定隧道",
+          "cloudflare_quick": "Cloudflare 临时隧道"
         }
       },
       "auto_start": {
         "type": "boolean",
         "title": "随 Neko 启动自动建立隧道",
-        "description": "开启后，每次 Neko 启动并加载本插件时自动拉起隧道；关闭后仅在手动点击「启动隧道」时建立连接。",
+        "description": "关闭时需手动点击「启动隧道」。",
         "default": false,
-        "x-group": "连接模式"
+        "x-group": "连接模式",
+        "x-tier": "advanced"
       },
       "cloudflare_tunnel_token": {
         "type": "string",
-        "title": "Cloudflare Tunnel Token",
-        "description": "从 Cloudflare Zero Trust → Networks → Tunnels 复制的隧道令牌。凭证以 0600 权限单独存储，并通过隔离环境变量 TUNNEL_TOKEN 注入进程，绝不落明文配置或命令行。",
+        "title": "Cloudflare 隧道令牌",
+        "description": "在 Cloudflare Zero Trust 的「网络 → 隧道」中复制固定隧道的令牌。",
         "x-secret": true,
         "x-group": "Cloudflare 配置",
         "x-visible-when": {
@@ -76,7 +77,7 @@
       "cloudflare_public_hostname": {
         "type": "string",
         "title": "固定访问域名（HTTPS）",
-        "description": "在 Cloudflare 控制台为该隧道绑定的公开访问地址（例如 https://neko.example.com），用于展示二维码、生成跳转链接和一键健康自检。",
+        "description": "填写在 Cloudflare 控制台为隧道绑定的 HTTPS 访问地址。",
         "default": "",
         "x-widget": "url",
         "x-group": "Cloudflare 配置",
@@ -91,7 +92,7 @@
       "cloudflare_protocol": {
         "type": "string",
         "title": "传输协议",
-        "description": "默认 auto 自动协商；若家庭宽带对 UDP 限速或 QUIC 不稳，可切换为 http2。",
+        "description": "默认自动选择；若 UDP 受限或 QUIC 不稳定，可改用 HTTP/2。",
         "default": "auto",
         "enum": [
           "auto",
@@ -100,6 +101,12 @@
         ],
         "x-widget": "select",
         "x-group": "Cloudflare 配置",
+        "x-tier": "advanced",
+        "x-enum-labels": {
+          "auto": "自动选择",
+          "http2": "HTTP/2（基于 TCP）",
+          "quic": "QUIC（基于 UDP）"
+        },
         "x-visible-when": {
           "mode": [
             "cloudflare_named",
@@ -109,8 +116,8 @@
       },
       "acknowledge_quick_ephemeral": {
         "type": "boolean",
-        "title": "我已知晓 Quick 模式重启会更换随机域名（仅用于临时体验）",
-        "description": "Quick Tunnel 每次重启都会分配新的 trycloudflare.com 地址，原有 iOS 主屏 PWA 与快捷指令将失效。",
+        "title": "我已知晓临时隧道重启会更换地址",
+        "description": "更换地址后，旧的主屏幕入口和快捷指令将失效。",
         "default": false,
         "x-group": "Cloudflare 配置",
         "x-visible-when": {
@@ -122,11 +129,12 @@
       "tailscale_https_port": {
         "type": "integer",
         "title": "Tailscale HTTPS 监听端口",
-        "description": "默认 443（访问地址无需带端口号，如 https://mac-mini.tail123.ts.net）。若 443 已被同机其他服务占用，可改用 8443 或 10000。",
+        "description": "默认使用 443，若已被占用可改用 8443 或 10000。",
         "default": 443,
         "minimum": 443,
         "maximum": 65535,
         "x-group": "Tailscale 配置",
+        "x-tier": "advanced",
         "x-visible-when": {
           "mode": [
             "tailscale_serve"
@@ -136,20 +144,22 @@
       "binary_override": {
         "type": "string",
         "title": "自定义可执行文件路径（可选）",
-        "description": "留空则使用宿主 PATH。可填写 PATH 之外的绝对路径，文件名须与当前模式的 CLI 一致，允许指向普通可执行文件的符号链接。",
+        "description": "留空则从宿主的 PATH 查找，也可填写当前模式对应程序的绝对路径。",
         "default": "",
         "maxLength": 256,
         "x-group": "高级与运维",
+        "x-tier": "advanced",
         "x-placeholder": "/opt/homebrew/bin/cloudflared"
       },
       "max_restart_attempts": {
         "type": "integer",
         "title": "异常崩溃最大自动重连次数",
-        "description": "子进程异常退出时按指数退避（2s → 4s → 8s → 16s → 30s）自动重连，超过上限后进入降级状态等待人工检查。",
+        "description": "子进程异常退出后会逐步延长重试间隔，达到上限后需手动检查。",
         "default": 5,
         "minimum": 0,
         "maximum": 20,
-        "x-group": "高级与运维"
+        "x-group": "高级与运维",
+        "x-tier": "advanced"
       }
     }
   },
