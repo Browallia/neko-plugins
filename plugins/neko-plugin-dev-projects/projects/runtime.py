@@ -473,7 +473,10 @@ class Conversation:
 
     async def execute(self):
         p, s = self.project, self.slot
-        if not s and self.executor == host.ctx.runtime.run_turn:
+        if not s and p.get("_source_dir"):
+            if not p.get("anchor_thread_id") or p.get("anchor_provider") != "codex":
+                await self.finalize("原主会话通道不可用，未发送。", "failed")
+                return
             bridged = await desktop_bridge.send_anchor_turn(
                 p, self.row, self.cancel, self.delta, self.step
             )
@@ -484,9 +487,8 @@ class Conversation:
                     await self.finalize(bridged.text, "done")
                     await asyncio.to_thread(codex_sync.sync, self.pid, anchor_only=True)
                 return
-            if p.get("_source_dir") and not p.get("anchor_thread_id"):
-                await self.finalize("原主会话通道不可用，未发送。", "failed")
-                return
+            # None is a pre-delivery result only. Resume the bound Codex
+            # session below with require_session=True; never create a new one.
         workdir = await asyncio.to_thread(git.workdir, p, s)
         thread = s["thread_id"] if s else p["anchor_thread_id"]
         readonly = not s or s["read_only"]

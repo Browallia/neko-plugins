@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 from pathlib import Path
 from urllib.parse import quote
 
@@ -15,6 +16,11 @@ _ACTIVE_STATES = frozenset({"running", "active", "inProgress", "waitingOnApprova
 _INTERACTIVE_WAIT_STATES = frozenset({"waitingOnApproval", "waitingOnUserInput"})
 _BUSY_WAIT_TIMEOUT_SEC = 6.0
 _BUSY_POLL_INTERVAL_SEC = 0.4
+_POLL_INTERVAL_SEC = 0.18
+_DEFAULT_BRIDGE_TIMEOUT_SEC = 300.0
+_MAX_BRIDGE_TIMEOUT_SEC = 900.0
+_FAILURE_STATES = frozenset({"failed", "error", "cancelled", "canceled", "interrupted", "aborted"})
+_DONE_STATES = frozenset({"idle", "completed", "done"})
 
 
 def _extract_error_reason(resp: httpx.Response) -> str:
@@ -44,7 +50,8 @@ def studio_endpoint(project: dict) -> tuple[str, str] | None:
         state_file = root / str(project["id"]) / "state.json"
         studio_file = root / "studio.json"
         if (
-            state_file.is_symlink()
+            state_file.parent.is_symlink()
+            or state_file.is_symlink()
             or not state_file.is_file()
             or studio_file.is_symlink()
             or not studio_file.is_file()
@@ -108,6 +115,33 @@ async def send_anchor_turn(
     Return None for an unavailable endpoint or denied/missing feed before sending.
     The caller can then resume the local CLI session (`require_session=True`).
     """
+    configured = float(config.SUBTASK_TIMEOUT)
+    budget = (
+        min(configured, _MAX_BRIDGE_TIMEOUT_SEC)
+        if math.isfinite(configured) and configured > 0
+        else _DEFAULT_BRIDGE_TIMEOUT_SEC
+    )
+    if cancel_event.is_set():
+        return RunnerResult(text=None, error="已取消发送。")
+    turn = asyncio.create_task(_send_anchor_turn(project, row, cancel_event, on_delta, on_step))
+    cancelled = asyncio.create_task(cancel_event.wait())
+    try:
+        # HTTPX timeouts are per I/O operation. Bound the entire turn (including
+        # a hung response or callback) independently of HTTP progress.
+        async with asyncio.timeout(budget):
+            await asyncio.wait((turn, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            if cancelled.done():
+                return RunnerResult(text=None, error="已停止等待桌面主会话，请在桌面窗口核实投递和进展。")
+            return turn.result()
+    except TimeoutError:
+        return RunnerResult(text=None, error="桌面主会话操作超时，请在桌面窗口核实投递和进展。")
+    finally:
+        for task in (turn, cancelled):
+            task.cancel()
+        await asyncio.gather(turn, cancelled, return_exceptions=True)
+
+
+async def _send_anchor_turn(project, row, cancel_event, on_delta, on_step):
     target = await asyncio.to_thread(studio_endpoint, project)
     if target is None:
         return None
@@ -192,6 +226,8 @@ async def send_anchor_turn(
             if isinstance(item, dict) and isinstance(item.get("id"), str)
         }
 
+        if cancel_event.is_set():
+            return RunnerResult(text=None, error="已取消发送。")
         try:
             resp = await client.post(
                 send_url,
@@ -230,55 +266,60 @@ async def send_anchor_turn(
             or not isinstance(receipt.get("turnId"), str) or not receipt["turnId"]):
             return RunnerResult(text=None, error="桌面主会话回执不匹配，投递状态未知，请核实后再操作。")
 
+        feed_has_turn_ids = strict_turn_ids
         streamed = ""
         latest_text = ""
         idle_polls = 0
         saw_running = False
-        saw_new_user = False
+        saw_scoped_message = False
         seen_step_states: dict[str, tuple[str, str]] = {}
-        configured_timeout = float(config.SUBTASK_TIMEOUT)
-        deadline = (
-            None
-            if configured_timeout <= 0
-            else loop.time() + max(60.0, configured_timeout)
-        )
-
-        while not cancel_event.is_set() and (deadline is None or loop.time() < deadline):
-            await asyncio.sleep(0.18)
-            if cancel_event.is_set():
-                break
+        while True:
+            await asyncio.sleep(_POLL_INTERVAL_SEC)
             try:
                 poll = await client.get(feed_url, headers=auth_headers)
                 if not poll.is_success:
                     return RunnerResult(text=None, error=f"读取桌面回复失败（HTTP {poll.status_code}）")
                 feed = poll.json()
-            except (httpx.HTTPError, ValueError):
-                continue
+                messages = feed.get("messages") if isinstance(feed, dict) else None
+                if not isinstance(messages, list):
+                    raise ValueError
+            except httpx.HTTPError as exc:
+                return RunnerResult(text=None, error=f"读取桌面回复失败（{type(exc).__name__}）")
+            except ValueError:
+                return RunnerResult(text=None, error="桌面回复格式无效，请在桌面窗口核实进展。")
 
-            messages = [m for m in (feed.get("messages") or []) if isinstance(m, dict)]
+            messages = [m for m in messages if isinstance(m, dict)]
             if feed.get("threadId") != project.get("anchor_thread_id"):
                 return RunnerResult(text=None, error="桌面主会话线程已变化，无法确认回复。")
             status = str(feed.get("status") or "")
             if status in _INTERACTIVE_WAIT_STATES:
                 return RunnerResult(text=None, error="消息已发送，请在桌面原会话处理审批或交互确认。")
+            if status in _FAILURE_STATES:
+                return RunnerResult(text=None, error="桌面主会话异常结束，请在桌面窗口核实进展。")
             if status in _ACTIVE_STATES:
                 saw_running = True
 
             new_msgs = [m for m in messages if m.get("id") not in baseline_ids]
-            feed_has_turn_ids = strict_turn_ids or feed.get("messageTurnIds") is True or any(
+            has_turn_ids = feed.get("messageTurnIds") is True or any(
                 isinstance(m.get("turnId"), str) and m.get("turnId") for m in new_msgs
             )
+            if has_turn_ids and not feed_has_turn_ids:
+                # Discard unscoped evidence once this peer starts reporting IDs.
+                feed_has_turn_ids = True
+                latest_text = ""
+                saw_scoped_message = False
+                idle_polls = 0
             scoped_msgs = (
                 [m for m in new_msgs if m.get("turnId") == receipt["turnId"]]
                 if feed_has_turn_ids
                 else new_msgs
             )
-            if any(m.get("role") == "user" for m in scoped_msgs):
-                saw_new_user = True
+            saw_scoped_message |= bool(scoped_msgs)
             assistant_candidates = [m for m in scoped_msgs if m.get("role") == "assistant"]
             if assistant_candidates:
                 current = assistant_candidates[-1]
-                for raw_act in current.get("activities") or []:
+                activities = current.get("activities")
+                for raw_act in activities if isinstance(activities, list) else []:
                     mapped = _map_activity(raw_act)
                     if mapped:
                         sig = (mapped["status"], mapped["summary"])
@@ -297,21 +338,13 @@ async def send_anchor_turn(
                             if on_delta is not None:
                                 await on_delta(diff)
 
-            ready_to_finish = (
-                saw_new_user if feed_has_turn_ids else (saw_running or saw_new_user or bool(latest_text))
-            )
-            # A fast turn may finish between polls. Allow a short grace
-            # period for its final answer to appear in the feed.
-            idle_polls = idle_polls + 1 if feed_has_turn_ids and saw_new_user and status == "idle" else 0
-            if ready_to_finish and status not in _ACTIVE_STATES:
-                if latest_text:
-                    return RunnerResult(
-                        text=latest_text,
-                        meta={"thread_id": str(feed.get("threadId") or project["anchor_thread_id"])},
-                    )
-                if saw_running or idle_polls >= 3:
-                    return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")
-
-        if cancel_event.is_set():
-            return RunnerResult(text=None, error="已停止等待桌面主会话回复。")
-        return RunnerResult(text=None, error="等待桌面主会话回复超时，请在桌面窗口查看进展。")
+            # With turn IDs, require evidence for this receipt before treating
+            # idle as completion. Legacy feeds can only use observed activity.
+            observed = saw_scoped_message or (not feed_has_turn_ids and saw_running)
+            if status in _DONE_STATES and latest_text:
+                return RunnerResult(text=latest_text, meta={"thread_id": project["anchor_thread_id"]})
+            # A fast turn can finish between polls; give its final answer a
+            # short grace period to appear after the feed first reports idle.
+            idle_polls = idle_polls + 1 if observed and status in _DONE_STATES else 0
+            if idle_polls >= 3:
+                return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")

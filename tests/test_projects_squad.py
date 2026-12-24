@@ -2813,7 +2813,8 @@ def test_decision_requires_current_card_option(
         assert resolved["resolution_text"] == "已关闭"
 
 
-def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live, monkeypatch):
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live, monkeypatch, code):
     import httpx
 
     assert sync_desktop(client) == ["desk"]
@@ -2822,7 +2823,7 @@ def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live,
 
     async def denied(self, request, **kwargs):
         methods.append(request.method)
-        return httpx.Response(401)
+        return httpx.Response(code)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", denied)
     url = BASE + "/desk/messages"
@@ -2832,6 +2833,94 @@ def test_imported_anchor_preflight_denied_resumes_same_cli_session(client, live,
     task, = client.calls
     assert task["require_session"] and task["native_session_id"] == "desktop"
     assert client.get(url).json()["messages"][-1]["status"] == "done"
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_imported_anchor_post_failure_never_runs_cli(client, live, monkeypatch, code):
+    import httpx
+
+    assert sync_desktop(client) == ["desk"]
+    (live.parent.parent / "studio.json").write_text(json.dumps({"port": 1234, "token": "test"}))
+    methods = []
+
+    async def send(self, request, **kwargs):
+        methods.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json=dict(threadId="desktop", messages=[], status="idle"))
+        return httpx.Response(code)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    url = BASE + "/desk/messages"
+    assert client.post(url, json={"text": "继续", "request_id": str(uuid4())}).is_success
+    wait_until(lambda: not module("runtime")._workers)
+    assert methods == ["GET", "POST"] and not client.calls
+    assert client.get(url).json()["messages"][-1]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "outcome,error,polls",
+    [
+        ("idle", "未返回文本", 3),
+        ("legacy-idle", "未返回文本", 3),
+        ("waitingOnApproval", "审批", 1),
+        ("waitingOnUserInput", "交互确认", 1),
+        ("interrupted", "异常结束", 1),
+        ("invalid-feed", "格式无效", 1),
+        ("network-error", "ReadError", 1),
+        ("hung", "超时", 1),
+        ("cancel", "已停止等待", 1),
+    ],
+)
+def test_anchor_bridge_polling_has_bounded_terminal_results(client, monkeypatch, outcome, error, polls):
+    import httpx
+
+    bridge = module("desktop_bridge")
+    monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", SECRET))
+    monkeypatch.setattr(bridge.config, "SUBTASK_TIMEOUT", 0)
+    monkeypatch.setattr(bridge, "_DEFAULT_BRIDGE_TIMEOUT_SEC", 0.2)
+    monkeypatch.setattr(bridge, "_POLL_INTERVAL_SEC", 0)
+    row = dict(reply_to=None, text="消息", request_id="id")
+    calls = []
+
+    async def run():
+        cancel_event = asyncio.Event()
+        poll_closed = asyncio.Event()
+        strict = outcome != "legacy-idle"
+
+        async def send(self, request, **kwargs):
+            calls.append(request.method)
+            if len(calls) == 1:
+                return httpx.Response(200, json=dict(threadId="thread", messages=[], messageTurnIds=strict))
+            if request.method == "POST":
+                return httpx.Response(200, json=dict(sent=True, threadId="thread", requestId="id", turnId="turn"))
+            if outcome == "invalid-feed":
+                return httpx.Response(200, json=["invalid"])
+            if outcome == "network-error":
+                raise httpx.ReadError(SECRET)
+            if outcome in {"hung", "cancel"}:
+                if outcome == "cancel":
+                    cancel_event.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    poll_closed.set()
+            msg = dict(id="user", role="user")
+            if strict:
+                msg["turnId"] = "turn"
+            return httpx.Response(200, json=dict(
+                threadId="thread", messages=[msg], status="idle" if outcome == "legacy-idle" else outcome,
+            ))
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        result = await asyncio.wait_for(bridge.send_anchor_turn(
+            dict(id="p", anchor_thread_id="thread"), row, cancel_event, None, None,
+        ), timeout=2)
+        assert error in result.error and SECRET not in result.error
+        if outcome in {"hung", "cancel"}:
+            assert poll_closed.is_set()
+
+    asyncio.run(run())
+    assert calls == ["GET", "POST", *(["GET"] * polls)]
 
 
 def test_anchor_auth_fallback_and_http_redaction(client, monkeypatch):
