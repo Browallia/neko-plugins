@@ -1027,17 +1027,21 @@ test("project Markdown shares code controls, tool trace and the shell's local ar
   assert.equal(ui.host.querySelector(".md-table td")?.textContent, "测试");
   assert.ok(ui.host.querySelector(".md-code-preview"));
   await ui.click("展开全部");
-  assert.equal(ui.host.querySelector(".md-code-preview"), null);
+  assert.ok(!ui.host.querySelector(".md-code-preview"), "expanded code must drop its preview class");
   await ui.click("收起代码");
   assert.ok(ui.host.querySelector(".md-code-preview"));
   await ui.click("复制");
   assert.equal(window.getSelection()?.toString(), code);
   assert.match(ui.host.textContent, /剪贴板不可用/);
   assert.ok(ui.host.querySelector(".tool-trace.err"));
+  const traceBar = ui.host.querySelector(".tool-trace-bar")!;
+  assert.equal(traceBar.getAttribute("aria-expanded"), "false");
   await ui.click("未上传");
+  assert.equal(traceBar.getAttribute("aria-expanded"), "true");
   assert.deepEqual([...ui.host.querySelectorAll(".tool-trace-row")].map(el => el.textContent), ["执行测试", "未上传"]);
   await ui.click("未上传");
-  assert.equal(ui.host.querySelector(".tool-trace-list"), null);
+  assert.equal(traceBar.getAttribute("aria-expanded"), "false");
+  assert.ok(!ui.host.querySelector(".tool-trace-list") || ui.host.querySelector(".tool-trace .tide-fold[inert]"));
   assert.equal(ui.host.querySelectorAll("a").length, 2);
   assert.equal(ui.host.querySelector("a[target=_blank]")?.getAttribute("rel"), "noopener noreferrer");
   assert.deepEqual(opened, []);
@@ -1067,7 +1071,7 @@ test("reply selection, cancel, optimistic bubble and retry retain the quoted mes
   await ui.click("取消引用");
   assert.ok(!ui.host.querySelector(".quote-preview"));
   await ui.click("引用助手回复");
-  assert.equal(window.document.activeElement, ui.host.querySelector(".pr-compose textarea"));
+  assert.ok(window.document.activeElement === ui.host.querySelector(".pr-compose textarea"), "reply must focus the composer");
   await ui.type(".pr-compose textarea", "继续");
   await ui.click("发送");
   assert.ok(!ui.host.querySelector(".quote-preview"));
@@ -1079,7 +1083,7 @@ test("reply selection, cancel, optimistic bubble and retry retain the quoted mes
   const { request_id } = sends[0] as { request_id: string };
   assert.deepEqual(sends[0], { request_id, text: "继续", reply_to: 2, quoted_role: "assistant", quoted_text: "执行方案" });
   assert.deepEqual(sends[1], sends[0]);
-  assert.equal(ui.host.querySelector(".pr-message:last-child"), bubble);
+  assert.ok(ui.host.querySelector(".pr-message:last-child") === bubble, "server echo must reuse the optimistic bubble");
   assert.equal(bubble?.querySelector(".quote")?.textContent, "助手服务端引用");
   assert.equal(ui.host.querySelectorAll(".pr-message").length, 3);
 });
@@ -1113,6 +1117,8 @@ test("an incoming revision locks Gate choices until refreshed and notes bind to 
   assert.equal(ui.host.querySelector(".pr-gate textarea")!.value, "");
   await ui.type(".pr-gate textarea", "  等待测试  ");
   await ui.click("要求修改");
+  assert.deepEqual(writes, []);
+  await ui.click("确认选择：要求修改");
   await ui.click("批准灰度");
   assert.deepEqual(writes, [{ expected_revision: 4, resolve_gate: {
     id: "g", status: "changes_requested", resolution_text: "等待测试",
@@ -1174,6 +1180,8 @@ test("inbox locks an outdated Gate during list refresh and lets the user retry l
   await ui.click("刷新");
   await ui.type(".pr-gate textarea", "仅限内测");
   await ui.click("批准");
+  assert.deepEqual(writes, []);
+  await ui.click("确认选择：批准");
   assert.deepEqual(writes, [{ expected_revision: 4, resolve_gate: { id: "plan", status: "approved", resolution_text: "仅限内测" } }]);
 });
 
