@@ -195,6 +195,7 @@ def test_projects_manifest_contract():
         "events:publish:dev_projects.delivery_settled",
         "events:publish:dev_projects.watch_requested",
         "events:publish:dev_projects.unwatch_requested",
+        "events:publish:dev_projects.branch_watch_requested",
     }
     assert manifest["runtime"]["timeout_sec"] == 60
     assert all(
