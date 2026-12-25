@@ -89,6 +89,11 @@ class ForgeCollabPlugin(PluginBase):
     def __init__(self, ctx):
         super().__init__(ctx)
         self._card_events = {}
+
+    def _invalidate_digest(self) -> None:
+        invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
+        if callable(invalidate):
+            invalidate()
         self.sources: dict[SourceKey, ForgeSource] = {}
 
     def _secret(self, name: str) -> str:
@@ -198,9 +203,11 @@ class ForgeCollabPlugin(PluginBase):
     async def _deliver_batch(self, target_id: str, events: list[dict[str, Any]], message: str) -> bool:
         """Decoupled delivery via host domain event bus; falls back to host attention if no subscriber."""
         event_keys = [e["event_key"] for e in events]
+        attempt = max((int(e.get("attempts") or 0) for e in events), default=0) + 1
         payload = {
             "target_id": target_id,
             "event_keys": event_keys,
+            "attempt": attempt,
             "count": len(events),
             "message": message,
         }
@@ -227,8 +234,10 @@ class ForgeCollabPlugin(PluginBase):
         target_id = str(data.get("target_id") or "").strip()
         if status == "archived" and target_id:
             await asyncio.to_thread(self.store.archive_target, target_id)
+            self._invalidate_digest()
         elif status == "done" and keys:
-            await asyncio.to_thread(self.store.mark_done, keys)
+            if await asyncio.to_thread(self.store.mark_done, keys):
+                self._invalidate_digest()
         elif status == "failed" and keys:
             await asyncio.to_thread(self.store.mark_retryable, keys)
 
@@ -239,7 +248,7 @@ class ForgeCollabPlugin(PluginBase):
         if not all(isinstance(data.get(k), str) and data[k].strip() for k in fields):
             return
         try:
-            await asyncio.to_thread(
+            if await asyncio.to_thread(
                 self.store.upsert_branch_watch,
                 data["target_id"].strip(),
                 data["forge"],
@@ -247,7 +256,8 @@ class ForgeCollabPlugin(PluginBase):
                 data["repo"].strip("/"),
                 data["branch"],
                 data.get("intent") or "own_pr",
-            )
+            ):
+                self._invalidate_digest()
         except ValueError as exc:
             logger.warning("无效分支上报：%s", safe_text(str(exc)))
 
@@ -263,12 +273,16 @@ class ForgeCollabPlugin(PluginBase):
             return
         target_id = str(data.get("target_id") or "").strip()
         urls = [str(u).strip() for u in (data.get("urls") or []) if isinstance(u, str) and u.strip()]
+        removed = False
         for raw in urls[:20]:
             try:
                 ref = self._parse_ref(raw)
             except ValueError:
                 continue
-            await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target_id or None)
+            if await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target_id or None):
+                removed = True
+        if removed:
+            self._invalidate_digest()
 
     async def on_watch_requested(self, event: str, data: dict[str, Any]) -> None:
         """Bind explicit watch requests or newly self-created Issues mentioned by a project anchor."""
@@ -281,12 +295,16 @@ class ForgeCollabPlugin(PluginBase):
         if not target_id or not urls or (intent and intent not in INTENTS):
             return
         if mode == "explicit":
+            bound_any = False
             for raw in urls[:20]:
                 try:
                     await self.sensor.bind(target_id, self._parse_ref(raw), intent=intent)
+                    bound_any = True
                 except Exception as exc:
                     logger.warning("绑定外部跟进失败：%s", safe_text(str(exc))[:180])
                     continue
+            if bound_any:
+                self._invalidate_digest()
             return
         # Auto mode: only bind newly created Issues authored by self_username to avoid false positives.
         cutoff = datetime.now(UTC) - timedelta(minutes=30)
@@ -317,6 +335,7 @@ class ForgeCollabPlugin(PluginBase):
                 except ValueError:
                     continue
             await self.sensor.bind(target_id, ref, intent=intent)
+            self._invalidate_digest()
 
     async def _publish_unassigned(self, events: list[dict[str, Any]]) -> None:
         self._upsert_decision_card(
@@ -368,7 +387,9 @@ class ForgeCollabPlugin(PluginBase):
         while not self._stop_event.is_set():
             base_interval = max(30, int(self.ctx.config.get("poll_interval_sec") or 180))
             if self.sensor is not None:
-                await self.sensor.poll_once()
+                res = await self.sensor.poll_once()
+                if res.get("new_events"):
+                    self._invalidate_digest()
                 backoff = min(600, base_interval * (2 ** min(self.sensor.consecutive_errors, 3)))
             else:
                 backoff = base_interval
@@ -421,12 +442,17 @@ class ForgeCollabPlugin(PluginBase):
         async def poll_now():
             if self.sensor is None:
                 raise HTTPException(503, "感官器未就绪")
-            return await self.sensor.poll_once()
+            res = await self.sensor.poll_once()
+            if res.get("new_events"):
+                self._invalidate_digest()
+            return res
 
         @router.post("/ack")
         async def ack(body: _AckBody):
             assert self.store is not None
             count = await asyncio.to_thread(self.store.mark_done, body.event_keys)
+            if count:
+                self._invalidate_digest()
             return {"ok": True, "acked": count}
 
         return router
@@ -447,6 +473,8 @@ class ForgeCollabPlugin(PluginBase):
                 target_id, ref, establish_baseline=establish_baseline, intent=intent
             )
             bound.append(row)
+        if bound:
+            self._invalidate_digest()
         return {"ok": True, "bound": bound}
 
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -461,6 +489,8 @@ class ForgeCollabPlugin(PluginBase):
                     ref = self._parse_ref(raw)
                     if await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target_id):
                         removed += 1
+                if removed:
+                    self._invalidate_digest()
                 return {"ok": True, "removed": removed}
             if name == "list_watches":
                 watches = await asyncio.to_thread(
@@ -470,6 +500,8 @@ class ForgeCollabPlugin(PluginBase):
                 return {"ok": True, "watches": watches, "counts": counts}
             if name == "poll_external":
                 result = await self.sensor.poll_once()
+                if result.get("new_events"):
+                    self._invalidate_digest()
                 events = await asyncio.to_thread(
                     self.store.pending_events,
                     target_id=args.get("target_id"),
@@ -478,6 +510,8 @@ class ForgeCollabPlugin(PluginBase):
                 return {**result, "pending_events": events}
             if name == "ack_events":
                 acked = await asyncio.to_thread(self.store.mark_done, list(args["event_keys"]))
+                if acked:
+                    self._invalidate_digest()
                 return {"ok": True, "acked": acked}
             return {"ok": False, "error": safe_text(f"未知工具：{name}")}
         except (ValueError, KeyError, TypeError, PluginHttpError) as exc:
@@ -489,6 +523,8 @@ class ForgeCollabPlugin(PluginBase):
         res = await self.sensor.poll_once()
         if not res["ok"]:
             return ActionResult(False, error=safe_text(str(res.get("error", "同步失败"))))
+        if res.get("new_events"):
+            self._invalidate_digest()
         return ActionResult(
             True,
             f"同步完成：新增 {res['new_events']} 条动态，投递 {len(res['delivered_targets'])} 个项目",

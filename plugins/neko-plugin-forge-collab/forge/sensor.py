@@ -459,10 +459,11 @@ class ForgeSensor:
                     continue
                 if entry.action not in _DIRECT | _ATTENTION:
                     continue
-                if watch["intent"] == "mention_only" and (
-                    entry.action not in _MENTIONS or (entry.body and not _mentions_user(entry.body, me))
-                ):
-                    continue
+                if watch["intent"] == "mention_only":
+                    if entry.action not in _MENTIONS:
+                        continue
+                    if me and entry.body and not _mentions_user(entry.body, me):
+                        continue
                 if entry.action in _ATTENTION:
                     # Prefer the richer watch edge. An inbox-only CI failure
                     # still matters when the token cannot read the pipeline.
@@ -567,10 +568,15 @@ class ForgeSensor:
         ref = WorkRef.parse(watch["ref_key"])
         snap = await source.fetch_item(ref)
         intent = watch["intent"] or _infer(snap, me)
+        last_notes_count = int(watch.get("last_notes_count", -1))
+        notes_count_changed = (
+            last_notes_count >= 0 and snap.user_notes_count != last_notes_count
+        )
         unchanged = (
             watch["intent"]
             and snap.updated_at
             and snap.updated_at == watch["last_updated_at"]
+            and not notes_count_changed
             and snap.head_sha == watch["last_head_sha"]
             and snap.pipeline_status == watch["last_ci_status"]
             and snap.state == watch["last_state"]
@@ -585,18 +591,23 @@ class ForgeSensor:
         events, children = [], []
         complete = True
         if intent != "dependency":
-            try:
-                notes.extend(
-                    await source.fetch_notes_since(
-                        ref, watch["last_note_id"], after_review_note_id=watch["last_review_note_id"]
-                    )
-                )
-            except Exception as exc:
+            if intent == "mention_only" and not me:
+                # Cannot evaluate @self_username while identity probe is down; keep cursors untouched.
                 complete = False
-                logger.warning("Forge notes: %s", safe_text(str(exc))[:140])
-            for note in notes:
-                if event := self._comment(watch, snap, note, me, intent):
-                    events.append(event)
+                notes = []
+            else:
+                try:
+                    notes.extend(
+                        await source.fetch_notes_since(
+                            ref, watch["last_note_id"], after_review_note_id=watch["last_review_note_id"]
+                        )
+                    )
+                except Exception as exc:
+                    complete = False
+                    logger.warning("Forge notes: %s", safe_text(str(exc))[:140])
+                for note in notes:
+                    if event := self._comment(watch, snap, note, me, intent):
+                        events.append(event)
         if intent == "delegate" and ref.kind == "issue":
             try:
                 related = await self._children(source, snap, watch, me)
@@ -751,11 +762,6 @@ class ForgeSensor:
             if await asyncio.to_thread(self.store.has_meta, f"archived:{owner}"):
                 continue
             if await self.on_batch(target, batch, message):
-                await asyncio.to_thread(
-                    self.store.mark_delivered,
-                    [e["event_key"] for e in batch],
-                    target_id=target,
-                    intents=_batch_intents(batch),
-                )
+                await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in batch])
                 delivered.append(target)
         return delivered

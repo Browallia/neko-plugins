@@ -820,9 +820,9 @@ async def test_first_guidance_persisted_only_on_accepted_batch(tmp_path, intent)
             assert not (await sensor.poll_once())["delivered_targets"]
             assert not store.woke_intents(owner)
         assert (await sensor.poll_once())["delivered_targets"] == [owner]
-        assert store.woke_intents(owner) == {intent}
         pending = store.pending_events(target_id=owner, redeliver_after_sec=0)
         store.mark_done([e["event_key"] for e in pending])
+        assert store.woke_intents(owner) == {intent}
     assert [len(m.split(f"[{intent}] ")[1].splitlines()) for m in messages] == [3, 3, 1, 3]
 
 
@@ -1016,8 +1016,102 @@ async def test_explicit_watch_hook_delivery_payload_and_ignored_bot(root):
         assert (await plugin.sensor.poll_once())["delivered_targets"] == ["thread:test"]
         event, data = published[0]
         assert event == "forge_collab.batch_ready"
-        assert set(data) == {"target_id", "event_keys", "count", "message"}
+        assert set(data) == {"target_id", "event_keys", "attempt", "count", "message"}
+        assert data["attempt"] == 1
         assert data["count"] == 1 and data["event_keys"] == [f"note:{ref.key}:2"]
         assert "[own_pr]" in data["message"] and "fix it" in data["message"]
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_mention_only_not_swallowed_when_identity_probe_fails(tmp_path):
+    store, src = ForgeStore(tmp_path / "db"), FakeSource()
+    src.identity = ""
+    ref = WorkRef(src.forge, src.host, "a/b", "issue", 55)
+    src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "1")
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("project:p1", ref, intent="mention_only")
+    await sensor.poll_once()  # establish inbox baseline
+    src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "2")
+    src.notes[ref.key] = [NoteItem(42, "bob", "@alice hi", "2")]
+    src.inbox = [InboxEntry("123", "mentioned", ref, "bob", "t", "@alice hi", "2")]
+    res = await sensor.poll_once()
+    assert res["new_events"] == 1
+    assert store.pending_events()[0]["payload"]["inbox_id"] == "123"
+    # Cursors were not blindly advanced past note 42 while identity was unknown.
+    assert store.find_watch(ref.key)["last_note_id"] == 0
+
+
+@pytest.mark.anyio
+async def test_github_inline_review_without_summary_body_wakes_own_pr(tmp_path):
+    store = ForgeStore(tmp_path / "db")
+    src = FakeSource()
+    src.forge, src.host, src.identity = "github", "github.com", "alice"
+    ref = WorkRef("github", "github.com", "o/r", "mr", 7)
+    src.items[ref.key] = ItemSnapshot(ref, "pr", "opened", "2026-01-01T00:00:00Z", author="alice", user_notes_count=0)
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("thread:t1", ref, intent="own_pr")
+    await sensor.poll_once()
+    # Inline comment arrives: review_comments increments, updated_at stays unchanged, no summary review.
+    src.items[ref.key] = replace(src.items[ref.key], user_notes_count=1)
+    src.notes[ref.key] = [NoteItem(99, "bob", "inline nit", "2026-01-01T00:00:00Z", location="a.py:10")]
+    res = await sensor.poll_once()
+    assert res["new_events"] == 1
+    assert store.pending_events()[0]["kind"] == "comment_added"
+    assert store.find_watch(ref.key)["last_review_note_id"] == 99
+
+
+@pytest.mark.anyio
+async def test_failed_delivery_keeps_full_brief_and_increments_attempt_on_retry(tmp_path):
+    store, src = ForgeStore(tmp_path / "db"), FakeSource()
+    src.identity = "alice"
+    ref = WorkRef(src.forge, src.host, "a/b", "mr", 9)
+    src.items[ref.key] = ItemSnapshot(ref, "pr", "opened", "1", author="alice")
+    delivered = []
+
+    async def on_batch(target_id, events, message):
+        delivered.append((target_id, [e["attempts"] for e in events], message))
+        return True
+
+    sensor = ForgeSensor(store, src, on_batch=on_batch, min_wakeup_interval_sec=0)
+    await sensor.bind("project:p1", ref, intent="own_pr")
+    src.items[ref.key] = ItemSnapshot(ref, "pr", "opened", "2", author="alice", user_notes_count=1)
+    src.notes[ref.key] = [NoteItem(10, "bob", "please fix", "2")]
+    await sensor.poll_once()
+    assert len(delivered) == 1
+    # Simulate downstream failure -> mark_retryable -> retry keeps identical full brief (not marked woke yet).
+    key = f"note:{ref.key}:10"
+    store.mark_retryable([key])
+    await sensor.poll_once()
+    assert len(delivered) == 2
+    assert delivered[0][2] == delivered[1][2]
+    assert delivered[1][1] == [1]
+    # After done, woke_intents is recorded and next new event gets concise brief.
+    store.mark_done([key])
+    assert "own_pr" in store.woke_intents("project:p1")
+
+
+@pytest.mark.anyio
+async def test_digest_cache_invalidated_on_watch_poll_and_ack(root):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, FORGE)
+        src = FakeSource()
+        plugin.sensor.source = src
+        ref = WorkRef(src.forge, src.host, "a/b", "issue", 88)
+        src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "1", author="alice")
+        calls = []
+        plugin.ctx._invalidate_digest_cache = lambda: calls.append(1)
+        await plugin.invoke_tool("watch_external", {"target_id": "project:p1", "urls": [ref.web_url]})
+        assert len(calls) == 1
+        src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "2", author="alice", user_notes_count=1)
+        src.notes[ref.key] = [NoteItem(5, "bob", "reply", "2")]
+        await plugin.sync_now()
+        assert len(calls) == 2
+        await plugin.invoke_tool("ack_events", {"event_keys": [f"note:{ref.key}:5"]})
+        assert len(calls) == 3
+        await plugin.invoke_tool("unwatch_external", {"target_id": "project:p1", "urls": [ref.web_url]})
+        assert len(calls) == 4
     finally:
         await host.close()

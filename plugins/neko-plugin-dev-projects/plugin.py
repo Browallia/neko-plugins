@@ -244,8 +244,11 @@ class Companion(PluginBase):
         ]
         if not target_id or not message or not event_keys:
             return
+        raw_attempt = data.get("attempt")
+        attempt = raw_attempt if isinstance(raw_attempt, int) and raw_attempt > 1 else 1
+        suffix = f":a{attempt}" if attempt > 1 else ""
         request_id = str(
-            uuid5(NAMESPACE_URL, f"forge:{target_id}:" + ",".join(sorted(event_keys)))
+            uuid5(NAMESPACE_URL, f"forge:{target_id}:" + ",".join(sorted(event_keys)) + suffix)
         )
         if target_id.startswith("thread:"):
             thread_id = target_id.removeprefix("thread:")

@@ -97,6 +97,10 @@ class ForgeStore:
         if "intent" not in cols:
             # Empty means infer on the first successful poll, even on unchanged V1 rows.
             db.execute("ALTER TABLE forge_watches ADD COLUMN intent TEXT NOT NULL DEFAULT ''")
+        if "last_notes_count" not in cols:
+            db.execute(
+                "ALTER TABLE forge_watches ADD COLUMN last_notes_count INTEGER NOT NULL DEFAULT -1"
+            )
         db.execute(
             """CREATE TABLE IF NOT EXISTS forge_branch_watches (
                 forge TEXT NOT NULL, host TEXT NOT NULL, repo TEXT NOT NULL,
@@ -275,8 +279,8 @@ class ForgeStore:
                     title, item_created_at, last_updated_at, last_note_id,
                     last_review_note_id, last_head_sha, last_ci_status, last_state, last_unmergeable,
                     project_id, parent_ref_key, auto_discovered, assignees_json, created_at, updated_at,
-                    intent, last_review_id
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    intent, last_review_id, last_notes_count
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ref.key,
                     target_id,
@@ -302,6 +306,7 @@ class ForgeStore:
                     now,
                     intent,
                     last_review_id,
+                    int(snapshot.user_notes_count) if snapshot else -1,
                 ),
             )
             row = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)).fetchone()
@@ -374,6 +379,7 @@ class ForgeStore:
                        last_updated_at=?, last_note_id=max(last_note_id, ?),
                        last_review_note_id=max(last_review_note_id, ?),
                        last_review_id=max(last_review_id, ?), intent=COALESCE(NULLIF(?, ''), intent),
+                       last_notes_count=?,
                        last_head_sha=?, last_ci_status=?, last_state=?,
                        last_unmergeable=?, project_id=COALESCE(?, project_id),
                        assignees_json=CASE WHEN ? != '[]' THEN ? ELSE assignees_json END,
@@ -387,6 +393,7 @@ class ForgeStore:
                     int(new_last_review_note_id),
                     int(new_last_review_id),
                     intent,
+                    int(snapshot.user_notes_count) if notes_complete else -1,
                     safe_text(snapshot.head_sha),
                     safe_text(snapshot.pipeline_status),
                     safe_text(snapshot.state),
@@ -533,22 +540,11 @@ class ForgeStore:
             )
             return cur.rowcount
 
-    def mark_delivered(
-        self, event_keys: list[str], *, target_id: str = "", intents: tuple[str, ...] = ()
-    ) -> int:
+    def mark_delivered(self, event_keys: list[str]) -> int:
         if not event_keys:
             return 0
         now = utc_now()
         with self.connect(write=True) as db:
-            if target_id and intents and not self._archived(db, target_id):
-                key = f"woke_intents:{owner_key(target_id)}"
-                row = db.execute("SELECT value FROM forge_meta WHERE key=?", (key,)).fetchone()
-                seen = set(json.loads(row[0])) if row else set()
-                db.execute(
-                    """INSERT INTO forge_meta VALUES(?,?)
-                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                    (key, json.dumps(sorted(seen.union(intents)))),
-                )
             cur = db.executemany(
                 """UPDATE forge_events
                    SET status='delivered', attempts=attempts+1, delivered_at=?
@@ -562,6 +558,31 @@ class ForgeStore:
             return 0
         now = utc_now()
         with self.connect(write=True) as db:
+            placeholders = ",".join("?" for _ in event_keys)
+            rows = db.execute(
+                f"SELECT target_id, payload_json FROM forge_events WHERE event_key IN ({placeholders})",
+                tuple(event_keys),
+            ).fetchall()
+            by_owner: dict[str, set[str]] = {}
+            for row in rows:
+                tid = str(row["target_id"] or "").strip()
+                if not tid or self._archived(db, tid):
+                    continue
+                try:
+                    intent = str(json.loads(row["payload_json"]).get("intent") or "")
+                except (TypeError, ValueError):
+                    intent = ""
+                if intent in INTENTS:
+                    by_owner.setdefault(owner_key(tid), set()).add(intent)
+            for owner, intents in by_owner.items():
+                key = f"woke_intents:{owner}"
+                existing = db.execute("SELECT value FROM forge_meta WHERE key=?", (key,)).fetchone()
+                seen = set(json.loads(existing[0])) if existing else set()
+                db.execute(
+                    """INSERT INTO forge_meta VALUES(?,?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (key, json.dumps(sorted(seen.union(intents)))),
+                )
             cur = db.executemany(
                 """UPDATE forge_events
                    SET status='done', handled_at=?
