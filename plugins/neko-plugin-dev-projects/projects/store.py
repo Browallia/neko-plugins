@@ -45,6 +45,7 @@ def _decode(document):
     project = json.loads(document)
     project.setdefault("watch_level", "decisions")
     project.setdefault("origin_message_id", None)
+    project["state"].setdefault("tracks", [])
     for criterion in project["state"]["criteria"]:
         criterion.setdefault("verification_kind", "merge")
         criterion.setdefault("evidence", None)
@@ -471,6 +472,7 @@ def create(body):
         invariants=fields["invariants"],
         contracts=fields["contracts"],
         criteria=criteria(fields["criteria"]),
+        tracks=[],
         active_gate=None,
         open_blockers=[],
     )
@@ -556,6 +558,12 @@ def patch_state(project, patch):
         unique(data["open_blockers"])
         for b in data["open_blockers"]:
             b["created_at"] = b["created_at"] or now()
+    if "tracks" in data:
+        ids = unique(data["tracks"])
+        for t in data["tracks"]:
+            deps = set(t.get("depends_on") or ())
+            require(t["id"] not in deps, "路线不能依赖自身")
+            require(deps <= ids, "路线依赖不存在")
     state.update(data)
 
 

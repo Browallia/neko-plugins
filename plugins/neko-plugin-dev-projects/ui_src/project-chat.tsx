@@ -7,7 +7,8 @@ import {
 } from "@neko/host-ui";
 import {
   createOptimisticMessage, messageKey, readProjectDraft, reconcileMessages, saveProjectDraft,
-  type FeedMessage, type OptimisticMessage, type ProjectEvent, type ProjectFeedPage, type ProjectsClient,
+  type FeedMessage, type OptimisticMessage, type ProjectEvent, type ProjectFeedPage,
+  type ProjectLiveStatus, type ProjectsClient,
 } from "./projects-client";
 import { errorText, Notice, useProjectEvents, type ProjectEvents } from "./project-shared";
 
@@ -16,6 +17,7 @@ type ChatProps = {
   id: string;
   subscribeEvents: ProjectEvents;
   archived: boolean | undefined;
+  hasDesktopAnchor?: boolean;
   bridge?: HostBridge;
   showSquad: () => void;
 };
@@ -91,12 +93,110 @@ function reduceFeed(feed: Feed, action: Action): Feed {
   };
 }
 
+type ForgeRow = {
+  tag: string;
+  text: string;
+  url?: string;
+};
+
+type ForgeCardData = {
+  title: string;
+  rows: ForgeRow[];
+  peer?: string;
+  count: number;
+};
+
+function stripMd(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+    .replace(/[*`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseForgeRow(line: string): ForgeRow {
+  const clean = line.replace(/^\s*-\s*/, "").trim();
+  const linkedTag = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)\s*(.*)$/.exec(clean);
+  if (linkedTag) {
+    return { tag: linkedTag[1], url: linkedTag[2], text: stripMd(linkedTag[3]) };
+  }
+  const urlMatch = /(?:·\s*\[查看\]\((https?:\/\/[^)]+)\)|—\s*(https?:\/\/\S+))\s*$/.exec(clean);
+  const url = urlMatch ? (urlMatch[1] || urlMatch[2]) : undefined;
+  const withoutUrl = urlMatch ? clean.slice(0, urlMatch.index).trim() : clean;
+  const tagMatch = /^\*{0,2}\[([^\]]+)\]\*{0,2}\s*(.*)$/.exec(withoutUrl);
+  if (tagMatch) {
+    const rawTag = tagMatch[1];
+    const tagMap: Record<string, string> = {
+      comment_added: "新评论",
+      mr_discovered: "新 MR",
+      mr_updated: "新提交",
+      mr_attention: "需关注",
+      mr_merged: "已合入",
+      peer_hold: "对方等待",
+    };
+    return { tag: tagMap[rawTag] || rawTag, text: stripMd(tagMatch[2]), url };
+  }
+  return { tag: "动态", text: stripMd(withoutUrl), url };
+}
+
+function parseForgeCard(role: string, text: string): ForgeCardData | null {
+  if (role !== "user" || !text) return null;
+  const trimmed = text.trim();
+  const isNew = trimmed.startsWith("[Git 更新]");
+  const isMid = trimmed.startsWith("[Git 外部动态");
+  const isOld = trimmed.startsWith("[Forge 外部协作增量");
+  if (!isNew && !isMid && !isOld) return null;
+
+  const lines = trimmed.split("\n");
+  const rows: ForgeRow[] = [];
+  let peer = "";
+  for (const raw of lines.slice(1)) {
+    const s = raw.trim();
+    if (!s) continue;
+    if (s.startsWith("- ")) {
+      rows.push(parseForgeRow(s));
+    } else if (s.startsWith("旁路：") || s.startsWith("旁路状态：") || s.startsWith("[旁路在忙态]")) {
+      peer = s.replace(/^(?:旁路：|旁路状态：|\[旁路在忙态\]\s*)/, "").trim();
+    }
+  }
+  const title = isNew
+    ? lines[0].replace(/^\[Git 更新\]\s*/, "").trim()
+    : (rows[0]?.text.slice(0, 48) || `Git 更新（${rows.length || 1} 条）`);
+  return { title, rows, peer: peer || undefined, count: rows.length || 1 };
+}
+
+function formatElapsed(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return mins < 60 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
 const MessageBody = memo(function MessageBody({ message, readOnly, onQuote }: {
   message: FeedMessage;
   readOnly: boolean;
   onQuote: (value: Quote) => void;
 }) {
   const { role, id, text, activities } = message;
+  const forgeCard = parseForgeCard(role, text);
+  if (forgeCard) {
+    return <details className="pr-forge-card">
+      <summary>
+        <span className="pr-forge-dot" aria-hidden />
+        <span className="pr-forge-label">Git 更新</span>
+        <span className="pr-forge-summary">{forgeCard.title}</span>
+      </summary>
+      <div className="pr-forge-body">
+        {forgeCard.rows.map((row, idx) => <div key={idx} className="pr-forge-row">
+          <span className="pr-forge-tag">{row.tag}</span>
+          <span className="pr-forge-text">{row.text}</span>
+          {row.url && <a className="pr-forge-link" href={row.url} target="_blank" rel="noreferrer">查看</a>}
+        </div>)}
+        {forgeCard.peer && <div className="pr-forge-peer">旁路 · {forgeCard.peer}</div>}
+      </div>
+    </details>;
+  }
   const streaming = role === "assistant" && message.status === "running";
   const display = streaming ? cleanStreamingDecisionText(text).display : text;
   const tools = activities.map(step => ({
@@ -125,9 +225,11 @@ const MessageBody = memo(function MessageBody({ message, readOnly, onQuote }: {
   </>;
 });
 
-export function ProjectChat({ client, id, subscribeEvents, archived, bridge, showSquad }: ChatProps) {
+export function ProjectChat({ client, id, subscribeEvents, archived, hasDesktopAnchor, bridge, showSquad }: ChatProps) {
   const [feed, dispatch] = useReducer(reduceFeed, { messages: [], pending: new Map() });
   const [version, refresh] = useReducer(v => v + 1, 0);
+  const [live, setLive] = useState<ProjectLiveStatus>({ status: "idle" });
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [draft, setDraft] = useState("");
   const draftRevision = useRef(0);
   const draftStorage = bridge?.storage;
@@ -155,6 +257,40 @@ export function ProjectChat({ client, id, subscribeEvents, archived, bridge, sho
   const follow = useRef(true);
   const anchor = useRef<number | null>(null);
   const readOnly = archived !== false;
+  const hasLocalStreaming = feed.messages.some(m => m.role === "assistant" && m.status === "running");
+
+  // Poll live Codex Desktop turn status ONLY when this room actually binds a desktop anchor.
+  useEffect(() => {
+    if (readOnly || !hasDesktopAnchor) {
+      setLive({ status: "idle" });
+      return;
+    }
+    let active = true;
+    let wasRunning = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ctrl = new AbortController();
+    async function poll() {
+      const next = await client.live(id, ctrl.signal);
+      if (!active || ctrl.signal.aborted) return;
+      setLive(next);
+      const running = next.status === "running";
+      if (wasRunning && !running) refresh();
+      wasRunning = running;
+      timer = setTimeout(() => void poll(), running ? 1500 : 4000);
+    }
+    void poll();
+    return () => {
+      active = false;
+      ctrl.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [client, id, readOnly, hasDesktopAnchor]);
+
+  useEffect(() => {
+    if (live.status !== "running") return;
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [live.status]);
 
   useProjectEvents(subscribeEvents, event => {
     if (event.type === "sync") {
@@ -243,7 +379,8 @@ export function ProjectChat({ client, id, subscribeEvents, archived, bridge, sho
         {!feed.messages.length && !error && <div className="pr-empty">
           {feed.cursor === undefined ? "读取主聊中…" : archived ? "暂无消息" : "说说下一步想推进的事"}
         </div>}
-        {feed.messages.map(message => <article key={messageKey(message)} className="pr-message" data-role={message.role}>
+        {feed.messages.map(message => <article key={messageKey(message)} className="pr-message"
+          data-role={parseForgeCard(message.role, message.text) ? "forge" : message.role}>
           <MessageBody message={message} readOnly={readOnly} onQuote={selectQuote} />
           {message.status === "sending" && <small>发送中…</small>}
           {message.status === "queued" && <small>排队中</small>}
@@ -252,6 +389,25 @@ export function ProjectChat({ client, id, subscribeEvents, archived, bridge, sho
               <button disabled={readOnly} onClick={() => void send(message)}>重发</button>
             </div> : <small>本轮执行失败</small>)}
         </article>)}
+        {live.status === "running" && !hasLocalStreaming && <article className="pr-message pr-live-banner" data-role="assistant">
+          <div className="pr-live-head">
+            <span className="pr-live-pulse" aria-hidden />
+            <strong>桌面主会话运行中</strong>
+            {live.started_at && <span className="pr-live-timer">已运行 {formatElapsed(nowMs - live.started_at)}</span>}
+            {!!live.step_count && <small>第 {live.step_count} 步</small>}
+          </div>
+          {live.current_step && <div className="pr-live-step">
+            <span>{live.current_step.title}</span>
+            {live.current_step.summary && <code>{live.current_step.summary}</code>}
+          </div>}
+          {!!live.recent_steps?.length && <ToolChips items={live.recent_steps.map(step => ({
+            id: step.id,
+            name: step.name || step.kind,
+            summary: step.summary || step.title,
+            pending: step.status === "running",
+            ok: step.status !== "failed",
+          }))} />}
+        </article>}
       </div>
     </div>
     <div className="pr-column pr-bottom">

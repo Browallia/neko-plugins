@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目与桌面伴侣",
   "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -18,6 +18,7 @@
   "capabilities": [
     "api",
     "attention",
+    "hooks",
     "ui_slots",
     "tools",
     "skills",
@@ -27,7 +28,17 @@
     "network:loopback",
     "storage:own",
     "runtime:invoke",
-    "attention:publish"
+    "attention:publish",
+    "events:subscribe:forge_collab.batch_ready",
+    "events:publish:dev_projects.delivery_settled",
+    "events:publish:dev_projects.watch_requested",
+    "events:publish:dev_projects.unwatch_requested"
+  ],
+  "hooks": [
+    {
+      "event": "forge_collab.batch_ready",
+      "handler": "on_forge_batch"
+    }
   ],
   "docs": {
     "entry": "docs/guide.md",

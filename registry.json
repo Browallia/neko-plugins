@@ -43,11 +43,23 @@
       "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "1.2.0",
+      "latest_version": "1.2.1",
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-1.2.0.tar.gz",
-      "sha256": "f2cff1838c70e78a15719d59173d59c005b570616f79226d64e46460f0036937"
+      "download_url": "dist/neko-plugin-dev-projects-1.2.1.tar.gz",
+      "sha256": "f56ca065d16023621f8cbc528e16fc2314319890f899df51625dad9beada2baa"
+    },
+    {
+      "id": "neko-plugin-forge-collab",
+      "name": "Git 协作与外部跟进",
+      "description": "基于 GitLab / GitHub 的异步外部协作感官层，零 LLM 增量感知评论、裂变 MR/PR 与 CI 变化，防停球、防乒乓并唤醒主会话处理。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "0.1.0",
+      "min_pa_version": "1.4.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-forge-collab-0.1.0.tar.gz",
+      "sha256": "54e37c630df60e276f9a68565e2901e8f4cfc5171831e72485cddeff5aa93b56"
     },
     {
       "id": "neko-plugin-tunnel",

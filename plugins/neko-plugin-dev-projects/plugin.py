@@ -1,9 +1,11 @@
 import asyncio
+import contextvars
 import plistlib
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
 
@@ -231,6 +233,36 @@ class Companion(PluginBase):
         ):
             return None
         return await asyncio.to_thread(project_digest, request)
+
+    async def on_forge_batch(self, event, data):
+        target_id = str(data.get("target_id") or "").strip()
+        message = str(data.get("message") or "").strip()
+        event_keys = [
+            str(k) for k in (data.get("event_keys") or []) if isinstance(k, str) and k
+        ]
+        if not target_id or not message or not event_keys:
+            return
+        request_id = str(
+            uuid5(NAMESPACE_URL, f"forge:{target_id}:" + ",".join(sorted(event_keys)))
+        )
+        try:
+            body = models.Send(text=message, request_id=request_id, mode="queue")
+            result = await asyncio.to_thread(runtime.enqueue_message, target_id, "", body)
+        except HTTPException:
+            return
+        runtime.register_external_batch(target_id, request_id, event_keys)
+        if not result.get("deduplicated"):
+            # Start the project anchor turn in a fresh context so its async terminal
+            # delivery_settled / watch_requested events are independent root events.
+            loop = asyncio.get_running_loop()
+            loop.call_soon(
+                runtime.start,
+                target_id,
+                "",
+                self.ctx.runtime.run_turn,
+                False,
+                context=contextvars.Context(),
+            )
 
 
 def project_digest(request: DigestRequest) -> DigestItem | None:

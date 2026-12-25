@@ -16,6 +16,15 @@ from .touches import check_writers
 
 logger = logging.getLogger(__name__)
 _workers = {}
+_external_batches: dict[tuple[str, str], list[str]] = {}
+_ISSUE_URL_RE = re.compile(
+    r"https?://[^\s<>()\[\]\"'`]+/(?:-/issues/\d+|issues/\d+)"
+)
+
+
+def register_external_batch(pid: str, request_id: str, event_keys: list[str]) -> None:
+    if event_keys:
+        _external_batches[(pid, request_id)] = list(event_keys)
 
 
 def message(row):
@@ -466,6 +475,25 @@ class Conversation:
         self.pending_result = None
         self.active = False
         self.emit("turn_done", status=status)
+        if not self.sid:
+            keys = _external_batches.pop((self.pid, self.row["request_id"]), None)
+            if keys:
+                host.ctx.emit_domain_event(
+                    "dev_projects.delivery_settled",
+                    {
+                        "target_id": self.pid,
+                        "request_id": self.row["request_id"],
+                        "event_keys": keys,
+                        "status": status,
+                    },
+                )
+            if status == "done" and text:
+                urls = list(dict.fromkeys(_ISSUE_URL_RE.findall(text)))
+                if urls:
+                    host.ctx.emit_domain_event(
+                        "dev_projects.watch_requested",
+                        {"target_id": self.pid, "urls": urls[:10], "mode": "auto"},
+                    )
         for sid in waiting:
             if not self.cancel.is_set():
                 start(self.pid, sid, self.executor)

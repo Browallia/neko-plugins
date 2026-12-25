@@ -24,7 +24,14 @@ from backend.plugins import installer
 from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
-PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, "neko-plugin-custom-providers"}
+PLUGIN_IDS = {
+    APPLE,
+    BARK,
+    DEV_PROJECTS,
+    TUNNEL,
+    "neko-plugin-custom-providers",
+    "neko-plugin-forge-collab",
+}
 
 
 @pytest.mark.parametrize("plugin_id", sorted(PLUGIN_IDS))
@@ -93,7 +100,7 @@ def test_registry_integrity_and_reproducibility(source_registry):
     for key, item in entries.items():
         package = REPO / "plugins" / key
         manifest = load_manifest(package)
-        pilot = key in {APPLE, DEV_PROJECTS}
+        pilot = key in {APPLE, DEV_PROJECTS, "neko-plugin-forge-collab"}
         assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
         assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
         data = (source_registry.parent / item["download_url"]).read_bytes()
@@ -174,12 +181,21 @@ def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
     assert manifest["min_pa_version"] == "1.4.0"
-    assert manifest["version"] == "1.2.0" and manifest["schema_version"] == "2.0"
+    assert manifest["version"] == "1.2.1" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
     assert next(slot for slot in manifest["ui_slots"] if slot["slot"] == "workspace.nav")["isolation"] == "trusted_esm"
-    assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish", "network:loopback"}
+    assert set(manifest["permissions"]) == {
+        "storage:own",
+        "runtime:invoke",
+        "attention:publish",
+        "network:loopback",
+        "events:subscribe:forge_collab.batch_ready",
+        "events:publish:dev_projects.delivery_settled",
+        "events:publish:dev_projects.watch_requested",
+        "events:publish:dev_projects.unwatch_requested",
+    }
     assert manifest["runtime"]["timeout_sec"] == 60
     assert all(
         tool["exposure"] == "secondary" and len(f"plugin__{DEV_PROJECTS}__{tool['name']}") <= 64
@@ -213,7 +229,7 @@ def test_published_registry_references_valid_archives(source_registry):
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
         manifest = json.loads(files["plugin.json"])
-        pilot = key in {APPLE, DEV_PROJECTS}
+        pilot = key in {APPLE, DEV_PROJECTS, "neko-plugin-forge-collab"}
         assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
         assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
         assert manifest["version"] == item["latest_version"]

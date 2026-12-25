@@ -79,12 +79,49 @@ export type ProjectGate = {
   opened_at: string;
   resolved_at: string | null;
 };
+export type ProjectTrack = {
+  id: string;
+  title: string;
+  status: "planned" | "active" | "blocked" | "done";
+  depends_on: string[];
+  refs: string[];
+  slot_ids: string[];
+  note?: string | null;
+};
+export type ForgeWatchItem = {
+  ref_key: string;
+  target_id: string;
+  forge: string;
+  host: string;
+  repo: string;
+  kind: "issue" | "mr";
+  iid: number;
+  title: string;
+  last_state: string;
+  last_head_sha: string;
+  last_ci_status: string;
+  last_unmergeable: number;
+  auto_discovered: number;
+  updated_at: string;
+};
+export type ProjectLiveStatus = {
+  status: "running" | "idle" | "failed";
+  thread_id?: string;
+  turn_id?: string;
+  started_at?: number | null;
+  updated_at?: number | null;
+  step_count?: number;
+  current_step?: ProjectActivity | null;
+  recent_steps?: ProjectActivity[];
+};
+
 export type ProjectState = {
   revision: number;
   intent: string;
   invariants: string[];
   contracts: string[];
   criteria: (Criterion & { verified_by: string | null; verified_at: string | null })[];
+  tracks?: ProjectTrack[];
   active_gate: ProjectGate | null;
   open_blockers: Blocker[];
 };
@@ -135,6 +172,7 @@ export type ProjectCreate = {
 export type ProjectUpdate = {
   expected_revision: number;
   patch?: Partial<Pick<ProjectCreate, "title" | "intent" | "invariants" | "contracts" | "criteria">> & {
+    tracks?: ProjectTrack[];
     active_gate?: Pick<ProjectGate, "id" | "kind" | "title" | "question" | "recommended_option_id" | "options"> & { status: "open" } | null;
     open_blockers?: Blocker[];
   };
@@ -160,7 +198,7 @@ export type SidebarProject = Pick<ProjectSummary, "id" | "title" | "lifecycle" |
 };
 
 type RunState = "idle" | "running" | "waiting_approval" | "archived";
-type ProjectActivity = {
+export type ProjectActivity = {
   id: string;
   kind: string;
   name?: string;
@@ -284,6 +322,26 @@ export function createProjectsClient(api: ProjectApi) {
       if (cursor != null) query.set("cursor", cursor);
       query.set("limit", "12");
       return request<ProjectFeedPage>(room(id) + "/messages?" + query, { signal });
+    },
+    async live(id: string, signal?: AbortSignal): Promise<ProjectLiveStatus> {
+      try {
+        return await request<ProjectLiveStatus>(room(id) + "/live", { signal });
+      } catch {
+        return { status: "idle" };
+      }
+    },
+    async forgeWatches(id: string, signal?: AbortSignal): Promise<ForgeWatchItem[]> {
+      try {
+        const response = await api(
+          "plugins/neko-plugin-forge-collab/api/forge/watches?" + new URLSearchParams({ target_id: id }),
+          { signal },
+        );
+        if (!response.ok) return [];
+        const data = await response.json();
+        return Array.isArray(data?.watches) ? data.watches : [];
+      } catch {
+        return [];
+      }
     },
     send: (id: string, body: SendMessage) => write<SendResult & { run_state: RunState }>(room(id) + "/messages", body),
     steer: (id: string, slotId: string, body: SendMessage) =>

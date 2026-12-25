@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, ListChecks, Sparkles, Users } from "lucide-react";
+import { ArrowLeft, GitBranch, ListChecks, Sparkles, Users } from "lucide-react";
 import type { HostBridge } from "./workbench-bridge";
 import type { ProjectGate, ProjectsClient } from "./projects-client";
 import { GateCard, Notice, Pulse, SlotRepoBadge, useProjectDetail, useProjectEvents, type ProjectEvents } from "./project-shared";
 import { ProjectChat } from "./project-chat";
+import { RoadmapSheet } from "./roadmap-sheet";
 import { SquadSheet } from "./squad-sheet";
 
 type RoomProps = {
@@ -24,10 +25,22 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
   const { room, error, refresh, busy } = detail;
   // Only the contract tab is local. A member tab follows the hash, even on back/forward.
   const [contractOpen, setContractOpen] = useState(false);
-  useEffect(() => { if (slotId) setContractOpen(false); }, [slotId]);
+  const [roadmapOpen, setRoadmapOpen] = useState(false);
+  useEffect(() => {
+    if (slotId) {
+      setContractOpen(false);
+      setRoadmapOpen(false);
+    }
+  }, [slotId]);
   const sheetOpen = room && (contractOpen || !!slotId);
   function showContract() {
+    setRoadmapOpen(false);
     setContractOpen(true);
+    if (slotId) selectSlot(undefined);
+  }
+  function showRoadmap() {
+    setContractOpen(false);
+    setRoadmapOpen(true);
     if (slotId) selectSlot(undefined);
   }
   useProjectEvents(subscribeEvents, event => {
@@ -38,6 +51,8 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
     }
   });
   const progress = room?.summary.criteria_progress;
+  const tracks = room?.state.tracks ?? [];
+  const tracksDone = tracks.filter(t => t.status === "done").length;
   const gate = room?.state.active_gate;
   const archived = room && room.summary.lifecycle === "archived";
   async function askNeko(focusGate?: ProjectGate) {
@@ -77,6 +92,9 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
           {bridge && room && <button type="button" className="pr-ask-neko" onClick={() => void askNeko()}>
             <Sparkles aria-hidden />问 Neko
           </button>}
+          <button disabled={!room} onClick={showRoadmap}>
+            <GitBranch aria-hidden />路线图{tracks.length ? ` ${tracksDone}/${tracks.length}` : ""}
+          </button>
           <button disabled={!room} onClick={showContract}><Users aria-hidden />Squad</button>
         </div>
         {room && <div className="pr-strip">
@@ -102,8 +120,9 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
         {!sheetOpen && error && <Notice text={error} retry={refresh} />}
       </div>
     </div>
-    <ProjectChat client={client} id={id} archived={archived} subscribeEvents={subscribeEvents}
-      bridge={bridge} showSquad={showContract} />
+    <ProjectChat client={client} id={id} archived={archived}
+      hasDesktopAnchor={room?.summary.anchor_provider === "codex" && !!room?.summary.anchor_thread_id}
+      subscribeEvents={subscribeEvents} bridge={bridge} showSquad={showContract} />
     {room && sheetOpen && <SquadSheet client={client} room={room} selected={slotId}
       select={slot => slot ? selectSlot(slot) : showContract()}
       close={() => {
@@ -114,6 +133,12 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
         const result = await client.integrate(id, slotId, { expected_revision: room.state.revision });
         return result.project;
       })} />}
+    {room && roadmapOpen && <RoadmapSheet client={client} room={room}
+      selectSlot={sid => {
+        setRoadmapOpen(false);
+        selectSlot(sid);
+      }}
+      close={() => setRoadmapOpen(false)} />}
   </div>;
 }
 

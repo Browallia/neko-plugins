@@ -8,7 +8,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import briefs, codex_sync, desktop, git_workspace, host, models, runtime, store
+from . import (
+    briefs,
+    codex_sync,
+    desktop,
+    desktop_bridge,
+    git_workspace,
+    host,
+    models,
+    runtime,
+    store,
+)
 
 
 class ProjectRoute(APIRoute):
@@ -131,6 +141,26 @@ async def integrate(project_id: str, slot_id: str, body: models.Integrate):
     return result
 
 
+@router.post("/{project_id}/watch-external")
+async def watch_external(project_id: str, body: models.WatchExternal):
+    await asyncio.to_thread(store.read, project_id)
+    scheduled = host.ctx.emit_domain_event(
+        "dev_projects.watch_requested",
+        {"target_id": project_id, "urls": list(body.urls), "mode": "explicit"},
+    )
+    return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
+
+
+@router.post("/{project_id}/unwatch-external")
+async def unwatch_external(project_id: str, body: models.WatchExternal):
+    await asyncio.to_thread(store.read, project_id)
+    scheduled = host.ctx.emit_domain_event(
+        "dev_projects.unwatch_requested",
+        {"target_id": project_id, "urls": list(body.urls)},
+    )
+    return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
+
+
 @router.get("/{project_id}/slots/{slot_id}/diff")
 def diff(project_id: str, slot_id: str, path: str):
     p = store.read(project_id)
@@ -147,6 +177,10 @@ def messages(
     return runtime.feed(project_id, cursor, limit)
 
 
+@router.get("/{project_id}/live")
+async def live_status(project_id: str):
+    project = await asyncio.to_thread(store.read, project_id)
+    return await desktop_bridge.fetch_live_status(project)
 async def send(project_id, slot_id, body):
     result = await asyncio.to_thread(runtime.enqueue_message, project_id, slot_id, body)
     if not result["deduplicated"]:

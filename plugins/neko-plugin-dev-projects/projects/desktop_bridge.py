@@ -358,3 +358,52 @@ async def _send_anchor_turn(project, row, cancel_event, on_delta, on_step):
         idle_polls = idle_polls + 1 if observed and status in _DONE_STATES else 0
         if idle_polls >= 3:
             return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")
+
+
+async def fetch_live_status(project: dict) -> dict:
+    """Read live turn status for a Codex Desktop anchor session via host-managed ctx.http."""
+    tid = str(project.get("anchor_thread_id") or "").strip()
+    if project.get("anchor_provider") != "codex" or not tid or host.ctx.http is None:
+        return {"status": "idle", "thread_id": tid}
+    target = await asyncio.to_thread(studio_endpoint, project)
+    if target is None:
+        return {"status": "idle", "thread_id": tid}
+    base_url, token = target
+    pid = quote(str(project["id"]), safe="")
+    feed_url = f"{base_url}/squads/{pid}/anchor-feed"
+    try:
+        resp = await host.ctx.http.get(
+            feed_url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=2.5,
+            connect_timeout=1.0,
+            allow_loopback=True,
+            follow_redirects=False,
+        )
+        if resp.status_code >= 400:
+            return {"status": "idle", "thread_id": tid}
+        feed = resp.json()
+    except (PluginHttpError, ValueError):
+        return {"status": "idle", "thread_id": tid}
+    if not isinstance(feed, dict) or feed.get("threadId") != tid:
+        return {"status": "idle", "thread_id": tid}
+    status = str(feed.get("status") or "")
+    if status not in _ACTIVE_STATES:
+        return {"status": "idle", "thread_id": tid}
+    messages = [m for m in (feed.get("messages") or []) if isinstance(m, dict)]
+    last_assistant = next(
+        (m for m in reversed(messages) if m.get("role") == "assistant"), None
+    )
+    raw_acts = (last_assistant or {}).get("activities") or []
+    steps = [
+        mapped
+        for raw in (raw_acts if isinstance(raw_acts, list) else [])
+        if (mapped := _map_activity(raw)) is not None
+    ]
+    return {
+        "status": "running",
+        "thread_id": tid,
+        "step_count": len(steps),
+        "current_step": steps[-1] if steps else None,
+        "recent_steps": steps[-8:],
+    }
