@@ -202,6 +202,65 @@ def external_path(repo, name, branch, *, fresh=False):
     return path, actual
 
 
+def forge_origin(url):
+    """Extract only public coordinates, never the remote's userinfo or query."""
+    match = re.fullmatch(
+        r"(?:(?P<scheme>https?|ssh)://(?:[^/?#\s]*@)?(?P<host>[\w.-]+)"
+        r"(?P<port>:\d+)?/|(?:[\w.-]+@)?(?P<scp>[\w.-]+):)"
+        r"(?P<repo>[\w.-]+(?:/[\w.-]+)+)/?(?:[?#]\S*)?",
+        url,
+    )
+    if not match:
+        return None
+    hostname = (match["host"] or match["scp"]).lower()
+    repo = match["repo"].removesuffix(".git")
+    if any(part in ("", ".", "..") for part in repo.split("/")):
+        return None
+    if redact_secrets(repo) != repo or redact_secrets(hostname) != hostname:
+        return None
+    forge = "github" if "github" in hostname.split(".") else "gitlab"
+    if hostname == "ssh.github.com":
+        hostname = "github.com"
+    if match["scheme"] in ("http", "https") and match["port"]:
+        hostname += match["port"]
+    return dict(forge=forge, host=hostname, repo=repo)
+
+
+def feature_branch(branch):
+    name = (branch or "").lower()
+    return (
+        name not in {"", "main", "master", "develop", "head"}
+        and not name.startswith("release/")
+        and redact_secrets(branch) == branch
+    )
+
+
+def branch_watches(project, slot, *, snapshot_checked=False):
+    branch = slot.get("branch")
+    tree = slot.get("worktree_path")
+    if slot["workspace"] != "worktree" or not tree or not feature_branch(branch):
+        return
+    if not (Path(tree) / ".git").is_file():
+        return
+    # Validate registration, back pointers and actual symbolic HEAD. Never
+    # infer a branch from the shared project cwd or from stale Squad metadata.
+    path = Path(tree) if snapshot_checked else workdir(project, slot)
+    origin = forge_origin(git(path, "remote", "get-url", "origin").strip())
+    if not origin:
+        return
+    yield dict(**origin, branch=branch)
+    # A local alias can track a differently named branch even before fetch.
+    upstream = git(
+        path, "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+        "refs/heads/" + branch,
+    ).rstrip("\n")
+    remote, _, ref = upstream.partition("\0")
+    if remote == "origin" and ref.startswith("refs/heads/"):
+        name = ref.removeprefix("refs/heads/")
+        if name != branch and feature_branch(name):
+            yield dict(**origin, branch=name)
+
+
 def prepare(project, slot, cleanup):
     if slot["workspace"] == "shared":
         return

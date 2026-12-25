@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import plistlib
 import re
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -68,6 +69,7 @@ class Companion(PluginBase):
         return api.router
 
     async def on_load(self):
+        host.loop = asyncio.get_running_loop()
         await asyncio.to_thread(host.initialize, self.ctx)
         session = runtime.lifespan()
         await session.__aenter__()
@@ -245,19 +247,35 @@ class Companion(PluginBase):
         request_id = str(
             uuid5(NAMESPACE_URL, f"forge:{target_id}:" + ",".join(sorted(event_keys)))
         )
+        if target_id.startswith("thread:"):
+            thread_id = target_id.removeprefix("thread:")
+            if thread_id:
+                await runtime.start_thread_batch(thread_id, request_id, event_keys, message)
+            return
+        pid = target_id.removeprefix("project:")
+        if not pid or ":" in pid:
+            return
+        # An existing worker may claim the message as soon as enqueue commits.
+        if not runtime.register_external_batch(pid, request_id, event_keys, target_id):
+            return
         try:
             body = models.Send(text=message, request_id=request_id, mode="queue")
-            result = await asyncio.to_thread(runtime.enqueue_message, target_id, "", body)
-        except HTTPException:
+            result = await asyncio.to_thread(runtime.enqueue_message, pid, "", body)
+        except (HTTPException, sqlite3.Error, ValueError):
+            runtime.settle_project_batch(pid, request_id, "failed")
             return
-        runtime.register_external_batch(target_id, request_id, event_keys)
-        if not result.get("deduplicated"):
+        if result.get("deduplicated"):
+            # A retry after a lost acknowledgement must not replay a finished turn.
+            status = result["message"]["status"]
+            if status in ("done", "failed"):
+                runtime.settle_project_batch(pid, request_id, status)
+        else:
             # Start the project anchor turn in a fresh context so its async terminal
             # delivery_settled / watch_requested events are independent root events.
             loop = asyncio.get_running_loop()
             loop.call_soon(
                 runtime.start,
-                target_id,
+                pid,
                 "",
                 self.ctx.runtime.run_turn,
                 False,

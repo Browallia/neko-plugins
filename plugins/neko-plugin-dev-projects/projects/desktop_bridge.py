@@ -1,4 +1,4 @@
-"""Direct bridge to a live Codex Desktop Squad anchor session when active locally."""
+"""Deliver turns to native Codex threads and live Desktop Squad anchors."""
 
 import asyncio
 import json
@@ -105,6 +105,48 @@ def _map_activity(raw: dict) -> dict | None:
         "summary": summary,
         "status": status,
     }
+
+
+async def send_thread_turn(thread_id: str, message: str, cwd: str) -> str:
+    """A non-Squad thread has no Studio endpoint. Resume only this app-server ID."""
+    prompt = redact_secrets(message)
+    task = dict(
+        title="Forge",
+        prompt=prompt,
+        _followup_prompt=prompt,
+        main=True,
+        auxiliary=True,
+        task_mode="review",
+        workdir=cwd,
+        target_provider="codex",
+        target_model="default",
+        native_session_id=thread_id,
+        require_session=True,
+    )
+    cancel = asyncio.Event()
+
+    async def ignore(_):
+        pass
+
+    async def check_session(actual):
+        if actual != thread_id:
+            cancel.set()
+            raise ValueError("原生会话不匹配")
+
+    result = await host.ctx.runtime.run_turn(
+        task,
+        [{"role": "user", "content": prompt}],
+        ignore,
+        cancel,
+        on_session=check_session,
+        on_delta=ignore,
+        on_step=ignore,
+        control=None,
+    )
+    actual = result.meta.get("native_session_id") or result.meta.get("thread_id")
+    if result.error or not result.text or cancel.is_set() or (actual and actual != thread_id):
+        return "failed"
+    return "done"
 
 
 async def send_anchor_turn(

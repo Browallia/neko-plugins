@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 from collections import OrderedDict
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -531,11 +532,26 @@ def _read_sqlite_ro(path):
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
         conn.row_factory = sqlite3.Row
         return conn
     except sqlite3.Error:
         return None
+
+
+def native_thread_cwd(thread_id):
+    """Only a confirmed tombstone or absent row means permanent stop."""
+    conn = _read_sqlite_ro(codex_home() / "state_5.sqlite")
+    if conn is None:
+        raise sqlite3.OperationalError("Codex 状态库不可用")
+    with closing(conn):
+        row = conn.execute(
+            "SELECT archived, cwd FROM threads WHERE id=?", (identity(thread_id),)
+        ).fetchone()
+        if row is None or row["archived"] == 1:
+            return None
+        require(row["archived"] == 0 and row["cwd"], "Codex 会话状态无效")
+        return str(git.local_directory(row["cwd"]))
 
 
 def _pinned_thread_ids(home):
@@ -1106,6 +1122,7 @@ def _synchronize(body, *, automatic):
                 raise
             if changed or hydrated:
                 store.publish(latest)
+        store.report_branches(latest, latest["slots"])
         yield latest, created, bool(changed or hydrated)
 
 

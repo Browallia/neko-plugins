@@ -9,6 +9,8 @@ import pytest
 from conftest import DEV_PROJECTS, REPO, mock_outbound
 
 from backend.plugins.outbound_http import PluginHttpClient
+from backend.plugins.sdk import RuntimeExecutionPort
+from neko_plugin_sdk import RunnerResult
 
 
 @pytest.fixture
@@ -22,6 +24,35 @@ def bridge(monkeypatch):
     monkeypatch.setattr(bridge, "host", SimpleNamespace(ctx=ctx))
     monkeypatch.setattr(bridge, "studio_endpoint", lambda _: ("http://127.0.0.1", "test-token"))
     return bridge
+
+
+@pytest.mark.parametrize(
+    ("result", "status"),
+    [
+        (RunnerResult("received", meta={"thread_id": "native"}), "done"),
+        (RunnerResult("wrong session", meta={"thread_id": "another"}), "failed"),
+        (RunnerResult(None, error="resume denied"), "failed"),
+    ],
+)
+def test_native_thread_turn_requires_original_session_without_squad_http(
+    bridge, tmp_path, result, status
+):
+    calls = []
+
+    async def run(task, history, progress, cancel, *, on_session, **kwargs):
+        calls.append(task)
+        assert task["main"] and task["task_mode"] == "review"
+        assert task["native_session_id"] == "native" and task["require_session"]
+        assert task["target_provider"] == "codex" and task["workdir"] == str(tmp_path)
+        assert history == [{"role": "user", "content": "review"}]
+        await on_session("native")
+        return result
+
+    bridge.host.ctx.runtime = RuntimeExecutionPort(executor=run)
+    bridge.host.ctx.http = None
+    outcome = asyncio.run(bridge.send_thread_turn("native", "review", str(tmp_path)))
+    assert outcome == status
+    assert len(calls) == 1
 
 
 def test_legacy_idle_feed_falls_back_while_interactive_wait_and_409_reason_are_guarded(bridge, monkeypatch):

@@ -158,8 +158,12 @@ class Integrate(Revision):
     verify_criteria: list[Text] = []
 
 
-class WatchExternal(Body):
+class ExternalUrls(Body):
     urls: list[Text] = Field(min_length=1, max_length=20)
+
+
+class WatchExternal(ExternalUrls):
+    intent: Literal["own_pr", "delegate", "dependency", "mention_only"] | None = None
 
 
 class Send(Body):
