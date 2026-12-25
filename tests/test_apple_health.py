@@ -20,6 +20,7 @@ import pytest
 import uvicorn
 from conftest import APPLE, REPO, STRONG, enable, new_host
 
+import neko_plugin_sdk
 from backend import app as web
 from backend.api.plugins import INTERNAL_PLUGIN_PATH
 from backend.core import events
@@ -28,7 +29,7 @@ from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION, version_key
 from backend.plugins.sdk import WebhookRequest
 from backend.safety.broker import get_approval_broker
-from neko_plugin_sdk import DigestFact, DigestItem, DigestRequest
+from neko_plugin_sdk import DigestFact, DigestItem, DigestRequest, ViewRenderContext
 
 API = f"/api/plugins/{APPLE}"
 INGEST = f"{API}/webhooks/ingest"
@@ -219,6 +220,107 @@ def test_webhook_invalidates_digest_only_after_a_health_write(
                 assert skipped["ok"] and not skipped["duplicate"]
                 assert skipped["sleep_upserted"] == 0
             assert invalidations == ([8420] if supports_invalidation else [])
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("supports_stacked_bars", [True, False], ids=["stacked", "legacy"])
+def test_sleep_trend_digest_and_dashboard(root, monkeypatch, supports_stacked_bars):
+    if supports_stacked_bars:
+        sanitizer = pytest.importorskip("backend.plugins.stacked_bars").sanitize_stacked_bars
+    else:
+        monkeypatch.delattr(neko_plugin_sdk, "VIEW_DECLARATIVE_BLOCKS", raising=False)
+
+    def assert_no_null(value):
+        assert value is not None
+        if isinstance(value, dict):
+            for child in value.values():
+                assert_no_null(child)
+        elif isinstance(value, list):
+            for child in value:
+                assert_no_null(child)
+
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            await host.configure(
+                APPLE,
+                {"sync_mode": "webhook", "public_base_url": "https://health.example.test", "ingest_token": TOKEN},
+                [],
+            )
+            full_stages = {"deep_hours": 1.5, "core_hours": 4.5, "rem_hours": 2.0, "awake_hours": 0.5}
+            for day, sleep in (
+                ("2026-12-13", {"total_hours": 6, **full_stages}),  # Outside the 7-day window
+                ("2026-12-15", {"total_hours": 7}),  # No stages, times, or efficiency
+                ("2026-12-17", {"total_hours": 6.5, "core_hours": 4.5, "awake_hours": 0}),
+                ("2026-12-20", {
+                    "start_at": "2026-12-19T22:45:00+08:00",
+                    "end_at": "2026-12-20T07:15:00+08:00",
+                    "total_hours": 8,
+                    **full_stages,
+                }),
+            ):
+                payload = {"schema": "neko_simple_v1", "date": day, "sleep": sleep}
+                assert (await plugin.handle_webhook(req(payload)))["ok"]
+
+            request = DigestRequest("daily", "2026-12-20", "2026-12-19", "2026-12-19", ZONE.key)
+            raw_digest = (await plugin.collect_digest(request)).sparkline
+            params = {"date": "2026-12-20", "days": 14}
+            projected_dashboard = await host.render_view(APPLE, "daily_dashboard", params)
+            [section] = await host.collect_briefing_sections(
+                period_type="daily", period_key=request.period_key,
+                start_date=request.start_date, end_date=request.end_date,
+                timezone_name=ZONE.key, plugin_id=APPLE, base_date=request.period_key,
+            )
+            dates = ["2026-12-15", "2026-12-17", "2026-12-20"]
+            totals = [7, 6.5, 8]
+            assert raw_digest["values"] == totals and raw_digest["dates"] == dates
+            assert "bar_line_chart" in {b["type"] for b in projected_dashboard["spec"]["blocks"]}
+            if not supports_stacked_bars:
+                assert "kind" not in raw_digest
+                assert section["sparkline"]["dates"] == dates
+                assert [b["type"] for b in projected_dashboard["spec"]["blocks"]].count("stacked_bar") == 1
+                assert not any(b["type"] == "stacked_bars" for b in projected_dashboard["spec"]["blocks"])
+                return
+
+            raw_view = await plugin.render_view("daily_dashboard", params, ViewRenderContext())
+            [raw_block] = [b for b in raw_view.spec["blocks"] if b["type"] == "stacked_bars"]
+            [projected_block] = [b for b in projected_dashboard["spec"]["blocks"] if b["type"] == "stacked_bars"]
+            for raw, projected, discriminator in (
+                (raw_digest, section["sparkline"], "kind"),
+                (raw_block, projected_block, "type"),
+            ):
+                assert raw[discriminator] == "stacked_bars"
+                assert_no_null(raw)
+                sanitized = sanitizer(raw, redact=lambda text: text)
+                assert sanitized is not None
+                assert projected == {discriminator: "stacked_bars", **sanitized}
+                assert [series["key"] for series in projected["series"]] == list(full_stages)
+                assert projected["target"]["value"] == 7.5
+                assert [item["date"] for item in projected["items"]] == dates
+                assert [item["total"] for item in projected["items"]] == totals
+                totals_only, partial, full = projected["items"]
+                assert not any(totals_only["segments"].values())
+                assert "未记录睡眠分期" in totals_only["detail"]["summary"]
+                assert "meta" not in totals_only["detail"]
+                assert partial["segments"] == dict.fromkeys(full_stages, 0) | {"core_hours": 4.5}
+                assert {row["key"] for row in partial["detail"]["breakdown"]} == {"deep_hours", "rem_hours"}
+                assert all(row["share_display"] == "—" for row in partial["detail"]["breakdown"])
+                assert full["segments"] == full_stages
+                assert full["detail"] == {"meta": [
+                    {"label": "入睡", "value": "22:45"},
+                    {"label": "醒来", "value": "07:15"},
+                    {"label": "睡眠效率", "value": "94.1%"},
+                ]}
+
+            totals_only_dashboard = await host.render_view(
+                APPLE, "daily_dashboard", {"date": "2026-12-15", "days": 2}
+            )
+            assert "bar_line_chart" in [b["type"] for b in totals_only_dashboard["spec"]["blocks"]]
+            assert not any(b["type"] == "stacked_bars" for b in totals_only_dashboard["spec"]["blocks"])
         finally:
             await host.close()
 
@@ -1820,11 +1922,10 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert fallback_metrics["睡眠"] == "10.2h"
             assert fallback_metrics["HRV"] == "64 ms"
             assert any("静息心率 56 bpm" in h for h in fallback["highlights"])
-            assert (await plugin.collect_digest(daily_req)).sparkline == {
-                "label": "近 7 天睡眠时长",
+            raw_trend = (await plugin.collect_digest(daily_req)).sparkline
+            assert {key: raw_trend[key] for key in ("values", "dates")} == {
                 "values": [7.3] * 5 + [10.2],
                 "dates": [f"2026-12-{day}" for day in (13, 14, 15, 16, 18, 19)],
-                "unit": "小时",
             }
 
             assert (await plugin.handle_webhook(req({**payload, "sleep": morning_sleep})))["ok"]
@@ -1843,11 +1944,10 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert any("合计 42 分钟" in h for h in sec["highlights"])
             assert sec["icon"] == "heart-pulse"
             expected_dates = [f"2026-12-{day}" for day in (14, 15, 16, 18, 19, 20)]
-            assert (await plugin.collect_digest(daily_req)).sparkline == {
-                "label": "近 7 天睡眠时长",
+            raw_trend = (await plugin.collect_digest(daily_req)).sparkline
+            assert {key: raw_trend[key] for key in ("values", "dates")} == {
                 "values": [7.3] * 4 + [10.2, 6.8],
                 "dates": expected_dates,
-                "unit": "小时",
             }
             for day, values in (("2026-12-19", fallback_metrics), ("2026-12-20", metrics)):
                 recovery = await plugin.invoke_tool(
@@ -1985,7 +2085,8 @@ def test_v050_views_render_and_tool_ui_view(root):
             assert dash["mode"] == "declarative"
             block_types = [b["type"] for b in dash["spec"]["blocks"]]
             assert "kpi_grid" in block_types
-            assert "stacked_bar" in block_types
+            has_stacked_bars = "stacked_bars" in getattr(neko_plugin_sdk, "VIEW_DECLARATIVE_BLOCKS", ())
+            assert ("stacked_bars" if has_stacked_bars else "stacked_bar") in block_types
             assert "bar_line_chart" in block_types
             assert "alert_list" in block_types
             assert dash["fallback_markdown"]

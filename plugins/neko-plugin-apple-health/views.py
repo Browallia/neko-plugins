@@ -10,6 +10,7 @@ from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import neko_plugin_sdk
 from neko_plugin_sdk import (
     DigestFact,
     DigestItem,
@@ -36,6 +37,14 @@ _ACWR_LABELS = {
     "overload_risk": "存在过载风险",
     "detraining": "近期负荷偏低",
 }
+
+
+_SLEEP_STAGE_SERIES = (
+    ("deep_hours", "深睡", "deep"),
+    ("core_hours", "核心", "mid"),
+    ("rem_hours", "快速眼动", "accent"),
+    ("awake_hours", "清醒", "warn"),
+)
 
 
 def _safe_date(raw: Any, fallback: date) -> date:
@@ -69,6 +78,81 @@ def _sleep_sparkline(rows, date_key, label):
         return None
     dates, values = zip(*points, strict=True)
     return {"label": label, "values": list(values), "dates": list(dates), "unit": "小时"}
+
+
+def _sleep_chart_detail(row, stages):
+    meta = []
+    for key, label in (("bedtime_at", "入睡"), ("wakeup_at", "醒来")):
+        if stamp := row.get(key):
+            try:
+                clock = datetime.fromisoformat(stamp).strftime("%H:%M")
+            except ValueError:
+                continue
+            meta.append({"label": label, "value": clock})
+    if (efficiency := row.get("efficiency_pct")) is not None:
+        meta.append({"label": "睡眠效率", "value": f"{efficiency:.1f}%"})
+
+    # Distinguish unrecorded stages from measured zeroes. The host computes
+    # shares from the recorded stack, including awake time.
+    missing = [
+        {"key": key, "value_display": "—", "share_display": "—", "note": "未记录"}
+        for key, _, _ in _SLEEP_STAGE_SERIES
+        if key not in stages
+    ]
+    detail = {}
+    if meta:
+        detail["meta"] = meta
+    if missing:
+        detail["summary"] = (
+            "分期记录不完整，占比按已记录的分期计算。"
+            if stages else "本晚仅有总睡眠时长，未记录睡眠分期。"
+        )
+        detail["breakdown"] = missing
+    return detail
+
+
+def _sleep_stacked_bars(rows):
+    if "stacked_bars" not in getattr(neko_plugin_sdk, "VIEW_DECLARATIVE_BLOCKS", ()):
+        return None
+
+    items = []
+    has_sleep_stages = False
+    for row in rows:
+        total = row.get("total_sleep_hours")
+        if total is None or not isfinite(total):
+            continue
+        stages = {
+            key: value
+            for key, _, _ in _SLEEP_STAGE_SERIES
+            if (value := row.get(key)) is not None
+        }
+        has_sleep_stages = has_sleep_stages or any(
+            value > 0 for key, value in stages.items() if key != "awake_hours"
+        )
+        item = {
+            "date": row["sleep_day"],
+            "total": total,
+            "segments": {key: stages.get(key, 0) for key, _, _ in _SLEEP_STAGE_SERIES},
+        }
+        if detail := _sleep_chart_detail(row, stages):
+            item["detail"] = detail
+        items.append(item)
+
+    # Without any asleep stages, a set of empty/awake-only stacks is less
+    # useful than the existing total-sleep trend. No chart key receives None.
+    if not has_sleep_stages:
+        return None
+    return {
+        "label": "近 7 日睡眠分期",
+        "unit": "h",
+        "series": [
+            {"key": key, "label": label, "tone_slot": tone_slot}
+            for key, label, tone_slot in _SLEEP_STAGE_SERIES
+        ],
+        "items": items,
+        "target": {"value": analytics.DEFAULT_SLEEP_TARGET_HOURS, "label": "总睡眠目标"},
+        "summary_line": "按醒来日期展示；清醒计入柱高，不计入总睡眠。",
+    }
 
 
 def _fmt_steps(steps: float | int | None) -> str:
@@ -535,7 +619,15 @@ def build_daily_digest(store, request: DigestRequest, today: date) -> DigestItem
         "，".join(summary_parts) + "。" if summary_parts else "已同步健康记录。"
     )
 
-    sparkline = _sleep_sparkline(sleep_rows, "sleep_day", "近 7 天睡眠时长")
+    if sleep_chart := _sleep_stacked_bars(sleep_rows):
+        sparkline = {
+            "kind": "stacked_bars",
+            **sleep_chart,
+            "values": [item["total"] for item in sleep_chart["items"]],
+            "dates": [item["date"] for item in sleep_chart["items"]],
+        }
+    else:
+        sparkline = _sleep_sparkline(sleep_rows, "sleep_day", "近 7 天睡眠时长")
 
     badge_label = f"恢复 {score}" if score is not None else band_label
     return DigestItem(
@@ -949,9 +1041,16 @@ def render_daily_dashboard(
         }
     ]
 
-    # Stacked bar for latest night sleep stages
+    sleep_week_start = (end - 6 * ONE_DAY).isoformat()
+    sleep_chart = _sleep_stacked_bars(
+        row for row in sleep_rows if row["sleep_day"] >= sleep_week_start
+    )
+    if sleep_chart:
+        blocks.append({"type": "stacked_bars", **sleep_chart})
+
+    # Keep the latest-night composition for hosts without the trend block.
     stage_segments: list[dict[str, Any]] = []
-    if latest_sleep_row:
+    if not sleep_chart and latest_sleep_row:
         for key, label, tone in (
             ("deep_hours", "深睡", "ok"),
             ("core_hours", "核心", "info"),

@@ -15,7 +15,7 @@
 
 - **内置 Skill（`bundled_skills`）**：随包提供 `skills/health-daily-coach.md`（日常恢复与训练指导）与 `skills/health-weekly-review.md`（周度/月度趋势复盘），启用后由宿主自动热加载，计算与推理分离并内置非医疗免责与缺数据降级协议。
 - **双模式可视化看板（`views`）**：
-  - `daily_dashboard`（`declarative`，默认开启主会话快捷入口与实时渲染）：使用宿主原生 `kpi_grid`、`stacked_bar`、`bar_line_chart` 与 `alert_list` 展示恢复度、睡眠四分期、近 7 日睡眠与 HRV 趋势及异常建议，并随 `health_get_summary` / `health_recovery_analysis` 的 `_ui_view` 自动呈现于主会话。
+  - `daily_dashboard`（`declarative`，默认开启主会话快捷入口与实时渲染）：展示恢复度、HRV 趋势及异常建议，并随 `health_get_summary` / `health_recovery_analysis` 的 `_ui_view` 自动呈现于主会话。早报和看板支持近 7 日的四段睡眠堆叠柱状图（`stacked_bars`），以 7.5h 为总睡眠参考线，点击可查看目标差值、入睡/醒来时间、睡眠效率和分期占比。未记录的分期不会推算；旧宿主或只有总时长时仍可查看原有趋势。
   - `sleep_chronobiology`（`sandbox_html`，默认按需点击渲染）：离线零外链的近 14–21 晚睡眠时间轴甘特图与 HRV/静息心率趋势交互看板，适配宿主明暗主题 CSS Token 并支持时间窗切换。
 - **每日简报与每周复盘（`digest`）**：实现 `collect_digest`，支持 `daily`（昨日睡眠、步数、HRV/RHR 基线偏离、恢复度、锻炼与预警，一键下钻 `daily_dashboard`）与 `weekly`（本周均睡、睡眠债务、训练目标达成率、ACWR 负荷趋势与下周建议），支持历史日期回看与空数据优雅降级。
 
