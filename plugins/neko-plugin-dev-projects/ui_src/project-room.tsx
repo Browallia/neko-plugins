@@ -77,14 +77,14 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, s
           {bridge && room && <button type="button" className="pr-ask-neko" onClick={() => void askNeko()}>
             <Sparkles aria-hidden />问 Neko
           </button>}
-          <button disabled={!room} onClick={showContract}><Users aria-hidden />Squad</button>
+          <button disabled={!room} onClick={showContract}><Users aria-hidden />小队</button>
         </div>
         {room && <div className="pr-strip">
           <button onClick={showContract} title={room.state.intent}>
             <span>{room.state.intent || room.summary.repo_name}</span>
           </button>
           <button onClick={showContract}>
-            <ListChecks aria-hidden />Criteria {progress?.verified}/{progress?.total}
+            <ListChecks aria-hidden />验收 {progress?.verified}/{progress?.total}
           </button>
           {room.slots.map(slot => <button key={slot.slot_id} onClick={() => selectSlot(slot.slot_id)}>
             <Pulse slot={slot} />

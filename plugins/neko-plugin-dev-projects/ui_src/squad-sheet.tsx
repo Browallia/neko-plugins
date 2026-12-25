@@ -3,7 +3,7 @@ import { Circle, CircleCheck, FileDiff, GitMerge, Send } from "lucide-react";
 import {
   projectRequestId, type ProjectRoomDetail, type ProjectsClient, type SlotDiff, type SlotView,
 } from "./projects-client";
-import { errorText, Notice, ProjectSheet, Pulse, SlotRepoBadge } from "./project-shared";
+import { errorText, Notice, ProjectSheet, Pulse, slotActivityLabel, SlotRepoBadge, slotStageLabel } from "./project-shared";
 
 type SquadProps = {
   client: ProjectsClient;
@@ -17,12 +17,19 @@ type SquadProps = {
   integrate: (slotId: string) => void;
 };
 
+const taskModes = { execute: "执行任务", review: "审阅任务", design: "设计任务", research: "调研任务" };
+const workspaces = { worktree: "独立工作区", shared: "共享工作区", scratch: "临时工作区" };
+const verificationKinds = { merge: "合并代码", test: "运行测试", e2e: "验证完整使用流程", manual: "人工检查" };
+const fileStatuses = new Map([
+  ["A", "新增"], ["M", "修改"], ["D", "删除"], ["R", "重命名"], ["C", "复制"], ["T", "类型变更"],
+]);
+
 export function SquadSheet(props: SquadProps) {
   const { room, close, selected, select, error, refresh } = props;
   const { state, slots, summary } = room;
   const member = slots.find(slot => slot.slot_id === selected);
   const branches = [summary.default_branch, summary.integration_branch].filter(Boolean).join(" → ");
-  return <ProjectSheet title="Squad" close={close}>
+  return <ProjectSheet title="小队" close={close}>
     <div className="pr-actions pr-tabs">
       <button aria-pressed={!member} onClick={() => select(undefined)}>项目契约</button>
       {slots.map(slot => <button key={slot.slot_id} aria-pressed={member === slot} onClick={() => select(slot.slot_id)}>
@@ -41,12 +48,12 @@ export function SquadSheet(props: SquadProps) {
       <Rules items={state.invariants} />
       <h3>契约</h3>
       <Rules items={state.contracts} />
-      <h3>验收标准 · Criteria {summary.criteria_progress.verified}/{state.criteria.length}</h3>
+      <h3>验收标准 {summary.criteria_progress.verified}/{state.criteria.length}</h3>
       {!state.criteria.length && <p>暂无验收项</p>}
       {state.criteria.map(c => <div key={c.id} className="pr-criterion">
         {c.verified_at ? <CircleCheck className="pr-ok" aria-label="已验收" /> : <Circle aria-label="待验收" />}
         <div>{c.text}
-          <small>验收方式 · {c.verification_kind ?? "merge"}</small>
+          <small>验收方式 · {verificationKinds[c.verification_kind ?? "merge"] ?? "方式未知"}</small>
           {c.detail && <p>{c.detail}</p>}
           {c.evidence && <small>证据 · {c.evidence}</small>}
           {c.verified_by && <small>已由 {c.verified_by} 验收</small>}
@@ -71,7 +78,7 @@ function Member({ member, client, room, busy, refresh, integrate }: SquadProps &
   return <>
     <div className="pr-line">
       <h3>@{member.handle} <SlotRepoBadge repo={member.repo_path} projectRepo={summary.repo_path} /></h3>
-      <small>{mode} · {member.stage} · {member.activity} · {member.read_only ? "只读" : member.workspace}</small>
+      <small>{taskModes[mode] ?? "任务类型未知"} · {slotStageLabel(member.stage)} · {slotActivityLabel(member.activity)} · {member.read_only ? "只读" : workspaces[member.workspace] ?? "工作区未知"}</small>
     </div>
     <p>{member.goal}</p>
     {member.receipt_summary && <p>{member.receipt_summary}</p>}
@@ -103,7 +110,7 @@ function Member({ member, client, room, busy, refresh, integrate }: SquadProps &
     </div>
     {member.changed_files.map(file => <button className="pr-file" key={file.path}
       aria-expanded={path === file.path} onClick={() => setPath(path === file.path ? "" : file.path)}>
-      <FileDiff aria-hidden /><span>{file.status} · {file.path}</span>
+      <FileDiff aria-hidden /><span>{fileStatuses.get(file.status[0]) ?? "变更"} · {file.path}</span>
       <span className="pr-ok">+{file.additions}</span><span className="pr-minus">−{file.deletions}</span>
     </button>)}
     {selected && <Diff key={JSON.stringify([path, member.updated_at])} client={client}

@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "id": "neko-plugin-tunnel",
   "name": "家庭主机远程连接",
-  "version": "0.2.0",
-  "description": "零服务器成本的家庭主机远程 HTTPS 隧道插件，支持 Cloudflare Tunnel 与 Tailscale Serve，提供一键启停、安全自检与手机扫码连接。",
+  "version": "0.2.1",
+  "description": "让你外出时也能用手机访问家里的 Neko。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -37,8 +37,8 @@
     "properties": {
       "mode": {
         "type": "string",
-        "title": "远程连接模式",
-        "description": "私网访问需在手机安装 Tailscale，固定隧道需自有域名，临时隧道重启会更换地址。",
+        "title": "连接方式",
+        "description": "Tailscale 需要在手机上安装并加入同一个私有网络；Cloudflare 固定地址需要自己的域名，临时地址重启后会更换。",
         "default": "tailscale_serve",
         "enum": [
           "tailscale_serve",
@@ -46,7 +46,7 @@
           "cloudflare_quick"
         ],
         "x-widget": "select",
-        "x-group": "连接模式",
+        "x-group": "连接方式",
         "x-enum-labels": {
           "tailscale_serve": "Tailscale 私网访问（推荐）",
           "cloudflare_named": "Cloudflare 固定隧道",
@@ -58,7 +58,7 @@
         "title": "随 Neko 启动自动建立隧道",
         "description": "关闭时需手动点击「启动隧道」。",
         "default": false,
-        "x-group": "连接模式",
+        "x-group": "连接方式",
         "x-tier": "advanced"
       },
       "cloudflare_tunnel_token": {
@@ -93,8 +93,8 @@
       },
       "cloudflare_protocol": {
         "type": "string",
-        "title": "传输协议",
-        "description": "默认自动选择；若 UDP 受限或 QUIC 不稳定，可改用 HTTP/2。",
+        "title": "传输方式",
+        "description": "默认自动选择；网络不稳定时，可试试兼容性更好的 HTTP/2。",
         "default": "auto",
         "enum": [
           "auto",
@@ -106,8 +106,8 @@
         "x-tier": "advanced",
         "x-enum-labels": {
           "auto": "自动选择",
-          "http2": "HTTP/2（基于 TCP）",
-          "quic": "QUIC（基于 UDP）"
+          "http2": "兼容模式（HTTP/2）",
+          "quic": "快速传输（QUIC）"
         },
         "x-visible-when": {
           "mode": [
@@ -145,8 +145,8 @@
       },
       "binary_override": {
         "type": "string",
-        "title": "自定义可执行文件路径（可选）",
-        "description": "留空则从宿主的 PATH 查找，也可填写当前模式对应程序的绝对路径。",
+        "title": "连接程序路径（可选）",
+        "description": "留空会从系统默认路径查找；如果程序装在其他位置，请填它的完整路径。",
         "default": "",
         "maxLength": 256,
         "x-group": "高级与运维",
@@ -190,7 +190,7 @@
     },
     {
       "name": "tunnel_diagnose",
-      "description": "对当前远程连接配置与隧道执行一键诊断，检查依赖安装、AGENT_TOKEN 鉴权强度、HTTPS 可达性、SSE 非缓冲状态及 iOS 常见坑。",
+      "description": "检查本机连接程序、访问口令、远程地址是否可打开，以及实时回复的连接是否正常。",
       "risk_level": "L0",
       "exposure": "secondary",
       "uses_network": true,
@@ -199,7 +199,7 @@
         "properties": {
           "check_remote": {
             "type": "boolean",
-            "description": "是否检查远程 HTTPS 的可达性与 SSE 鉴权门禁，默认 true。登录后的完整 SSE 首帧可在浏览器端验证。"
+            "description": "是否检查远程地址能否打开、未登录访问是否被拦截。默认检查；登录后可在浏览器里试发一条消息验证实时回复。"
           }
         },
         "additionalProperties": false
@@ -234,7 +234,7 @@
         },
         {
           "id": "run_health_check",
-          "label": "一键健康自检",
+          "label": "检查远程连接",
           "style": "secondary",
           "requires_configured": false
         }

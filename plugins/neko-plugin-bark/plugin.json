@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-bark",
   "name": "Bark iOS 推送",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "通过 Bark 向 iPhone/iPad 发送 iOS 原生系统提醒，支持待办、复盘、子任务状态、选择确认和安全审批分类推送。",
   "author": {
     "name": "Neko PA contributors"
@@ -43,7 +43,7 @@
       "server_url": {
         "type": "string",
         "title": "Bark 服务器地址",
-        "description": "官方默认 https://api.day.app，也可填写自建 Bark 服务器地址（远程地址须使用 HTTPS）。",
+        "description": "默认使用 Bark 官方地址 https://api.day.app。若用自己的 Bark 服务，远程地址必须以 https:// 开头。",
         "default": "https://api.day.app",
         "x-widget": "url",
         "x-group": "连接配置",
@@ -119,7 +119,7 @@
       "neko_web_base_url": {
         "type": "string",
         "title": "Neko 网页访问地址（可选）",
-        "description": "填写后点击 iOS 通知可直接跳转回 Neko 网页端（例如 Tailscale / 局域网地址）。",
+        "description": "填手机能打开的 Neko 地址，点通知就能返回 Neko。在家可用局域网地址，外出可用远程连接地址。",
         "default": "",
         "x-widget": "url",
         "x-group": "通知样式",
@@ -191,8 +191,8 @@
       },
       "min_subtask_duration_sec": {
         "type": "integer",
-        "title": "子任务最短推送阈值（秒）",
-        "description": "普通完成通知达到此耗时才发送。需要确认的子任务不受此阈值限制。",
+        "title": "子任务做多久才提醒（秒）",
+        "description": "普通子任务完成时，只有耗时达到这个秒数才推送，避免短任务刷屏。需要你确认时仍会提醒。",
         "default": 30,
         "minimum": 0,
         "maximum": 3600,

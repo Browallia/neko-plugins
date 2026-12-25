@@ -34,6 +34,21 @@ MODULES = {
 }
 
 
+PROTOCOL_LABELS = {
+    "openai-chat": "OpenAI 兼容（聊天接口）",
+    "openai-responses": "OpenAI 兼容（响应接口）",
+    "anthropic-messages": "Anthropic 兼容（消息接口）",
+    "codex-cli-profile": "独立 Codex 配置",
+}
+STATUS_LABELS = {
+    "ready": "正常",
+    "disabled": "已停用",
+    "unconfigured": "待配置",
+    "degraded": "部分功能异常",
+    "unavailable": "连接不可用",
+}
+
+
 class Provider:
     def __init__(self, ctx, entry):
         self.ctx, self.entry = ctx, entry
@@ -119,7 +134,7 @@ class Provider:
                     bool(self.models), "ready" if self.models else "unconfigured"
                 )
             except PluginHttpError:
-                health = ProviderHealth(False, "unavailable", "上游连通性检测失败")
+                health = ProviderHealth(False, "unavailable", "无法连接模型服务")
             except ValueError:
                 health = ProviderHealth(False, "unconfigured", "请检查凭证", True)
         self.probe_requested = False
@@ -201,7 +216,7 @@ class CustomProvidersPlugin(PluginBase):
                 cfg = self.ctx.config
                 pid = cfg.get("wizard_id")
                 if not (pid and cfg.get("wizard_url") and cfg.get("wizard_model")):
-                    raise ValueError("请先填写导入草稿或快速添加字段")
+                    raise ValueError("请先填写服务简称、地址和模型名称，或填写高级设置里的批量配置")
                 name = cfg.get("credential_name")
                 wizard = {
                     "id": pid,
@@ -231,10 +246,10 @@ class CustomProvidersPlugin(PluginBase):
                     ]
                 }
                 if name not in refs:
-                    raise ValueError("凭证名称与草稿不匹配")
+                    raise ValueError("密钥备注名与模型配置中的密钥名称不一致")
                 await self.ctx.secret_vault.set(name, value)
             await self._save(entries)
-        return ActionResult(True, "已导入配置")
+        return ActionResult(True, "已应用模型配置")
 
     def validate_config(self, config):
         for entry in getattr(self, "entries", {}).values():
@@ -333,13 +348,16 @@ class CustomProvidersPlugin(PluginBase):
     def get_status_panel(self):
         return {
             "phase": "ready",
-            "summary": f"{len(self.entries)} 个自定义执行器",
+            "summary": f"已接入 {len(self.entries)} 个模型服务",
             "checklist": [
                 {
                     "id": r["id"],
                     "label": r["id"],
                     "status": "ok" if r["status"] == "ready" else "pending",
-                    "detail": f"{r['protocol']} · {r['status']} · {len(r['models'])} models",
+                    "detail": (
+                        f"{PROTOCOL_LABELS.get(r['protocol'], '未知接口')} · "
+                        f"{STATUS_LABELS.get(r['status'], '状态未知')} · {len(r['models'])} 个模型"
+                    ),
                 }
                 for r in self.rows()
             ],
@@ -349,21 +367,21 @@ class CustomProvidersPlugin(PluginBase):
         rows = self.rows()
         return ViewPayload(
             view_id,
-            "自定义执行器",
+            "已接入的模型服务",
             spec={
                 "blocks": [
                     {
                         "type": "kpi_grid",
-                        "items": [{"label": "执行器数量", "value": str(len(rows))}],
+                        "items": [{"label": "服务数量", "value": str(len(rows))}],
                     },
                     {
                         "type": "data_table",
-                        "columns": ["ID", "协议", "状态", "模型数", "主机"],
+                        "columns": ["服务简称", "接口类型", "状态", "模型数", "服务域名"],
                         "rows": [
                             [
                                 r["id"],
-                                r["protocol"],
-                                r["status"],
+                                PROTOCOL_LABELS.get(r["protocol"], "未知接口"),
+                                STATUS_LABELS.get(r["status"], "状态未知"),
                                 str(len(r["models"])),
                                 r["host"],
                             ]

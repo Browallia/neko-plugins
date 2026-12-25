@@ -796,7 +796,7 @@ test("umbrella workspace hides blank branches and labels each member with its ow
   assert.equal(ui.host.querySelector(".pr-project-link small")?.textContent, "workspace");
   await ui.click("alpha");
   assert.deepEqual([...ui.host.querySelectorAll(".pr-strip .pr-repo")].map(el => el.textContent), ["web", "backend"]);
-  await ui.click("Squad");
+  await ui.click("小队");
   const dialog = ui.host.querySelector("dialog")!;
   assert.match(dialog.textContent, /workspace · v3/);
   assert.doesNotMatch(dialog.textContent, /→|\/work| ·  · /);
@@ -1229,7 +1229,7 @@ test("an incoming revision locks Gate choices until refreshed and notes bind to 
 test("Squad shows native task mode, receipt details and evidence without marking manual checks verified", async t => {
   const project = team("alpha");
   Object.assign(project.slots[0], {
-    task_mode: "design", verification: ["类型检查通过"], assumptions: ["仅预览 25 行"],
+    task_mode: "design", stage: "coding", verification: ["类型检查通过"], assumptions: ["仅预览 25 行"],
     deliverables: [{ kind: "report", label: "设计稿", target: "./design.md", detail: "草案" }],
   });
   project.slots[1].continuity = "clean";
@@ -1240,14 +1240,14 @@ test("Squad shows native task mode, receipt details and evidence without marking
   const ui = await mount(t, async path => isDetail(path) ? json(project) :
     json({ messages: [], run_state: "idle", next_cursor: null }), "#projects/alpha?slot=ui");
   const sheet = ui.host.querySelector("dialog")!;
-  assert.match(sheet.textContent, /design.*验证记录.*类型检查通过.*额外设定.*仅预览 25 行.*交付物.*report.*设计稿.*design.md.*草案/s);
+  assert.match(sheet.textContent, /设计任务 · 编码阶段 · 空闲 · 独立工作区.*验证记录.*类型检查通过.*额外设定.*仅预览 25 行.*交付物.*report.*设计稿.*design.md.*草案/s);
   await act(async () => { sheet.querySelectorAll(".pr-tabs button")[2].click(); });
-  assert.match(sheet.textContent, /review/);
+  assert.match(sheet.textContent, /审阅任务/);
   await ui.click("项目契约");
   const criteria = sheet.querySelectorAll(".pr-criterion");
-  assert.match(criteria[0].textContent, /manual/);
+  assert.match(criteria[0].textContent, /人工检查/);
   assert.ok(criteria[0].querySelector('[aria-label="待验收"]'));
-  assert.match(criteria[1].textContent, /merge.*abc123.*core/);
+  assert.match(criteria[1].textContent, /合并代码.*abc123.*core/);
 });
 
 test("inbox locks an outdated Gate during list refresh and lets the user retry lagging detail", async t => {
@@ -1353,6 +1353,6 @@ test("import dialog switches to native threads with filters and submits thread_i
   await act(async () => { (boxes[0] as HTMLInputElement).click(); });
   await ui.click("确认导入");
   assert.deepEqual(writes, [{ thread_ids: ["t-recent"] }]);
-  assert.doesNotMatch(ui.host.textContent, /Criteria 0\/0/);
+  assert.doesNotMatch(ui.host.textContent, /验收 0\/0/);
   assert.match(ui.host.textContent, /Codex 会话/);
 });

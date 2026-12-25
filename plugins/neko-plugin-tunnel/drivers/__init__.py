@@ -107,7 +107,7 @@ class SupervisedDriver:
 
     def validate_config(self, config, secrets):
         if not self.binary_path(config):
-            raise ValueError(f"宿主 PATH 中未找到 CLI。{self.install_hint}")
+            raise ValueError(f"系统默认路径中找不到连接程序。{self.install_hint}")
 
     async def spawn(self, config, args, **kwargs):
         return await self.ctx.services.spawn(
@@ -133,12 +133,12 @@ class SupervisedDriver:
             return EnvCheckResult(False, detail=str(exc))
         if not binary:
             return EnvCheckResult(
-                False, install_hint=self.install_hint, detail="宿主 PATH 中未找到 CLI"
+                False, install_hint=self.install_hint, detail="系统默认路径中找不到连接程序"
             )
         try:
             output = await self.probe(config, "--version")
         except (OSError, ValueError, TimeoutError):
-            return EnvCheckResult(True, binary, detail="无法读取 CLI 版本")
+            return EnvCheckResult(True, binary, detail="无法读取连接程序的版本")
         match = re.search(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)", output)
         version = match[0] if match else ""
         ready = bool(match and tuple(map(int, match.groups())) >= self.minimum_version)

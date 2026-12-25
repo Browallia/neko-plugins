@@ -111,6 +111,8 @@ def test_discovery_and_credentials(root, monkeypatch):
             )
             await manager.action(PLUGIN, "import_from_config")
             assert registry.plugin_routes()[e["id"]] == ["sample", "model-a"]
+            check, = plugin.get_status_panel()["checklist"]
+            assert check["detail"] == "OpenAI 兼容（聊天接口） · 正常 · 2 个模型"
             down = True
             health = await registry.refresh_provider(e["id"])
             assert health.status == "degraded" and registry.plugin_routes()[

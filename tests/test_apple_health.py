@@ -565,7 +565,7 @@ def test_local_history_action_xml_zip_and_dedup(root, monkeypatch):
             assert workouts[0]["max_heart_rate"] == 169
             assert workouts[0]["active_energy_kcal"] == 400
             assert (await host.action(APPLE, "verify_storage"))["ok"]
-            assert "duplicate" in plugin.get_status_panel()["alerts"][0]["text"]
+            assert "文件已导入过，已跳过" in plugin.get_status_panel()["alerts"][0]["text"]
             assert not list(plugin.store.directory.glob("apple-health-*"))
         finally:
             await host.close()
@@ -780,9 +780,9 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind, sourc
                 )
                 assert setup.status_code == 200, setup.text
                 assert TOKEN not in setup.text
-                assert setup.json()["status_panel"]["checklist"][0]["label"] == (
-                    "高级版（直连推送）"
-                )
+                check, = setup.json()["status_panel"]["checklist"]
+                assert check["label"] == "高级版（直连推送）"
+                assert check["detail"] == "直连推送通道已就绪"
                 assert (
                     await client.post(
                         API + "/actions/save_fitness_goal", headers=HOST_AUTH
@@ -1273,7 +1273,7 @@ def test_import_write_lock_is_retryable_without_host_failures(root, monkeypatch)
                 assert panel.status_code == 200
                 status = panel.json()["status_panel"]
                 assert status["badge"]["label"] == "待首次同步"
-                assert "running" in status["alerts"][0]["text"]
+                assert "正在读取文件" in status["alerts"][0]["text"]
                 for _ in range(7):
                     reply = await client.post(
                         INGEST, headers=INGEST_AUTH, json=shortcut()
@@ -1920,7 +1920,7 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert fallback["detail_view"]["params"]["date"] == "2026-12-19"
             fallback_metrics = {metric["label"]: metric["value"] for metric in fallback["metrics"]}
             assert fallback_metrics["睡眠"] == "10.2h"
-            assert fallback_metrics["HRV"] == "64 ms"
+            assert fallback_metrics["心率变异性"] == "64 ms"
             assert any("静息心率 56 bpm" in h for h in fallback["highlights"])
             raw_trend = (await plugin.collect_digest(daily_req)).sparkline
             assert {key: raw_trend[key] for key in ("values", "dates")} == {
@@ -1938,7 +1938,9 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             assert sec["detail_view"]["params"]["date"] == "2026-12-20"
             metrics = {metric["label"]: metric["value"] for metric in sec["metrics"]}
             assert metrics["睡眠"] == "6.8h"
-            assert metrics["HRV"] == "72 ms"
+            assert metrics["心率变异性"] == "72 ms"
+            hrv, = (metric for metric in sec["metrics"] if metric["label"] == "心率变异性")
+            assert hrv["delta"] == "明显高于平时"
             assert metrics["步数"] == fallback_metrics["步数"] == "8,900"
             assert any("静息心率 55 bpm" in h for h in sec["highlights"])
             assert any("合计 42 分钟" in h for h in sec["highlights"])
@@ -1977,6 +1979,9 @@ def test_digest_daily_weekly_and_dreaming_empty_and_populated(root):
             }
             assert "本周" in wsec["title"] or "每周" in wsec["title"]
             assert any("目标进度" in h for h in wsec["highlights"])
+            load, = (metric for metric in wsec["metrics"] if metric["label"] == "近期训练负荷比")
+            assert re.fullmatch(r"平时的 \d+\.\d{2} 倍", load["value"])
+            assert "近期训练负荷约为平时的" in wsec["summary"]
             assert any("下周建议" in h for h in wsec["highlights"])
             assert wsec["detail_view"]["view_id"] == "daily_dashboard"
             assert "facts" not in wsec and "facts" not in sec

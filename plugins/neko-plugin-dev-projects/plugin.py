@@ -38,14 +38,14 @@ def loopback_bridge_url(url):
     # Match the whole authority, not a hostname suffix. Reject credentials,
     # alternate IP spellings and ambiguous separators before handing off to the managed HTTP port.
     if not isinstance(url, str) or re.search(r"[\s\\?#\x00-\x1f\x7f]", url):
-        raise ValueError("Copilot 桥必须使用本机回环 HTTP(S) 地址")
+        raise ValueError("Copilot 连接地址必须指向这台电脑（例如 localhost）")
     parts = urlsplit(url)
     if (
         parts.scheme not in {"http", "https"}
         or not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parts.netloc, re.ASCII | re.I)
         or parts.port == 0
     ):
-        raise ValueError("Copilot 桥必须使用本机回环 HTTP(S) 地址")
+        raise ValueError("Copilot 连接地址必须指向这台电脑（例如 localhost）")
     return url.rstrip("/")
 
 
@@ -269,7 +269,7 @@ def project_digest(request: DigestRequest) -> DigestItem | None:
             ),
             (
                 "sprint-load",
-                f"冲刺负载：{running_slots} 个槽位正在执行，{open_criteria} 项验收尚未验证。",
+                f"小队进度：{running_slots} 位成员正在工作，{open_criteria} 项待验收。",
                 "metric",
                 "neutral",
             ),

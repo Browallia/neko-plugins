@@ -20,9 +20,9 @@ DRIVERS = {
     "cloudflare_quick": CloudflareDriver,
 }
 MODES = {
-    "tailscale_serve": "Tailscale Serve",
-    "cloudflare_named": "Cloudflare Named Tunnel",
-    "cloudflare_quick": "Cloudflare Quick Tunnel",
+    "tailscale_serve": "Tailscale 私网访问",
+    "cloudflare_named": "Cloudflare 固定地址",
+    "cloudflare_quick": "Cloudflare 临时地址",
 }
 BADGES = {
     "stopped": ("已停止", "neutral"),
@@ -85,9 +85,9 @@ class TunnelPlugin(PluginBase):
     def local_url(self):
         host = self.ctx.host_info
         if not host or not 0 < host.port <= 65535:
-            raise ValueError("无法确定宿主 HTTP 端口")
+            raise ValueError("无法找到本机 Neko 的访问端口")
         if host.bind_host not in ("127.0.0.1", "localhost", "0.0.0.0", "::", ""):
-            raise ValueError("宿主必须可通过 IPv4 回环访问")
+            raise ValueError("远程连接需要先能在这台电脑上打开 Neko，请检查本机访问设置")
         return f"http://127.0.0.1:{host.port}"
 
     def preflight(self, driver, config, secrets):
@@ -96,7 +96,7 @@ class TunnelPlugin(PluginBase):
             self.ctx.host_info.require_token(strong=driver.exposes_public_internet)
         except ValueError as exc:
             raise ValueError(
-                f"{exc}。可用 openssl rand -base64 32 生成新令牌"
+                f"{str(exc).replace('宿主 AGENT_TOKEN', 'Neko 访问口令')}。请在 Neko 的启动配置里设置随机长口令"
             ) from None
         if not self.ctx.services or driver.binary_name not in self.ctx.spawn_allowed:
             raise ValueError("宿主未授权启动此服务")
@@ -201,21 +201,21 @@ class TunnelPlugin(PluginBase):
             alerts.append(
                 {
                     "tone": "warning",
-                    "text": "当前宿主口令强度较低，请尽快更换为随机令牌。",
+                    "text": "当前访问口令强度较低，请尽快更换为随机长口令。",
                 }
             )
         if info and info.bind_host in {"0.0.0.0", "::"}:
             alerts.append(
                 {
                     "tone": "warning",
-                    "text": "宿主监听所有接口。若仅通过隧道远程访问，可将 HOST 设为 127.0.0.1。",
+                    "text": "当前允许局域网直接访问 Neko。若只想通过远程连接访问，可在 Neko 启动配置中关闭局域网直连。",
                 }
             )
         if self.state.ephemeral:
             alerts.append(
                 {
                     "tone": "warning",
-                    "text": "Quick 随机域名重启即失效，且不支持 SSE。仅用于临时体验，请勿添加到主屏幕或配置健康快捷指令。",
+                    "text": "临时地址重启后会变，且不支持实时打字输出。请勿添加到主屏幕或用于健康同步。",
                 }
             )
         else:
@@ -223,7 +223,7 @@ class TunnelPlugin(PluginBase):
                 alerts.append(
                     {
                         "tone": "info",
-                        "text": "iPhone 须接入同一 Tailnet。切换到其他 VPN 或代理 App 可能导致 Tailscale 断开。",
+                        "text": "手机和电脑须加入同一个 Tailscale 私有网络；切换到其他 VPN 或代理可能会断开连接。",
                     }
                 )
             if self.state.public_url:
@@ -237,7 +237,7 @@ class TunnelPlugin(PluginBase):
             alerts.append(
                 {
                     "tone": "info",
-                    "text": "扫码后在锁屏输入 AGENT_TOKEN。添加到 iPhone 主屏幕后，独立 PWA 需再次输入令牌。",
+                    "text": "扫码打开后，输入 Neko 的访问口令。添加到 iPhone 主屏幕后，首次从图标打开时需再输入一次。",
                 }
             )
         return alerts
@@ -246,7 +246,7 @@ class TunnelPlugin(PluginBase):
         state = self.state
         if state.phase != "running" or not state.public_url:
             return ()
-        return (RemoteEndpoint(state.public_url, "远程 HTTPS 地址", state.ephemeral),)
+        return (RemoteEndpoint(state.public_url, "远程访问地址", state.ephemeral),)
 
     def get_status_panel(self):
         state = self.state
@@ -267,7 +267,7 @@ class TunnelPlugin(PluginBase):
         }
         if state.public_url:
             panel["access_url"] = {
-                "label": "远程 HTTPS 地址",
+                "label": "远程访问地址",
                 "url": state.public_url,
                 "show_qr": True,
                 "ephemeral": state.ephemeral,
@@ -315,7 +315,7 @@ class TunnelPlugin(PluginBase):
         data = await self.diagnose(True)
         return ActionResult(
             data["ok"],
-            "健康自检已完成",
+            "连接检查已完成",
             "" if data["ok"] else "请查看状态面板中的失败项",
             data,
         )

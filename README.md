@@ -25,11 +25,11 @@
 
 | 插件 | 版本 | 最低宿主 | 它是干嘛的 |
 | --- | --- | --- | --- |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `1.2.0` | `1.4.0` | 多项目进度战情室，同步 Codex 桌面端任务、汇总跨端决策卡，并把进展写入每日简报 |
-| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.2` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
-| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.0` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
-| [**自定义模型与代理**](plugins/neko-plugin-custom-providers/README.md) | `0.2.0` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |
-| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.0` | `1.3.0` | 用 Cloudflare Tunnel 或 Tailscale 一键把家里的 Neko 映射到公网 HTTPS，手机扫码就能连 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `1.2.1` | `1.4.0` | 多项目进度战情室，同步 Codex 桌面端任务、汇总跨端决策卡，并把进展写入每日简报 |
+| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
+| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
+| [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.1` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |
+| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.1` | `1.3.0` | 用 Cloudflare Tunnel 或 Tailscale 一键把家里的 Neko 映射到公网 HTTPS，手机扫码就能连 |
 
 ---
 

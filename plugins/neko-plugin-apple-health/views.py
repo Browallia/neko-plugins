@@ -174,10 +174,17 @@ def _fmt_z_delta(metric: dict[str, Any] | None) -> str:
     if not isinstance(metric, dict):
         return ""
     z = metric.get("z_score")
-    if z is None:
+    if z is None or not isfinite(z):
         return ""
-    sign = "+" if z > 0 else ""
-    return f"Z {sign}{z:.1f}"
+    if z > 1.0:
+        return "明显高于平时"
+    if z > 0.5:
+        return "略高于平时"
+    if z < -1.0:
+        return "明显低于平时"
+    if z < -0.5:
+        return "略低于平时"
+    return "接近平时"
 
 
 def _tone_for_sleep(hours: float | None, target: float) -> str:
@@ -309,7 +316,7 @@ def _extract_alerts(
                 {
                     "tone": "danger",
                     "title": "短期训练负荷偏高",
-                    "text": f"当前 ACWR 为 {val:.2f}（>1.5），存在短期过载风险。",
+                    "text": f"近期训练负荷已达到平时的约 {val:.2f} 倍，注意安排休息，避免过度训练。",
                     "suggestion": "建议安排 1–2 天低强度主动恢复或休息日。",
                 }
             )
@@ -318,7 +325,7 @@ def _extract_alerts(
                 {
                     "tone": "warn",
                     "title": "训练负荷上升较快",
-                    "text": f"当前 ACWR 为 {val:.2f}（1.3–1.5），进入负荷关注区间。",
+                    "text": f"近期训练负荷约为平时的 {val:.2f} 倍，留意恢复情况。",
                     "suggestion": "今日训练建议控制强度并确保充足睡眠恢复。",
                 }
             )
@@ -331,7 +338,7 @@ def _extract_alerts(
                 {
                     "tone": "ok",
                     "title": "恢复状态良好",
-                    "text": "睡眠、心率/HRV 与训练负荷整体平稳，未发现显著异常偏离。",
+                    "text": "睡眠、心率与训练负荷整体平稳，未发现显著异常偏离。",
                     "suggestion": "可按原计划开展中高强度训练或日常活动。",
                 }
             )
@@ -388,7 +395,7 @@ def _digest_facts(request, as_of, sleep, baselines, load):
         )
     metrics = baselines.get("metrics", {})
     for key, fact_id, label, unit in (
-        ("ln_hrv", "hrv-baseline", "HRV", "ms"),
+        ("ln_hrv", "hrv-baseline", "心率变异性", "ms"),
         ("resting_heart_rate", "resting-hr-baseline", "静息心率", "bpm"),
     ):
         if (
@@ -396,12 +403,9 @@ def _digest_facts(request, as_of, sleep, baselines, load):
             and isfinite(metric["z_score"])
             and isfinite(metric["current"])
         ):
-            basis = "（对数）" if key == "ln_hrv" else ""
             add(
                 fact_id,
-                f"最近 {label} 为 {metric['current']:.1f} {unit}，{basis}"
-                f"相对前 {metric['baseline_window_days']} 日基线 Z 值 {metric['z_score']:+.2f}"
-                f"（{metric['sample_days']} 个基线样本）。",
+                f"最近{label}为 {metric['current']:.1f} {unit}，{_fmt_z_delta(metric)}。",
                 kind="trend",
                 observed=metric["as_of"],
                 tone=_tone_for_z(metric["z_score"], higher_better=key == "ln_hrv"),
@@ -412,7 +416,7 @@ def _digest_facts(request, as_of, sleep, baselines, load):
         add(
             "training-load-acwr",
             f"近 7 日记录 {load['workouts_7d']} 次训练，"
-            f"急慢性训练负荷比（ACWR）为 {acwr:.2f}。",
+            f"近期训练负荷约为平时的 {acwr:.2f} 倍。",
             kind="alert" if elevated else "trend",
             tone="warn" if elevated else "neutral",
         )
@@ -561,7 +565,7 @@ def build_daily_digest(store, request: DigestRequest, today: date) -> DigestItem
     if hrv is not None:
         metrics.append(
             {
-                "label": "HRV",
+                "label": "心率变异性",
                 "value": f"{hrv:.0f} ms",
                 "tone": _tone_for_z(
                     hrv_z["z_score"] if isinstance(hrv_z, dict) else None,
@@ -646,7 +650,7 @@ def build_daily_digest(store, request: DigestRequest, today: date) -> DigestItem
             "params": {"date": recovery_iso, "days": 7},
             "label": "查看健康看板",
         },
-        ask_prompt=f"结合 {recovery_iso} 的睡眠与 HRV，以及 {activity_iso} 的活动，分析恢复情况并给出训练建议",
+        ask_prompt=f"结合 {recovery_iso} 的睡眠与心率变异性，以及 {activity_iso} 的活动，分析恢复情况并给出训练建议",
         data_as_of=last_sync or recovery_iso,
         facts=_digest_facts(
             request,
@@ -771,8 +775,8 @@ def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestIte
         )
         metrics.append(
             {
-                "label": "负荷 ACWR",
-                "value": f"{acwr['acwr']:.2f}",
+                "label": "近期训练负荷比",
+                "value": f"平时的 {acwr['acwr']:.2f} 倍",
                 "tone": acwr_tone,
                 "delta": _ACWR_LABELS.get(zone_name, ""),
             }
@@ -817,7 +821,7 @@ def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestIte
             highlights.append("下周建议：当前负荷偏高，优先安排减量周与补觉恢复。")
         elif zone_name == "sweet_spot":
             highlights.append(
-                "下周建议：负荷处于甜点区，可稳步维持训练量（增幅≤10%）。"
+                "下周建议：训练负荷适中，可稳步维持训练量（增幅≤10%）。"
             )
         elif zone_name == "detraining":
             highlights.append("下周建议：近期负荷偏低，可循序增加 1–2 次有氧或力量课。")
@@ -825,7 +829,7 @@ def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestIte
             highlights.append("下周建议：注意拉大高强度课间隔，确保每晚睡眠充足。")
     else:
         highlights.append(
-            f"近 7 天累计训练 {total_workout_min} 分钟（训练历史不足 21 天，暂不计算 ACWR）。"
+            f"近 7 天累计训练 {total_workout_min} 分钟（训练记录不足 21 天，暂无法与平时比较）。"
         )
     if isinstance(debt, (int, float)) and debt >= 3.0:
         highlights.append(
@@ -847,7 +851,7 @@ def build_weekly_digest(store, request: DigestRequest, today: date) -> DigestIte
     summary_parts.append(f"训练 {workout_count} 次（{total_workout_min} 分钟）")
     if acwr.get("mode") == "ewma_acwr" and acwr.get("acwr") is not None:
         summary_parts.append(
-            f"ACWR {acwr['acwr']:.2f}（{_ACWR_LABELS.get(acwr.get('zone', ''), '监测中')}）"
+            f"近期训练负荷约为平时的 {acwr['acwr']:.2f} 倍（{_ACWR_LABELS.get(acwr.get('zone', ''), '监测中')}）"
         )
 
     readiness_band = (rec.get("readiness") or {}).get("band", "insufficient_data")
@@ -912,7 +916,7 @@ def render_daily_dashboard(
                 "blocks": [],
                 "empty_message": (
                     f"{start_iso} 至 {end_iso} 暂无同步的健康数据。"
-                    "请先通过坚果云 WebDAV、Webhook 或本地导入同步数据。"
+                    "请先通过坚果云同步、直连推送或本地导入同步数据。"
                 ),
                 "disclaimer": "数据来自本地 Apple Health 存储，仅作个人健康记录参考，非医疗诊断。",
             },
@@ -1000,11 +1004,11 @@ def render_daily_dashboard(
     ]
 
     if latest_hrv is not None:
-        rhr_note = f"RHR {latest_rhr:.0f}" if latest_rhr is not None else ""
+        rhr_note = f"静息心率 {latest_rhr:.0f} 次/分" if latest_rhr is not None else ""
         z_note = _fmt_z_delta(bz.get("ln_hrv"))
         kpi_items.append(
             {
-                "label": "HRV / 心率",
+                "label": "心率变异性",
                 "value": f"{latest_hrv:.0f}",
                 "unit": "ms",
                 "tone": _tone_for_z(
@@ -1116,7 +1120,7 @@ def render_daily_dashboard(
         if any(v is not None for v in hrv_vals):
             series_list.append(
                 {
-                    "name": "HRV",
+                    "name": "心率变异性",
                     "kind": "line",
                     "unit": "ms",
                     "tone": "ok",
@@ -1137,7 +1141,7 @@ def render_daily_dashboard(
             chart_block: dict[str, Any] = {
                 "type": "bar_line_chart",
                 "title": f"近 {days} 日睡眠与恢复趋势",
-                "subtitle": "柱状为睡眠时长（h），折线为 HRV（ms）或静息心率（bpm）",
+                "subtitle": "柱状为睡眠时长（h），折线为心率变异性（ms）或静息心率（bpm）",
                 "labels": labels,
                 "series": series_list,
             }
@@ -1168,7 +1172,7 @@ def render_daily_dashboard(
         f"- 最近步数：{_fmt_steps(latest_steps)}（日均 {_fmt_steps(avg.get('steps'))}）",
     ]
     if latest_hrv is not None:
-        md_lines.append(f"- HRV：{latest_hrv:.0f} ms（{_fmt_z_delta(bz.get('ln_hrv')) or '基线建立中'}）")
+        md_lines.append(f"- 心率变异性：{latest_hrv:.0f} ms（{_fmt_z_delta(bz.get('ln_hrv')) or '记录积累中'}）")
     if latest_rhr is not None:
         md_lines.append(f"- 静息心率：{latest_rhr:.0f} bpm")
     if alerts:
@@ -1366,7 +1370,7 @@ def render_sleep_chronobiology(
   </div>
   <div class="sc-card">
     <div class="sc-card-hd">
-      <span>恢复趋势（HRV / 静息心率）</span>
+      <span>恢复趋势（心率变异性 / 静息心率）</span>
       <span id="sc-trend-tip" class="sc-tip"></span>
     </div>
     <div id="sc-trend"></div>
@@ -1423,7 +1427,7 @@ def render_sleep_chronobiology(
       }});
       var desc = r.day + " · " + r.bed_str + "–" + r.wake_str + " · 睡眠 " + r.total_h.toFixed(1) + "h"
         + (r.eff !== null ? " · 效率 " + r.eff + "%" : "")
-        + (r.hrv !== null ? " · HRV " + r.hrv + "ms" : "");
+        + (r.hrv !== null ? " · 心率变异性 " + r.hrv + "ms" : "");
       rect.addEventListener("mouseenter", function() {{ tip.textContent = desc; }});
       rect.addEventListener("click", function() {{ tip.textContent = desc; }});
       svg.appendChild(rect);
@@ -1441,11 +1445,11 @@ def render_sleep_chronobiology(
     if (!key) {{
       var empty = document.createElement("div");
       empty.className = "sc-sub";
-      empty.textContent = "区间内暂无 HRV 或静息心率数据";
+      empty.textContent = "区间内暂无心率变异性或静息心率数据";
       host.appendChild(empty);
       return;
     }}
-    var label = key === "hrv" ? "HRV (ms)" : "静息心率 (bpm)";
+    var label = key === "hrv" ? "心率变异性 (ms)" : "静息心率 (bpm)";
     var color = key === "hrv" ? "var(--neko-ok)" : "var(--neko-accent)";
     tip.textContent = label;
     var vals = rows.map(function(r) {{ return r[key]; }}).filter(function(v) {{ return v !== null; }});

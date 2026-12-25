@@ -11,12 +11,12 @@ SSE_DATA_LINE = re.compile(rb"(?m)^data:")
 SSE_FRAME_LIMIT = 64 * 1024
 
 LABELS = {
-    "env": "本机依赖",
-    "auth": "宿主 AGENT_TOKEN 强度",
-    "local": "本地回环",
-    "https": "远程 HTTPS 与证书",
-    "auth_boundary": "未鉴权拦截",
-    "sse": "SSE 非缓冲",
+    "env": "本机连接程序",
+    "auth": "访问口令强度",
+    "local": "本机访问",
+    "https": "远程安全连接",
+    "auth_boundary": "未登录访问保护",
+    "sse": "实时回复连接检查",
 }
 
 
@@ -42,26 +42,26 @@ async def manifest(http, origin, *, remote=False, private=False):
                     return check(
                         key,
                         "fail",
-                        "Cloudflare Access 要求登录，请检查 PWA 和快捷指令的访问策略",
+                        "Cloudflare 要求额外登录，请检查从主屏幕或快捷指令打开时的访问设置",
                     )
             if status != 200:
-                return check(key, "fail", f"Web App Manifest 返回 HTTP {status}")
+                return check(key, "fail", f"无法读取桌面图标配置（网页错误 {status}）")
             parsed = await response.json()
             if not isinstance(parsed, dict) or not (
                 "name" in parsed or "short_name" in parsed
             ):
-                return check(key, "fail", "响应缺少 PWA 名称字段")
+                return check(key, "fail", "桌面图标配置缺少应用名称")
     except PluginHttpLimitError:
-        return check(key, "fail", "Web App Manifest 过大")
+        return check(key, "fail", "桌面图标配置过大")
     except (PluginHttpError, ValueError):
         return check(
             key,
             "fail",
             "请求失败，请检查域名、证书和入口配置"
             if remote
-            else "回环请求失败，请检查宿主端口和前端构建",
+            else "无法从本机打开 Neko，请检查 Neko 是否正在运行、页面能否打开",
         )
-    return check(key, "pass", "Web App Manifest HTTP 200，JSON 有效")
+    return check(key, "pass", "桌面图标配置正常")
 
 
 def unbuffered(headers):
@@ -113,33 +113,33 @@ def check_sse(local_event, remote_event, token_configured):
             continue
         status, headers, first_frame = event
         if status is None:
-            return check("sse", "fail", f"{label} /api/events 请求失败或超时")
+            return check("sse", "fail", f"{label}实时回复连接请求失败或超时")
         if status != expected:
             if token_configured and status == 200:
                 return check(
-                    "sse", "fail", f"{label} /api/events 未鉴权即返回 HTTP 200"
+                    "sse", "fail", f"{label}实时回复连接未拦截未登录访问"
                 )
             return check(
                 "sse",
                 "fail",
-                f"{label} /api/events 返回 HTTP {status}，预期 {expected}",
+                f"{label}实时回复连接返回了意外结果（网页状态 {status}，预期 {expected}）",
             )
         if not unbuffered(headers):
-            return check("sse", "fail", f"{label} /api/events 响应启用了压缩或代理缓冲")
+            return check("sse", "fail", f"{label}连接启用了压缩或暂存回复，可能无法逐字显示")
         if not token_configured and not first_frame:
             return check(
-                "sse", "fail", f"{label} /api/events 缺少 text/event-stream 或有效首帧"
+                "sse", "fail", f"{label}连接未收到第一段实时更新"
             )
     if token_configured:
         if remote_event is None:
-            return check("sse", "warn", "本地鉴权门禁正常，待核验远程 /api/events")
+            return check("sse", "warn", "本机能拦截未登录访问，远程连接尚未检查")
         return check(
-            "sse", "pass", "鉴权门禁与路径透传正常，登录态完整首帧流可在浏览器端验证"
+            "sse", "pass", "本机和远程均能拦截未登录访问。请登录后试发一条消息，确认回复是否逐字显示。"
         )
     return check(
         "sse",
         "pass",
-        "已收到" + ("本地和远程" if remote_event else "本地") + " SSE 首帧",
+        "已收到" + ("本地和远程" if remote_event else "本地") + "连接发来的第一段实时更新",
     )
 
 
@@ -161,15 +161,15 @@ async def run_checks(http, driver, info, local_url, state, check_remote):
             else "warn"
             if weak and not driver.exposes_public_internet
             else "fail",
-            "已配置高熵令牌"
+            "已设置高强度的访问口令"
             if strong
-            else "请用 openssl rand -base64 32 生成新的宿主令牌",
+            else "请在 Neko 的启动配置里设置随机长口令",
         ),
     ]
     local = (
         await manifest(http, local_url)
         if local_url
-        else check("local", "fail", "无法读取宿主回环端口")
+        else check("local", "fail", "无法找到本机 Neko 的访问端口")
     )
     checks.append(local)
     remote = state.public_url if check_remote else ""
@@ -191,15 +191,15 @@ async def run_checks(http, driver, info, local_url, state, check_remote):
         checks.append(remote_manifest)
         status = remote_event[0]
         if not token_configured:
-            checks.append(check("auth_boundary", "skip", "宿主未配置 AGENT_TOKEN"))
+            checks.append(check("auth_boundary", "skip", "Neko 未设置访问口令"))
         elif status == 401:
-            checks.append(check("auth_boundary", "pass", "未携带令牌，HTTP 401"))
+            checks.append(check("auth_boundary", "pass", "远程地址已拦截未登录访问"))
         else:
             checks.append(
                 check(
                     "auth_boundary",
                     "fail",
-                    f"预期 HTTP 401，实际 HTTP {status}"
+                    f"未登录访问未得到预期的拦截结果（网页状态 {status}）"
                     if status
                     else "远程入口无响应",
                 )
@@ -213,11 +213,11 @@ async def run_checks(http, driver, info, local_url, state, check_remote):
             check(
                 "sse",
                 "fail",
-                "Cloudflare Quick Tunnel 不支持 SSE，请使用 Named Tunnel 或 Tailscale Serve",
+                "Cloudflare 临时地址不支持实时打字输出，请改用固定地址或 Tailscale 私网访问",
             )
         )
     elif not local_url:
-        checks.append(check("sse", "fail", "无法读取宿主回环端口"))
+        checks.append(check("sse", "fail", "无法找到本机 Neko 的访问端口"))
     else:
         local_event = await event_response(
             http, local_url, read_frame=not token_configured

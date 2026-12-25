@@ -31,9 +31,16 @@ from .db import Store
 from .pullers import PullError, WebDAVPuller, https_endpoint
 from .sync import sync_webdav
 
-WEBDAV_LABEL = "基础版（坚果云）"
+WEBDAV_LABEL = "基础版（坚果云同步，无需公网）"
 WEBHOOK_LABEL = "高级版（直连推送）"
 INGEST_PATH = "/api/plugins/neko-plugin-apple-health/webhooks/ingest"
+IMPORT_STATUS_LABELS = {
+    "running": "正在读取文件",
+    "ok": "已完成",
+    "partial": "已导入可用记录，部分记录已跳过",
+    "duplicate": "文件已导入过，已跳过",
+    "error": "未能完成",
+}
 REPORTS = {
     "health_get_summary": analytics.summary,
     "health_list_workouts": analytics.list_workouts,
@@ -455,10 +462,10 @@ class AppleHealthPlugin(PluginBase):
         token = secrets.token_urlsafe(32)
         return ActionResult(
             True,
-            "复制并保存到本插件的同步令牌字段，然后更新手机配置。",
+            "复制口令，填入本页的「同步口令」并保存，再更新手机的同步设置。",
             data={
                 "ingest_token": token,
-                "copy_items": [{"label": "同步令牌", "value": token}],
+                "copy_items": [{"label": "同步口令", "value": token}],
             },
         )
 
@@ -551,12 +558,15 @@ class AppleHealthPlugin(PluginBase):
                     }
                 )
         if self.import_state:
+            import_label = IMPORT_STATUS_LABELS.get(
+                self.import_state["status"], "状态未知"
+            )
             alerts.append(
                 {
                     "tone": "info",
                     "text": (
-                        f"历史导入 {self.import_state['status']}，已扫描 "
-                        f"{self.import_state['records_processed']} 条节点"
+                        f"历史导入：{import_label}，已扫描 "
+                        f"{self.import_state['records_processed']} 条记录"
                     ),
                 }
             )
@@ -584,7 +594,7 @@ class AppleHealthPlugin(PluginBase):
                     "label": WEBHOOK_LABEL if mode == "webhook" else WEBDAV_LABEL,
                     "status": "pass" if configured else "warn",
                     "detail": (
-                        INGEST_PATH
+                        ("直连推送通道已就绪" if configured else "请先设置同步口令和远程访问地址")
                         if mode == "webhook"
                         else (
                             f"连接 {state.get('last_test_at', '待测试')} · "
@@ -598,7 +608,7 @@ class AppleHealthPlugin(PluginBase):
         if mode == "webhook" and origin and (hostname := urlsplit(origin).hostname):
             if self.ctx.host_info and self.ctx.host_info.token_strength != "strong":
                 alerts.append(
-                    {"tone": "warn", "text": "对外使用隧道时请配置强宿主访问令牌"}
+                    {"tone": "warn", "text": "使用远程访问地址时，请为 Neko 设置高强度的访问口令"}
                 )
             ephemeral = hostname.endswith(".trycloudflare.com")
             panel["access_url"] = {
