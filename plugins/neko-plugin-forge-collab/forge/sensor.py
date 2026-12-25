@@ -1,4 +1,4 @@
-"""Zero-LLM incremental Forge sensor with anti-ping-pong and coalesced Leader wakeups."""
+"""Read-only, multi-source sensing, intent filtering and coalesced session wakeups."""
 
 from __future__ import annotations
 
@@ -7,145 +7,178 @@ import json
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
 from typing import Any
 
-from neko_plugin_sdk import redact_secrets
+from neko_plugin_sdk import PluginHttpError
 
 from .store import ForgeStore
 from .types import (
+    INTENTS,
     ForgeEvent,
     ForgeSource,
+    InboxEntry,
     ItemSnapshot,
+    NoteItem,
     PeerPresence,
     PeerStatus,
+    SourceKey,
     WorkRef,
+    owner_key,
+    safe_text,
+    valid_branch,
 )
 
 logger = logging.getLogger(__name__)
-
-_TITLE_ISSUE_RE = re.compile(r"#(\d+)")
-
-
-def _title_targets_other_issue(title: str, parent_issue_iid: int) -> bool:
-    """Filter out unrelated MRs that merely mention this issue in body while targeting another issue in title."""
-    nums = {int(m) for m in _TITLE_ISSUE_RE.findall(title or "")}
-    return bool(nums) and parent_issue_iid not in nums
-
-
-def _author_allowed_for_issue(
-    mr_author: str, issue_assignees: tuple[str, ...], self_username: str
-) -> bool:
-    """When an issue has explicit assignees, only auto-discover MRs authored by those assignees or self."""
-    if not issue_assignees or not mr_author:
-        return True
-    allowed = {a.lower() for a in issue_assignees}
-    if self_username:
-        allowed.add(self_username.lower())
-    return mr_author.lower() in allowed
-
-
-def _mentions_user(body: str, username: str) -> bool:
-    if not username or not body:
-        return False
-    return bool(re.search(rf"(?i)(?<![a-z0-9_])@{re.escape(username)}(?![a-z0-9_])", body))
-
-
-def _parse_iso(value: str) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
+DEFAULT_BOTS = (
+    "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]"
+)
+_MENTIONS = {"mentioned", "directly_addressed", "mention"}
+_DIRECT = _MENTIONS | {"review_requested"}
+_ATTENTION = {"unmergeable", "build_failed"}
+_GUIDANCE = {
+    "own_pr": (
+        "核验评审意见和 CI 失败根因。",
+        "在原会话授权范围内完成本地修复与验证。",
+        "未经授权不推送、不远程回复、不合并。",
+    ),
+    "delegate": (
+        "作为项目 Leader 在既有共识与授权内自主评审。",
+        "逐项核实，一次答全问题，避免空回复。",
+        "重大架构取舍或超授权操作再请用户拍板。",
+    ),
+    "dependency": (
+        "上游依赖状态已变更，请按既定计划解锁下游任务。",
+        "核实上游是否实际合入及对应版本。",
+        "若仅关闭而未合入，不要误判依赖已满足。",
+    ),
+    "mention_only": (
+        "有人在关联单中 @你，请核实是否需要回复。",
+        "先核对原讨论和上下文。",
+        "无需回复则保持静默。",
+    ),
+}
+_REMINDER = {
+    "own_pr": "核验评审与 CI，仅按授权修复验证，未经授权不推送、不回复、不合并。",
+    "delegate": "按既有授权自主评审、一次答全，重大取舍或越权先请示。",
+    "dependency": "核实上游状态，按计划解锁下游任务。",
+    "mention_only": "核实 @你 的内容，无需回复则保持静默。",
+}
 _KIND_LABELS = {
     "comment_added": "新评论",
     "mr_discovered": "新 MR",
     "mr_updated": "待触发 CI",
     "mr_attention": "需关注",
     "mr_merged": "已合入",
+    "item_closed": "已关闭",
     "peer_hold": "对方等待",
     "inbox_item": "新通知",
 }
 
 
+def _mentions_user(body: str, username: str) -> bool:
+    return bool(
+        username
+        and re.search(rf"(?i)(?<![a-z0-9_])@{re.escape(username)}(?![a-z0-9_-]|\.[a-z0-9_])", body)
+    )
+
+
+def _parse_iso(value: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _infer(snap: ItemSnapshot, me: str) -> str:
+    if snap.ref.kind == "mr":
+        return "own_pr" if me and snap.author.lower() == me else "delegate"
+    if me and snap.author and snap.author.lower() != me:
+        return "mention_only"
+    return "delegate"
+
+
+def _tag(ref: WorkRef) -> str:
+    return f"{ref.repo.rsplit('/', 1)[-1]}{'!' if ref.kind == 'mr' else '#'}{ref.iid}"
+
+
 def _clean_first_sentence(text: str, limit: int = 84) -> str:
-    """Extract a clean single-line excerpt with no broken markdown/backticks."""
-    if not text:
-        return ""
     flat = " ".join(line.strip().lstrip("#>*- ") for line in text.splitlines() if line.strip())
-    # Strip markdown links [label](url) -> label and code fences.
     flat = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", flat)
-    flat = flat.replace("`", "").replace("**", "")
-    flat = re.sub(r"\s+", " ", flat).strip()
-    if len(flat) <= limit:
-        return flat
-    return flat[: limit - 1].rstrip(" ,.;:，。；：") + "…"
+    flat = re.sub(r"\s+", " ", flat.replace("`", "").replace("**", "")).strip()
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip(" ,.;:，。；：") + "…"
+
+
+def _batch_intents(events: list[dict[str, Any]]) -> tuple[str, ...]:
+    intents = {(ev.get("payload") or {}).get("intent") or ev.get("intent") for ev in events}
+    return tuple(intent for intent in INTENTS if intent in intents)
 
 
 def format_leader_batch(
     target_id: str,
     events: list[dict[str, Any]],
     peer_notes: dict[str, PeerStatus] | None = None,
+    woke_intents: set[str] | None = None,
 ) -> str:
-    tags: list[str] = []
-    rows: list[str] = []
+    tags, rows = [], []
     for ev in events:
         payload = ev.get("payload") or {}
-        url = str(payload.get("url") or "").strip()
-        loc = payload.get("location")
-        kind = str(ev.get("kind") or "")
-        kind_cn = _KIND_LABELS.get(kind, "动态")
+        kind = ev.get("kind")
+        text = str(ev.get("summary") or "")
         try:
             ref = WorkRef.parse(str(ev.get("ref_key") or ""))
-            short_repo = ref.repo.rsplit("/", 1)[-1]
-            tag = f"{short_repo}{'!' if ref.kind == 'mr' else '#'}{ref.iid}"
+            tag = _tag(ref)
+            text = text.replace(ref.repo, ref.repo.rsplit("/", 1)[-1])
+            if tag not in tags:
+                tags.append(tag)
         except ValueError:
             tag = ""
-        if tag and tag not in tags:
-            tags.append(tag)
-
         if kind == "comment_added":
-            author = str(payload.get("author") or "").strip()
-            excerpt = _clean_first_sentence(str(payload.get("excerpt") or ""))
-            head = f"@{author} 评论 {tag}" if author else f"{tag} 新评论"
-            if loc:
-                head += f" ({loc})"
-            text = f"{head}：{excerpt}" if excerpt else head
-        elif kind == "mr_updated":
-            sha = str(payload.get("sha") or "")[:8]
-            text = f"{tag} 新提交 {sha}" if sha else f"{tag} 待触发 CI"
-        elif kind == "mr_merged":
-            sha = str(payload.get("merge_commit_sha") or payload.get("sha") or "")[:8]
-            text = f"{tag} 已合入 {sha}".strip()
-        else:
-            summary = str(ev.get("summary") or "").strip()
-            if tag and ref.repo in summary:  # type: ignore[possibly-undefined]
-                summary = summary.replace(ref.repo, short_repo)  # type: ignore[possibly-undefined]
-            text = summary or tag
-
-        label = f"[{kind_cn}]({url})" if url else f"[{kind_cn}]"
-        rows.append(f"- {label} {text}")
-
+            text = f"@{payload.get('author')} 评论 {tag}"
+            if loc := payload.get("location"):
+                text += f" ({loc})"
+            if state := payload.get("review_state"):
+                text += f" {state}"
+            if excerpt := _clean_first_sentence(payload.get("excerpt") or ""):
+                text += f"：{excerpt}"
+        label = f"[{_KIND_LABELS.get(kind, '动态')}]"
+        if url := payload.get("url"):
+            label += f"({url})"
+        rows.append(f"- {label} {text or tag}")
     scope = " / ".join(tags[:3]) + (" 等" if len(tags) > 3 else "")
-    header = f"[Git 更新] {scope}（{len(events)} 条）" if scope else f"[Git 更新] {len(events)} 条"
-    lines = [header, *rows]
+    lines = [f"[Git 更新] {scope}（{len(events)} 条）", *rows]
     if peer_notes:
-        summary = "; ".join(f"{k}: {v.compact()}" for k, v in peer_notes.items())
-        lines.append(f"旁路：{summary}")
-    return "\n".join(lines)
+        lines.append("旁路：" + "; ".join(f"{k}: {v.compact()}" for k, v in peer_notes.items()))
+    for intent in _batch_intents(events):
+        guide = _REMINDER[intent] if intent in (woke_intents or ()) else "\n".join(_GUIDANCE[intent])
+        lines.append(f"[{intent}] {guide}")
+    return safe_text("\n".join(lines))
+
+
+def _cursors(notes: list[NoteItem], ref: WorkRef, watch: dict[str, Any]) -> dict[str, int]:
+    cursors = {k: watch.get(k, 0) for k in ("last_note_id", "last_review_note_id", "last_review_id")}
+    for note in notes:
+        key = "last_note_id"
+        if note.review_state:
+            key = "last_review_id"
+        elif ref.forge == "github" and note.location:
+            key = "last_review_note_id"
+        cursors[key] = max(cursors[key], note.note_id)
+    return cursors
 
 
 class ForgeSensor:
     def __init__(
         self,
         store: ForgeStore,
-        source: ForgeSource,
+        source: ForgeSource | None = None,
         *,
+        sources: dict[SourceKey, ForgeSource] | None = None,
         self_username: str = "",
+        usernames: dict[SourceKey, str] | None = None,
+        ignored_bots: str | Iterable[str] = DEFAULT_BOTS,
         presence: PeerPresence | None = None,
         max_delivery_attempts: int = 2,
         redeliver_after_sec: int = 600,
@@ -155,8 +188,14 @@ class ForgeSensor:
         on_exhausted: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
     ):
         self.store = store
-        self.source = source
-        self.self_username = self_username.strip().lower()
+        self.sources = sources if sources is not None else {}
+        if source:
+            self.sources[(source.forge, source.host)] = source
+        self.usernames = {
+            k: (usernames or {}).get(k, self_username).strip().lower() for k in self.sources
+        }
+        bots = ignored_bots.split(",") if isinstance(ignored_bots, str) else ignored_bots
+        self.ignored_bots = {bot.strip().lower() for bot in bots if bot.strip()}
         self.presence = presence
         self.max_delivery_attempts = max_delivery_attempts
         self.redeliver_after_sec = redeliver_after_sec
@@ -164,25 +203,64 @@ class ForgeSensor:
         self.on_batch = on_batch
         self.on_unassigned = on_unassigned
         self.on_exhausted = on_exhausted
-        self._in_flight: set[str] = set()
-        self.last_error: str = ""
-        self.consecutive_errors: int = 0
+        self._poll_lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
+        self.last_error = ""
+        self.consecutive_errors = 0
 
-    async def ensure_identity(self) -> str:
-        if self.self_username:
-            return self.self_username
-        cached = self.store.get_meta(f"identity:{self.source.forge}:{self.source.host}")
-        if cached:
-            self.self_username = cached.lower()
-            return self.self_username
+    @property
+    def source(self) -> ForgeSource:
+        """V1 single-source callers only. Routing always goes through the registry."""
+        if len(self.sources) != 1:
+            raise ValueError("请指定已启用的平台")
+        return next(iter(self.sources.values()))
+
+    @source.setter
+    def source(self, value: ForgeSource):
+        self.sources.clear()
+        self.sources[(value.forge, value.host)] = value
+
+    @property
+    def self_username(self) -> str:
+        return self.usernames.get((self.source.forge, self.source.host), "")
+
+    @self_username.setter
+    def self_username(self, value: str):
+        self.usernames[(self.source.forge, self.source.host)] = value.strip().lower()
+
+    def source_for(self, ref: WorkRef) -> ForgeSource:
+        source = self.sources.get((ref.forge, ref.host))
+        if not source:
+            raise ValueError("链接所属平台未启用")
+        return source
+
+    async def ensure_identity(self, source: ForgeSource | None = None) -> str:
+        source = source or self.source
+        key = (source.forge, source.host)
+        if user := self.usernames.get(key):
+            return user
         try:
-            user = (await self.source.probe_identity()).strip().lower()
-        except Exception:
+            user = (await source.probe_identity()).strip().lower()
+        except Exception as exc:
+            logger.warning("Forge identity: %s", safe_text(str(exc))[:140])
             return ""
-        if user:
-            self.self_username = user
-            self.store.set_meta(f"identity:{self.source.forge}:{self.source.host}", user)
-        return self.self_username
+        self.usernames[key] = user
+        return user
+
+    async def _reviews(self, source, ref, cursor: int) -> list[NoteItem]:
+        if ref.forge != "github" or ref.kind != "mr":
+            return []
+        try:
+            return await source.fetch_reviews_since(ref, cursor)
+        except PluginHttpError as exc:
+            # PR reviews have their own permissions/cursor. Retry on the next
+            # pass even if the item timestamp hasn't changed.
+            logger.warning("GitHub reviews: %s", safe_text(str(exc))[:140])
+            return []
+
+    async def _baseline(self, source, ref):
+        notes = await source.fetch_notes_since(ref, 0)
+        return notes + await self._reviews(source, ref, 0)
 
     async def bind(
         self,
@@ -190,439 +268,494 @@ class ForgeSensor:
         ref: WorkRef,
         *,
         establish_baseline: bool = True,
+        intent: str | None = None,
     ) -> dict[str, Any]:
-        """Bind a WorkRef to a target session. Cold-start baseline prevents historical floods."""
-        snapshot: ItemSnapshot | None = None
-        last_note_id = 0
-        last_review_note_id = 0
+        if (
+            not target_id.strip()
+            or safe_text(target_id) != target_id
+            or (intent and intent not in INTENTS)
+        ):
+            raise ValueError("无效的订阅目标或意图")
+        source = self.source_for(ref)
+        snap = None
+        notes = []
         if establish_baseline:
-            snapshot = await self.source.fetch_item(ref)
-            notes = await self.source.fetch_notes_since(ref, 0, after_review_note_id=0)
-            for n in notes:
-                if self.source.forge == "github" and n.location:
-                    last_review_note_id = max(last_review_note_id, n.note_id)
-                else:
-                    last_note_id = max(last_note_id, n.note_id)
+            me = await self.ensure_identity(source)
+            snap = await source.fetch_item(ref)
+            intent = intent or _infer(snap, me)
+            if intent != "dependency":
+                notes = await self._baseline(source, ref)
         row = await asyncio.to_thread(
             self.store.upsert_watch,
             ref,
             target_id,
-            snapshot=snapshot,
-            last_note_id=last_note_id,
-            last_review_note_id=last_review_note_id,
+            snapshot=snap,
+            intent=intent or "",
+            **_cursors(notes, ref, {}),
         )
-        if establish_baseline and ref.kind == "issue" and snapshot is not None:
-            await self._seed_related_mrs(target_id, ref, snapshot)
+        if snap and ref.kind == "issue" and intent == "delegate":
+            for mr in await self._children(source, snap, row, me):
+                mr_notes = await self._baseline(source, mr.ref)
+                await asyncio.to_thread(
+                    self.store.upsert_watch,
+                    mr.ref,
+                    target_id,
+                    snapshot=mr,
+                    intent=_infer(mr, me),
+                    parent_ref_key=ref.key,
+                    auto_discovered=True,
+                    **_cursors(mr_notes, mr.ref, {}),
+                )
         return row
 
-    async def _seed_related_mrs(
-        self, target_id: str, issue_ref: WorkRef, issue_snap: ItemSnapshot
-    ) -> None:
-        related = await self.source.fetch_related_mrs(issue_ref)
-        issue_created = _parse_iso(issue_snap.created_at)
-        for mr in related:
-            if mr.ref.repo != issue_ref.repo:
+    async def _children(self, source, snap, watch, me) -> list[ItemSnapshot]:
+        ref = snap.ref
+        created = _parse_iso(watch["item_created_at"] or snap.created_at)
+        assignees = snap.assignees or json.loads(watch["assignees_json"])
+        allowed = {a.lower() for a in assignees} | {me}
+        children = []
+        for mr in await source.fetch_related_mrs(ref):
+            if (mr.ref.forge, mr.ref.host, mr.ref.repo) != (ref.forge, ref.host, ref.repo):
                 continue
             mr_created = _parse_iso(mr.created_at)
-            if issue_created and mr_created and mr_created < issue_created:
+            if created and mr_created and mr_created < created:
                 continue
-            if _title_targets_other_issue(mr.title, issue_ref.iid):
+            issues = {int(n) for n in re.findall(r"#(\d+)", mr.title)}
+            if issues and ref.iid not in issues:
                 continue
-            if not _author_allowed_for_issue(mr.author, issue_snap.assignees, self.self_username):
+            if assignees and mr.author and mr.author.lower() not in allowed:
                 continue
-            if await asyncio.to_thread(
-                self.store.find_watch, mr.ref.key, include_ignored=True
-            ):
-                continue
-            mr_notes = await self.source.fetch_notes_since(mr.ref, 0)
-            last_nid = max((n.note_id for n in mr_notes), default=0)
-            await asyncio.to_thread(
-                self.store.upsert_watch,
-                mr.ref,
-                target_id,
-                snapshot=mr,
-                last_note_id=last_nid,
-                parent_ref_key=issue_ref.key,
-                auto_discovered=True,
-            )
+            if not await asyncio.to_thread(self.store.find_watch, mr.ref.key, include_ignored=True):
+                children.append(mr)
+        return children
 
     async def poll_once(self) -> dict[str, Any]:
-        """Run one bounded O(1)-pruned sensing pass and dispatch coalesced batches."""
-        await self.ensure_identity()
-        new_events: list[ForgeEvent] = []
-        try:
-            new_events.extend(await self._poll_inbox())
-            new_events.extend(await self._poll_watches())
-            new_events.extend(await self._poll_peer_holds())
-            self.last_error = ""
-            self.consecutive_errors = 0
-        except Exception as exc:
-            self.last_error = redact_secrets(f"{type(exc).__name__}: {str(exc)[:180]}")
-            self.consecutive_errors += 1
-            logger.warning("Forge poll failed: %s", self.last_error)
+        async with self._poll_lock:
+            sources = dict(self.sources)
+            results = await asyncio.gather(
+                *(self._poll_source(src) for src in sources.values()), return_exceptions=True
+            )
+            errors, count = [], 0
+            for key, result in zip(sources, results, strict=True):
+                if isinstance(result, BaseException):
+                    errors.append(safe_text(f"{key[0]}:{key[1]} {result}")[:180])
+                else:
+                    added, error = result
+                    count += added
+                    if error:
+                        errors.append(safe_text(f"{key[0]}:{key[1]} {error}")[:180])
+            all_failed = bool(results) and len(errors) == len(results)
+            delivered = []
+            try:
+                count += len(await self._poll_peer_holds())
+            except Exception as exc:
+                logger.warning("Forge presence: %s", safe_text(str(exc))[:140])
+            try:
+                delivered = await self._dispatch_pending()
+                if self.on_exhausted:
+                    exhausted = await asyncio.to_thread(
+                        self.store.exhausted_events, max_attempts=self.max_delivery_attempts
+                    )
+                    if exhausted:
+                        await self.on_exhausted(exhausted)
+            except Exception as exc:
+                errors.append(safe_text(str(exc))[:180])
+            self.last_error = "; ".join(errors)
+            # Never slow down a healthy platform because another one is down.
+            self.consecutive_errors = self.consecutive_errors + 1 if all_failed else 0
+            if errors:
+                logger.warning("Forge poll: %s", self.last_error)
             return {
-                "ok": False,
-                "error": self.last_error,
-                "new_events": 0,
-                "delivered_targets": [],
+                "ok": not errors,
+                "new_events": count,
+                "delivered_targets": delivered,
+                "counts": await asyncio.to_thread(self.store.counts),
+                **({"error": self.last_error} if errors else {}),
             }
 
-        delivered_targets = await self._dispatch_pending()
-        exhausted = await asyncio.to_thread(
-            self.store.exhausted_events, max_attempts=self.max_delivery_attempts
-        )
-        if exhausted and self.on_exhausted:
-            await self.on_exhausted(exhausted)
-        return {
-            "ok": True,
-            "new_events": len(new_events),
-            "delivered_targets": delivered_targets,
-            "counts": await asyncio.to_thread(self.store.counts),
-        }
-
-    async def _poll_inbox(self) -> list[ForgeEvent]:
-        entries = await self.source.fetch_inbox()
-        watermark_key = f"inbox_baseline:{self.source.forge}:{self.source.host}"
-        if not await asyncio.to_thread(self.store.has_meta, watermark_key):
-            # Cold-start: record existing inbox IDs as already seen so we do not flood.
-            # Even an empty inbox establishes the baseline so subsequent items are delivered.
-            seen_ids = sorted({e.inbox_id for e in entries})
-            await asyncio.to_thread(self.store.set_meta, watermark_key, ",".join(seen_ids[-100:]))
-            return []
-        baseline_set = await asyncio.to_thread(self.store.get_meta, watermark_key)
-        baseline_ids = set(baseline_set.split(",")) if baseline_set else set()
-        candidates: list[ForgeEvent] = []
-        for entry in entries:
-            if entry.inbox_id in baseline_ids:
+    async def _poll_branches(self, source: ForgeSource) -> None:
+        key = (source.forge, source.host)
+        for anchor in await asyncio.to_thread(self.store.list_branch_watches):
+            if (anchor["forge"], anchor["host"]) != key or not valid_branch(anchor["branch"]):
                 continue
-            if entry.author and entry.author.lower() == self.self_username and entry.action in (
-                "mentioned",
-                "directly_addressed",
+            try:
+                ref = await source.find_open_mr(anchor["repo"], anchor["branch"])
+                if ref:
+                    await asyncio.to_thread(self.store.promote_branch, anchor, ref)
+            except Exception as exc:
+                logger.warning("Forge branch: %s", safe_text(str(exc))[:140])
+
+    async def _poll_source(self, source: ForgeSource) -> tuple[int, str]:
+        me = await self.ensure_identity(source)
+        await self._poll_branches(source)
+        watermark = f"inbox_baseline:{source.forge}:{source.host}"
+        baseline = await asyncio.to_thread(self.store.get_meta, watermark, None)
+        seen = (baseline or "").split(",")
+        inbox_error = ""
+        try:
+            entries = await source.fetch_inbox()
+        except Exception as exc:
+            # Missing notifications scope must not stop bound PR polling.
+            entries, inbox_error = [], f"{type(exc).__name__}: {exc}"
+        watches = {
+            w["ref_key"]: w
+            for w in await asyncio.to_thread(self.store.list_watches)
+            if (w["forge"], w["host"]) == (source.forge, source.host)
+        }
+        fresh = []
+        for entry in entries:
+            if entry.inbox_id in seen:
+                continue
+            if (
+                entry.action in _DIRECT
+                and entry.author
+                and entry.author.lower() in {me, *self.ignored_bots}
             ):
                 continue
-            watch = await asyncio.to_thread(self.store.find_watch, entry.ref.key)
-            target_id = watch["target_id"] if watch else ""
-            if watch and entry.action in ("mentioned", "directly_addressed"):
-                # Bound items already ingest full discussions in _poll_watches; avoid duplicate comment noise.
-                continue
-            candidates.append(
+            if baseline is None:
+                # Establish a quiet inbox baseline, but never swallow a direct
+                # notification that arrived between binding and the first poll.
+                watch = watches.get(entry.ref.key)
+                if not watch or entry.action not in _DIRECT:
+                    continue
+                created, bound = _parse_iso(entry.created_at), _parse_iso(watch["created_at"])
+                if created and bound and created < bound:
+                    continue
+            fresh.append(entry)
+        forced = {e.ref.key for e in fresh if e.action in _DIRECT}
+        inserted = []
+        for watch in watches.values():
+            try:
+                inserted.extend(await self._poll_watch(source, watch, me, watch["ref_key"] in forced))
+            except Exception as exc:
+                logger.warning("Forge watch: %s", safe_text(f"{watch['ref_key']}: {exc}")[:200])
+        if inbox_error:
+            return len(inserted), inbox_error
+        # Resolve only after polling: a new child or promoted branch may now own the entry.
+        for key in forced - watches.keys():
+            if watch := await asyncio.to_thread(self.store.find_watch, key):
+                try:
+                    inserted.extend(await self._poll_watch(source, watch, me, True))
+                except Exception as exc:
+                    logger.warning("Forge child: %s", safe_text(str(exc))[:140])
+        fallback = await self._inbox_fallback(fresh, inserted, me)
+        inserted.extend(await asyncio.to_thread(self.store.enqueue_events, fallback))
+        # Consume matched notifications too, otherwise the next poll emits a false fallback.
+        current = [safe_text(e.inbox_id) for e in entries]
+        ids = [i for i in seen if i and i not in current] + current
+        new_baseline = ",".join(ids[-100:])
+        if baseline != new_baseline:
+            await asyncio.to_thread(self.store.set_meta, watermark, new_baseline)
+        return len(inserted), ""
+
+    async def _inbox_fallback(
+        self, fresh: list[InboxEntry], inserted: list[ForgeEvent], me: str
+    ) -> list[ForgeEvent]:
+        fallback = []
+        for entry in fresh:
+            watch = await asyncio.to_thread(self.store.find_watch, entry.ref.key, include_ignored=True)
+            if watch:
+                if watch["ignored"] or watch["intent"] == "dependency":
+                    continue
+                if entry.action not in _DIRECT | _ATTENTION:
+                    continue
+                if watch["intent"] == "mention_only" and (
+                    entry.action not in _MENTIONS or (entry.body and not _mentions_user(entry.body, me))
+                ):
+                    continue
+                if entry.action in _ATTENTION:
+                    # Prefer the richer watch edge. An inbox-only CI failure
+                    # still matters when the token cannot read the pipeline.
+                    if entry.ref.kind != "mr" or watch["last_state"] in ("merged", "closed"):
+                        continue
+                    if entry.action == "build_failed" and watch["last_ci_status"] == "failed":
+                        continue
+                    if entry.action == "unmergeable":
+                        if watch["last_unmergeable"]:
+                            continue
+                        if self.presence and watch["intent"] == "delegate":
+                            peer = await self.presence.lookup(entry.ref)
+                            if peer and peer.state in ("running", "queued"):
+                                continue
+                if any(self._matches(entry, ev) for ev in inserted):
+                    continue
+            fallback.append(
                 ForgeEvent(
-                    event_key=f"inbox:{self.source.forge}:{self.source.host}:{entry.inbox_id}",
-                    target_id=target_id,
-                    ref=entry.ref,
-                    kind="mr_attention" if entry.action in ("unmergeable", "build_failed") else "inbox_item",
-                    summary=f"{entry.action} on {entry.ref.repo}{'!' if entry.ref.kind == 'mr' else '#'}{entry.ref.iid}: {entry.title[:100]}",
-                    payload={
+                    f"inbox:{entry.ref.forge}:{entry.ref.host}:{entry.inbox_id}",
+                    watch["target_id"] if watch else "",
+                    entry.ref,
+                    "mr_attention" if entry.action in _ATTENTION else "inbox_item",
+                    f"{entry.action} on {_tag(entry.ref)}: {safe_text(entry.title)[:100]}",
+                    {
                         "inbox_id": entry.inbox_id,
                         "action": entry.action,
                         "author": entry.author,
-                        "excerpt": entry.body[:300],
+                        "excerpt": safe_text(entry.body)[:300],
                         "url": entry.url or entry.ref.web_url,
+                        "intent": (watch["intent"] or "mention_only") if watch else "",
                     },
-                    created_at=entry.created_at,
+                    entry.created_at,
                 )
             )
-        return await asyncio.to_thread(self.store.enqueue_events, candidates)
+        return fallback
 
-    async def _poll_watches(self) -> list[ForgeEvent]:
-        watches = await asyncio.to_thread(self.store.list_watches)
-        all_inserted: list[ForgeEvent] = []
-        for watch in watches:
-            if watch["forge"] != self.source.forge or watch["host"] != self.source.host:
-                continue
-            if watch["last_state"] in ("closed", "merged"):
-                continue
-            ref = WorkRef(
-                watch["forge"], watch["host"], watch["repo"], watch["kind"], int(watch["iid"])
-            )
-            try:
-                snap = await self.source.fetch_item(ref)
-            except Exception as exc:
-                # Isolate single-watch 403/404/transient errors so other watches keep progressing.
-                logger.warning(
-                    "Skipping watch %s due to fetch error: %s",
-                    ref.key,
-                    redact_secrets(f"{type(exc).__name__}: {str(exc)[:140]}"),
-                )
-                continue
-            # Two-tier pruning: skip heavy note/MR fetches if updated_at and key fields are unchanged.
-            unchanged = (
-                snap.updated_at
-                and snap.updated_at == watch["last_updated_at"]
-                and snap.head_sha == watch["last_head_sha"]
-                and snap.pipeline_status == watch["last_ci_status"]
-                and snap.state == watch["last_state"]
-                and int(snap.unmergeable) == int(watch["last_unmergeable"])
-            )
-            if unchanged:
-                continue
-            events: list[ForgeEvent] = []
-            new_last_note_id = int(watch["last_note_id"])
-            new_last_review_note_id = int(watch.get("last_review_note_id") or 0)
+    @staticmethod
+    def _matches(entry: InboxEntry, event: ForgeEvent) -> bool:
+        if (
+            entry.action not in _DIRECT
+            or event.kind != "comment_added"
+            or event.ref.key != entry.ref.key
+        ):
+            return False
+        payload = event.payload
+        if entry.author and entry.author.lower() != payload["author"].lower():
+            return False
+        if "#note_" in entry.url:
+            return entry.url.endswith(f"#note_{payload['note_id']}")
+        if entry.body:
+            return safe_text(entry.body)[:400] == payload["excerpt"]
+        return bool(
+            payload["mentioned"] or (entry.action == "review_requested" and payload["review_state"])
+        )
 
-            # 1) Fetch incremental notes/discussions (captures non-@ replies & inline reviews).
+    def _comment(self, watch, snap, note, me, intent) -> ForgeEvent | None:
+        ref = snap.ref
+        if note.system or (me and note.author.lower() == me):
+            return None
+        if not note.location and not note.review_state and note.author.lower() in self.ignored_bots:
+            return None
+        mentioned = _mentions_user(note.body, me)
+        if intent == "mention_only" and not mentioned:
+            return None
+        if (
+            intent == "delegate"
+            and ref.kind == "mr"
+            and not (me and snap.author.lower() == me)
+            and not (note.location or mentioned)
+        ):
+            return None
+        stream = (
+            "review"
+            if note.review_state
+            else ("inline" if ref.forge == "github" and note.location else "note")
+        )
+        return ForgeEvent(
+            f"{stream}:{ref.key}:{note.note_id}",
+            watch["target_id"],
+            ref,
+            "comment_added",
+            f"@{note.author} 回复了 {_tag(ref)}",
+            {
+                "note_id": note.note_id,
+                "author": note.author,
+                "location": note.location,
+                "mentioned": mentioned,
+                "review_state": note.review_state,
+                "excerpt": safe_text(note.body)[:400],
+                "url": note.url or snap.web_url or ref.web_url,
+            },
+            note.created_at,
+        )
+
+    async def _poll_watch(self, source, watch, me, force_refresh) -> list[ForgeEvent]:
+        if (
+            not force_refresh
+            and watch["last_updated_at"]
+            and watch["last_state"] in ("closed", "merged")
+        ):
+            return []
+        ref = WorkRef.parse(watch["ref_key"])
+        snap = await source.fetch_item(ref)
+        intent = watch["intent"] or _infer(snap, me)
+        unchanged = (
+            watch["intent"]
+            and snap.updated_at
+            and snap.updated_at == watch["last_updated_at"]
+            and snap.head_sha == watch["last_head_sha"]
+            and snap.pipeline_status == watch["last_ci_status"]
+            and snap.state == watch["last_state"]
+            and snap.unmergeable == bool(watch["last_unmergeable"])
+        )
+        # GitHub review submissions don't reliably advance the PR updated_at.
+        notes = (
+            [] if intent == "dependency" else await self._reviews(source, ref, watch["last_review_id"])
+        )
+        if unchanged and not force_refresh and not notes:
+            return []
+        events, children = [], []
+        complete = True
+        if intent != "dependency":
             try:
-                notes = await self.source.fetch_notes_since(
-                    ref, new_last_note_id, after_review_note_id=new_last_review_note_id
+                notes.extend(
+                    await source.fetch_notes_since(
+                        ref, watch["last_note_id"], after_review_note_id=watch["last_review_note_id"]
+                    )
                 )
             except Exception as exc:
-                logger.warning(
-                    "Skipping notes for %s: %s",
-                    ref.key,
-                    redact_secrets(f"{type(exc).__name__}: {str(exc)[:140]}"),
-                )
-                notes = []
+                complete = False
+                logger.warning("Forge notes: %s", safe_text(str(exc))[:140])
             for note in notes:
-                if self.source.forge == "github" and note.location:
-                    new_last_review_note_id = max(new_last_review_note_id, note.note_id)
-                else:
-                    new_last_note_id = max(new_last_note_id, note.note_id)
-                if note.system:
-                    continue
-                if self.self_username and note.author.lower() == self.self_username:
-                    continue  # Anti-ping-pong: ignore self-authored comments.
-                # Actionable-only filter on MRs: allow inline diff reviews even without @mention,
-                # while filtering general third-party cross-talk that does not @mention self.
-                if (
-                    ref.kind == "mr"
-                    and self.self_username
-                    and not note.location
-                    and not _mentions_user(note.body, self.self_username)
-                ):
-                    continue
+                if event := self._comment(watch, snap, note, me, intent):
+                    events.append(event)
+        if intent == "delegate" and ref.kind == "issue":
+            try:
+                related = await self._children(source, snap, watch, me)
+            except Exception as exc:
+                complete, related = False, []
+                logger.warning("Forge related: %s", safe_text(str(exc))[:140])
+            for mr in related:
+                children.append((mr, _infer(mr, me)))
                 events.append(
                     ForgeEvent(
-                        event_key=f"note:{ref.key}:{note.note_id}",
-                        target_id=watch["target_id"],
-                        ref=ref,
-                        kind="comment_added",
-                        summary=f"@{note.author} 回复了 {ref.repo}{'!' if ref.kind == 'mr' else '#'}{ref.iid}",
-                        payload={
-                            "note_id": note.note_id,
-                            "author": note.author,
-                            "location": note.location,
-                            "excerpt": note.body[:400],
-                            "url": note.url or snap.web_url or ref.web_url,
+                        f"mr_discovered:{mr.ref.key}",
+                        watch["target_id"],
+                        mr.ref,
+                        "mr_discovered",
+                        f"{_tag(ref)} 产出新 MR !{mr.ref.iid}: {safe_text(mr.title)[:100]}",
+                        {
+                            "parent_ref": ref.key,
+                            "sha": mr.head_sha,
+                            "draft": mr.draft,
+                            "url": mr.web_url or mr.ref.web_url,
                         },
-                        created_at=note.created_at,
+                        mr.created_at,
                     )
                 )
+        events.extend(await self._edges(watch, snap, intent))
+        return await asyncio.to_thread(
+            self.store.advance_watch_and_enqueue,
+            ref.key,
+            snapshot=snap,
+            intent=intent,
+            target_id=watch["target_id"],
+            notes_complete=complete,
+            events=events,
+            discovered_children=tuple(children),
+            **{f"new_{k}": v for k, v in _cursors(notes, ref, watch).items()},
+        )
 
-            # 2) Auto-discover newly split child MRs for watched Issues (same repo, created after issue).
-            discovered_children: list[tuple[WorkRef, str, ItemSnapshot, int]] = []
-            if ref.kind == "issue":
-                issue_created = _parse_iso(watch["item_created_at"] or snap.created_at)
-                stored_assignees = tuple(
-                    json.loads(watch.get("assignees_json") or "[]")
+    async def _edges(self, watch, snap, intent) -> list[ForgeEvent]:
+        ref, sha = snap.ref, snap.head_sha
+        events = []
+
+        def add(prefix, kind, summary):
+            events.append(
+                ForgeEvent(
+                    f"{prefix}:{ref.key}:{sha}",
+                    watch["target_id"],
+                    ref,
+                    kind,
+                    f"{_tag(ref)} {summary}",
+                    {
+                        "sha": sha,
+                        "merge_commit_sha": snap.merge_commit_sha,
+                        "pipeline_status": snap.pipeline_status,
+                        "url": snap.web_url or ref.web_url,
+                    },
+                    snap.updated_at,
                 )
-                issue_assignees = snap.assignees or stored_assignees
-                related = await self.source.fetch_related_mrs(ref)
-                for mr in related:
-                    if mr.ref.repo != ref.repo:
-                        continue
-                    mr_created = _parse_iso(mr.created_at)
-                    if issue_created and mr_created and mr_created < issue_created:
-                        continue
-                    if _title_targets_other_issue(mr.title, ref.iid):
-                        continue
-                    if not _author_allowed_for_issue(mr.author, issue_assignees, self.self_username):
-                        continue
-                    existing_child = await asyncio.to_thread(
-                        self.store.find_watch, mr.ref.key, include_ignored=True
-                    )
-                    if existing_child:
-                        continue
-                    discovered_children.append((mr.ref, watch["target_id"], mr, 0))
-                    events.append(
-                        ForgeEvent(
-                            event_key=f"mr_discovered:{mr.ref.key}",
-                            target_id=watch["target_id"],
-                            ref=mr.ref,
-                            kind="mr_discovered",
-                            summary=f"{ref.repo}#{ref.iid} 产出新 MR !{mr.ref.iid}: {mr.title[:100]}",
-                            payload={
-                                "parent_ref": ref.key,
-                                "sha": mr.head_sha,
-                                "draft": mr.draft,
-                                "url": mr.web_url or mr.ref.web_url,
-                            },
-                            created_at=mr.created_at,
-                        )
-                    )
-
-            # 3) MR edge transitions (merged, new head_sha, unmergeable, CI failed/passed).
-            if ref.kind == "mr":
-                if snap.state == "merged" and watch["last_state"] != "merged":
-                    events.append(
-                        ForgeEvent(
-                            event_key=f"mr_merged:{ref.key}:{snap.merge_commit_sha or snap.head_sha}",
-                            target_id=watch["target_id"],
-                            ref=ref,
-                            kind="mr_merged",
-                            summary=f"{ref.repo}!{ref.iid} 已合入（SHA {(snap.merge_commit_sha or snap.head_sha)[:10]}）",
-                            payload={
-                                "sha": snap.head_sha,
-                                "merge_commit_sha": snap.merge_commit_sha,
-                                "url": snap.web_url or ref.web_url,
-                            },
-                            created_at=snap.updated_at,
-                        )
-                    )
-                elif snap.state == "opened":
-                    # Actionable-only: skip bare push wakeups unless CI is waiting on manual trigger.
-                    if (
-                        snap.head_sha
-                        and snap.head_sha != watch["last_head_sha"]
-                        and not snap.draft
-                        and snap.pipeline_status == "manual"
-                    ):
-                        events.append(
-                            ForgeEvent(
-                                event_key=f"mr_manual_ci:{ref.key}:{snap.head_sha}",
-                                target_id=watch["target_id"],
-                                ref=ref,
-                                kind="mr_updated",
-                                summary=f"{ref.repo}!{ref.iid} 新提交 `{snap.head_sha[:10]}` 待触发手动 CI",
-                                payload={
-                                    "sha": snap.head_sha,
-                                    "pipeline_status": snap.pipeline_status,
-                                    "url": snap.web_url or ref.web_url,
-                                },
-                                created_at=snap.updated_at,
-                            )
-                        )
-                    if snap.unmergeable and not watch["last_unmergeable"]:
-                        # Suppress noisy nudges if sidecar PeerPresence shows peer is already fixing it.
-                        peer = await self.presence.lookup(ref) if self.presence else None
-                        if not (peer and peer.state in ("running", "queued")):
-                            events.append(
-                                ForgeEvent(
-                                    event_key=f"mr_unmergeable:{ref.key}:{snap.head_sha}",
-                                    target_id=watch["target_id"],
-                                    ref=ref,
-                                    kind="mr_attention",
-                                    summary=f"{ref.repo}!{ref.iid} 变为不可合并（冲突或需 rebase）",
-                                    payload={
-                                        "sha": snap.head_sha,
-                                        "url": snap.web_url or ref.web_url,
-                                    },
-                                    created_at=snap.updated_at,
-                                )
-                            )
-                    if snap.pipeline_status == "failed" and watch["last_ci_status"] != "failed":
-                        events.append(
-                            ForgeEvent(
-                                event_key=f"ci_fail:{ref.key}:{snap.head_sha}",
-                                target_id=watch["target_id"],
-                                ref=ref,
-                                kind="mr_attention",
-                                summary=f"{ref.repo}!{ref.iid} 流水线失败（`{snap.head_sha[:10]}`）",
-                                payload={
-                                    "sha": snap.head_sha,
-                                    "pipeline_status": "failed",
-                                    "url": snap.web_url or ref.web_url,
-                                },
-                                created_at=snap.updated_at,
-                            )
-                        )
-
-            inserted = await asyncio.to_thread(
-                self.store.advance_watch_and_enqueue,
-                watch["ref_key"],
-                snapshot=snap,
-                new_last_note_id=new_last_note_id,
-                new_last_review_note_id=new_last_review_note_id,
-                events=events,
-                discovered_children=discovered_children,
             )
-            all_inserted.extend(inserted)
-        return all_inserted
+
+        if intent == "mention_only":
+            return []
+        if snap.state == "merged" and watch["last_state"] != "merged":
+            add("mr_merged", "mr_merged", f"已合入 {(snap.merge_commit_sha or sha)[:10]}")
+        elif intent == "dependency" and snap.state == "closed" and watch["last_state"] != "closed":
+            add("item_closed", "item_closed", "已关闭")
+        elif intent != "dependency" and ref.kind == "mr" and snap.state == "opened":
+            changed = sha != watch["last_head_sha"] or snap.pipeline_status != watch["last_ci_status"]
+            if changed and snap.pipeline_status == "manual" and intent == "delegate" and not snap.draft:
+                add("mr_manual_ci", "mr_updated", f"新提交 {sha[:10]} 待触发手动 CI")
+            if changed and snap.pipeline_status == "failed":
+                add("ci_fail", "mr_attention", f"流水线失败（{sha[:10]}）")
+            if snap.unmergeable and not watch["last_unmergeable"]:
+                peer = (
+                    await self.presence.lookup(ref) if intent == "delegate" and self.presence else None
+                )
+                if not peer or peer.state not in ("running", "queued"):
+                    add("mr_unmergeable", "mr_attention", "变为不可合并（冲突或需 rebase）")
+        return events
 
     async def _poll_peer_holds(self) -> list[ForgeEvent]:
-        """Sidecar silent-hold catcher: emits peer_hold only for watched refs stuck in hold."""
         if not self.presence:
             return []
-        holds = await self.presence.list_holds()
-        candidates: list[ForgeEvent] = []
-        for ref, status in holds:
+        events = []
+        for ref, status in await self.presence.list_holds():
             watch = await asyncio.to_thread(self.store.find_watch, ref.key)
-            if not watch:
+            if not watch or watch["intent"] != "delegate" or (ref.forge, ref.host) not in self.sources:
                 continue
-            candidates.append(
+            events.append(
                 ForgeEvent(
-                    event_key=f"peer_hold:{ref.key}:{status.updated_at or status.reason}",
-                    target_id=watch["target_id"],
-                    ref=ref,
-                    kind="peer_hold",
-                    summary=f"对方执行器在 {ref.repo}{'!' if ref.kind == 'mr' else '#'}{ref.iid} 处于 hold（{status.reason or '等待确认'}）",
-                    payload={
+                    f"peer_hold:{ref.key}:{status.updated_at or status.reason}",
+                    watch["target_id"],
+                    ref,
+                    "peer_hold",
+                    f"对方执行器在 {_tag(ref)} 处于 hold（{status.reason or '等待确认'}）",
+                    {
                         "peer_state": status.state,
                         "reason": status.reason,
                         "step": status.step,
                         "url": ref.web_url,
+                        "intent": watch["intent"],
                     },
-                    created_at=status.updated_at,
+                    status.updated_at,
                 )
             )
-        return await asyncio.to_thread(self.store.enqueue_events, candidates)
+        return await asyncio.to_thread(self.store.enqueue_events, events)
 
     async def _dispatch_pending(self) -> list[str]:
+        async with self._dispatch_lock:
+            return await self._dispatch_batches()
+
+    async def _dispatch_batches(self) -> list[str]:
         pending = await asyncio.to_thread(
             self.store.pending_events,
             max_attempts=self.max_delivery_attempts,
             redeliver_after_sec=self.redeliver_after_sec,
         )
-        if not pending:
-            return []
-        by_target: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        by_target = defaultdict(list)
         for ev in pending:
-            by_target[ev["target_id"]].append(ev)
-
-        delivered_targets: list[str] = []
-        unassigned = by_target.pop("", [])
+            by_target[owner_key(ev["target_id"])].append(ev)
+        unassigned = [ev for ev in by_target.pop("", []) if not ev["attempts"]]
         if unassigned and self.on_unassigned:
-            fresh_unassigned = [e for e in unassigned if int(e.get("attempts") or 0) == 0]
-            if fresh_unassigned:
-                await self.on_unassigned(fresh_unassigned)
-                await asyncio.to_thread(
-                    self.store.mark_delivered, [e["event_key"] for e in fresh_unassigned]
-                )
-
-        for target_id, batch in by_target.items():
-            if target_id in self._in_flight:
-                continue  # Single-flight per target: coalesce while active.
-            if await asyncio.to_thread(
+            await self.on_unassigned(unassigned)
+            await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in unassigned])
+        delivered = []
+        for owner, batch in by_target.items():
+            # Keep bursts inside the host event budget and the ack API's key limit.
+            batch = batch[:50]
+            target = batch[0]["target_id"]  # Keep legacy project ids on the wire.
+            if not self.on_batch or await asyncio.to_thread(
                 self.store.has_active_delivery,
-                target_id,
+                target,
                 cooldown_sec=self.redeliver_after_sec,
             ):
-                continue  # Wait for current downstream Leader turn to settle before sending next batch.
+                continue
             if await asyncio.to_thread(
                 self.store.recently_woken,
-                target_id,
+                target,
                 min_interval_sec=self.min_wakeup_interval_sec,
             ):
-                continue  # Project debounce window: coalesce bursts instead of waking every poll.
-            peer_notes: dict[str, PeerStatus] = {}
+                continue
+            peer_notes = {}
             if self.presence:
-                for ev in batch:
+                for ref_key in {ev["ref_key"] for ev in batch}:
                     try:
-                        ref = WorkRef.parse(ev["ref_key"])
-                    except ValueError:
-                        continue
-                    st = await self.presence.lookup(ref)
-                    if st:
-                        peer_notes[f"{ref.repo.rsplit('/', 1)[-1]}{'!' if ref.kind == 'mr' else '#'}{ref.iid}"] = st
-            message = format_leader_batch(target_id, batch, peer_notes or None)
-            if self.on_batch:
-                self._in_flight.add(target_id)
-                try:
-                    ok = await self.on_batch(target_id, batch, message)
-                finally:
-                    self._in_flight.discard(target_id)
-                if ok:
-                    await asyncio.to_thread(
-                        self.store.mark_delivered, [e["event_key"] for e in batch]
-                    )
-                    delivered_targets.append(target_id)
-        return delivered_targets
+                        ref = WorkRef.parse(ref_key)
+                        if status := await self.presence.lookup(ref):
+                            peer_notes[_tag(ref)] = status
+                    except Exception as exc:
+                        logger.warning("Forge presence: %s", safe_text(str(exc))[:140])
+            seen = await asyncio.to_thread(self.store.woke_intents, target)
+            message = format_leader_batch(target, batch, peer_notes, seen)
+            if await asyncio.to_thread(self.store.has_meta, f"archived:{owner}"):
+                continue
+            if await self.on_batch(target, batch, message):
+                await asyncio.to_thread(
+                    self.store.mark_delivered,
+                    [e["event_key"] for e in batch],
+                    target_id=target,
+                    intents=_batch_intents(batch),
+                )
+                delivered.append(target)
+        return delivered

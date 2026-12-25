@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
-from urllib.parse import urlsplit
+from typing import Any, Literal, Protocol, get_args
+
+from pydantic import AnyHttpUrl
+
+from neko_plugin_sdk import redact, redact_secrets
 
 ForgeKind = Literal["gitlab", "github"]
+SourceKey = tuple[ForgeKind, str]
+Intent = Literal["own_pr", "delegate", "dependency", "mention_only"]
+INTENTS = get_args(Intent)
 WorkKind = Literal["issue", "mr"]
 EventKind = Literal[
     "comment_added",
@@ -15,6 +21,7 @@ EventKind = Literal[
     "mr_updated",
     "mr_attention",
     "mr_merged",
+    "item_closed",
     "peer_hold",
     "inbox_item",
 ]
@@ -22,7 +29,52 @@ PeerState = Literal["running", "queued", "hold", "idle", "done", "unknown"]
 
 _GITLAB_PATH_RE = re.compile(r"^/(.+?)/-/(issues|merge_requests)/(\d+)$")
 _GITHUB_PATH_RE = re.compile(r"^/([^/]+/[^/]+)/(issues|pull)/(\d+)$")
-_REF_RE = re.compile(r"^(gitlab|github):([^:]+):([^:]+):(issue|mr):(\d+)$")
+_REF_RE = re.compile(r"^(gitlab|github):([^/@\s]+):([^:]+):(issue|mr):(\d+)$")
+
+
+def safe_text(text: str) -> str:
+    return redact_secrets(redact(text))
+
+
+def parse_url(raw: str) -> tuple[str, str]:
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        raise ValueError("无效的 HTTP(S) 地址")
+    try:
+        url = AnyHttpUrl(raw)
+    except ValueError:
+        raise ValueError("无效的 HTTP(S) 地址") from None
+    if url.username or url.password or not url.host:
+        raise ValueError("地址禁止包含内嵌凭证")
+    host = url.host.lower()
+    if url.port and url.port != (443 if url.scheme == "https" else 80):
+        host += f":{url.port}"
+    return host, (url.path or "").rstrip("/")
+
+
+def valid_branch(branch: str) -> bool:
+    name = branch.casefold()
+    return bool(
+        name
+        and name not in {"main", "master", "develop", "head", "release"}
+        and not name.startswith(("release/", "refs/", "origin/", "-", "/"))
+        and not name.endswith(("/", ".", ".lock"))
+        and not re.search(r"[\s~^:?*\[\\]|\.\.|//|@\{", name)
+    )
+
+
+def owner_key(target_id: str) -> str:
+    return target_id if not target_id or ":" in target_id else f"project:{target_id}"
+
+
+def validate_repo(host: str, repo: str) -> None:
+    if (
+        not re.fullmatch(r"[\w.-]+(?::\d+)?|\[[\da-f:]+\](?::\d+)?", host)
+        or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", repo)
+        or any(part in (".", "..") for part in repo.split("/"))
+        or safe_text(host) != host
+        or safe_text(repo) != repo
+    ):
+        raise ValueError("无效的仓库地址")
 
 
 @dataclass(frozen=True)
@@ -32,6 +84,9 @@ class WorkRef:
     repo: str
     kind: WorkKind
     iid: int
+
+    def __post_init__(self):
+        validate_repo(self.host, self.repo)
 
     @property
     def key(self) -> str:
@@ -54,11 +109,7 @@ class WorkRef:
         if match := _REF_RE.fullmatch(text):
             forge, host, repo, kind, iid = match.groups()
             return cls(forge, host.lower(), repo.strip("/"), kind, int(iid))
-        parts = urlsplit(text)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            raise ValueError(f"无法识别的外部链接：{text}")
-        host = parts.netloc.lower()
-        path = parts.path.rstrip("/")
+        host, path = parse_url(text)
         if match := _GITLAB_PATH_RE.fullmatch(path):
             repo, seg, iid = match.groups()
             return cls(
@@ -82,7 +133,7 @@ class WorkRef:
                 "mr" if seg == "pull" else "issue",
                 int(iid),
             )
-        raise ValueError(f"不支持的 Issue/PR/MR 链接格式：{text}")
+        raise ValueError("不支持的 Issue/PR/MR 链接格式")
 
 
 @dataclass(frozen=True)
@@ -94,6 +145,7 @@ class NoteItem:
     location: str = ""  # Optional diff file:line for inline code review comments.
     system: bool = False
     url: str = ""
+    review_state: str = ""
 
 
 @dataclass(frozen=True)
@@ -165,6 +217,8 @@ class ForgeSource(Protocol):
         self, ref: WorkRef, after_note_id: int, *, after_review_note_id: int = 0
     ) -> list[NoteItem]: ...
     async def fetch_related_mrs(self, ref: WorkRef) -> list[ItemSnapshot]: ...
+    async def fetch_reviews_since(self, ref: WorkRef, after_review_id: int) -> list[NoteItem]: ...
+    async def find_open_mr(self, repo: str, branch: str) -> WorkRef | None: ...
     async def aclose(self) -> None: ...
 
 

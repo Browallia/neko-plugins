@@ -1,7 +1,8 @@
 """SQLite persistence for watch bindings, mechanical cursors, and two-phase event delivery.
 
-Only 2 tables:
 - forge_watches: WorkRef <-> target_id ownership + mechanical cursors.
+- forge_branch_watches: branch anchors before a remote review exists.
+- forge_meta: per-source inbox watermarks and per-owner wakeup state.
 - forge_events: idempotent 3-state transport queue (pending -> delivered -> done).
 """
 
@@ -14,11 +15,25 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .types import ForgeEvent, ItemSnapshot, WorkRef
+from .types import (
+    INTENTS,
+    ForgeEvent,
+    ItemSnapshot,
+    WorkRef,
+    owner_key,
+    safe_text,
+    valid_branch,
+    validate_repo,
+)
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _aliases(target: str) -> tuple[str, str]:
+    key = owner_key(target)
+    return key, key.removeprefix("project:")
 
 
 class ForgeStore:
@@ -70,20 +85,29 @@ class ForgeStore:
         )
         cols = {r[1] for r in db.execute("PRAGMA table_info(forge_watches)")}
         if "ignored" not in cols:
-            db.execute(
-                "ALTER TABLE forge_watches ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0"
-            )
+            db.execute("ALTER TABLE forge_watches ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
         if "assignees_json" not in cols:
-            db.execute(
-                "ALTER TABLE forge_watches ADD COLUMN assignees_json TEXT NOT NULL DEFAULT '[]'"
-            )
+            db.execute("ALTER TABLE forge_watches ADD COLUMN assignees_json TEXT NOT NULL DEFAULT '[]'")
         if "last_review_note_id" not in cols:
             db.execute(
                 "ALTER TABLE forge_watches ADD COLUMN last_review_note_id INTEGER NOT NULL DEFAULT 0"
             )
+        if "last_review_id" not in cols:
+            db.execute("ALTER TABLE forge_watches ADD COLUMN last_review_id INTEGER NOT NULL DEFAULT 0")
+        if "intent" not in cols:
+            # Empty means infer on the first successful poll, even on unchanged V1 rows.
+            db.execute("ALTER TABLE forge_watches ADD COLUMN intent TEXT NOT NULL DEFAULT ''")
         db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_watches_target ON forge_watches(target_id)"
+            """CREATE TABLE IF NOT EXISTS forge_branch_watches (
+                forge TEXT NOT NULL, host TEXT NOT NULL, repo TEXT NOT NULL,
+                branch TEXT NOT NULL, target_id TEXT NOT NULL,
+                intent TEXT NOT NULL DEFAULT 'own_pr',
+                upgraded_ref_key TEXT NOT NULL DEFAULT '',
+                ignored INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(forge,host,repo,branch,target_id)
+            )"""
         )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_watches_target ON forge_watches(target_id)")
         db.execute(
             """CREATE TABLE IF NOT EXISTS forge_events (
                 event_key TEXT PRIMARY KEY,
@@ -109,7 +133,7 @@ class ForgeStore:
             )"""
         )
 
-    def get_meta(self, key: str, default: str = "") -> str:
+    def get_meta(self, key: str, default: str | None = "") -> str | None:
         with self.connect() as db:
             row = db.execute("SELECT value FROM forge_meta WHERE key=?", (key,)).fetchone()
             return str(row["value"]) if row else default
@@ -127,6 +151,96 @@ class ForgeStore:
                 (key, value),
             )
 
+    def woke_intents(self, target_id: str) -> set[str]:
+        return set(json.loads(self.get_meta(f"woke_intents:{owner_key(target_id)}", "[]")))
+
+    @staticmethod
+    def _archived(db, target_id: str) -> bool:
+        return (
+            db.execute(
+                "SELECT 1 FROM forge_meta WHERE key=?", (f"archived:{owner_key(target_id)}",)
+            ).fetchone()
+            is not None
+        )
+
+    def archive_target(self, target_id: str) -> None:
+        if not target_id or safe_text(target_id) != target_id:
+            return
+        with self.connect(write=True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO forge_meta VALUES(?, '1')", (f"archived:{owner_key(target_id)}",)
+            )
+            aliases = _aliases(target_id)
+            db.execute("UPDATE forge_watches SET ignored=1 WHERE target_id IN (?,?)", aliases)
+            db.execute("UPDATE forge_branch_watches SET ignored=1 WHERE target_id IN (?,?)", aliases)
+            db.execute(
+                """UPDATE forge_events SET status='done', handled_at=?
+                   WHERE target_id IN (?,?) AND status!='done'""",
+                (utc_now(), *aliases),
+            )
+
+    def upsert_branch_watch(
+        self, target_id: str, forge: str, host: str, repo: str, branch: str, intent: str = "own_pr"
+    ) -> bool:
+        if (
+            not target_id
+            or safe_text(target_id) != target_id
+            or forge not in ("gitlab", "github")
+            or intent not in INTENTS
+            or not valid_branch(branch)
+            or safe_text(branch) != branch
+        ):
+            return False
+        validate_repo(host, repo)
+        with self.connect(write=True) as db:
+            if self._archived(db, target_id):
+                return False
+            db.execute(
+                """INSERT INTO forge_branch_watches(forge,host,repo,branch,target_id,intent)
+                   VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET intent=excluded.intent
+                   WHERE upgraded_ref_key='' AND ignored=0""",
+                (forge, host, repo, branch, target_id, intent),
+            )
+            return True
+
+    def list_branch_watches(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM forge_branch_watches WHERE ignored=0 AND upgraded_ref_key=''"
+                )
+            ]
+
+    def promote_branch(self, anchor: dict[str, Any], ref: WorkRef) -> None:
+        """Atomically consume a branch without stealing/reviving an explicit watch."""
+        now = utc_now()
+        with self.connect(write=True) as db:
+            cur = db.execute(
+                """UPDATE forge_branch_watches SET upgraded_ref_key=?
+                   WHERE forge=? AND host=? AND repo=? AND branch=? AND target_id=?
+                     AND ignored=0 AND upgraded_ref_key=''""",
+                (ref.key, ref.forge, ref.host, ref.repo, anchor["branch"], anchor["target_id"]),
+            )
+            if cur.rowcount:
+                db.execute(
+                    """INSERT OR IGNORE INTO forge_watches(
+                       ref_key,target_id,forge,host,repo,kind,iid,intent,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ref.key,
+                        anchor["target_id"],
+                        ref.forge,
+                        ref.host,
+                        ref.repo,
+                        ref.kind,
+                        ref.iid,
+                        anchor["intent"],
+                        now,
+                        now,
+                    ),
+                )
+
     def upsert_watch(
         self,
         ref: WorkRef,
@@ -135,30 +249,34 @@ class ForgeStore:
         snapshot: ItemSnapshot | None = None,
         last_note_id: int = 0,
         last_review_note_id: int = 0,
+        last_review_id: int = 0,
+        intent: str = "",
         parent_ref_key: str = "",
         auto_discovered: bool = False,
     ) -> dict[str, Any]:
         now = utc_now()
+        if intent and intent not in INTENTS:
+            raise ValueError("无效的订阅意图")
         with self.connect(write=True) as db:
-            existing = db.execute(
-                "SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)
-            ).fetchone()
+            if self._archived(db, target_id):
+                raise ValueError("会话已归档")
+            existing = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)).fetchone()
             if existing:
                 db.execute(
-                    """UPDATE forge_watches SET target_id=?, ignored=0, updated_at=? WHERE ref_key=?""",
-                    (target_id, now, ref.key),
+                    """UPDATE forge_watches SET target_id=?, ignored=0, updated_at=?,
+                       intent=COALESCE(NULLIF(?, ''), intent) WHERE ref_key=?""",
+                    (target_id, now, intent, ref.key),
                 )
-                row = db.execute(
-                    "SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)
-                ).fetchone()
+                row = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)).fetchone()
                 return dict(row)
             db.execute(
                 """INSERT INTO forge_watches(
                     ref_key, target_id, forge, host, repo, kind, iid,
                     title, item_created_at, last_updated_at, last_note_id,
                     last_review_note_id, last_head_sha, last_ci_status, last_state, last_unmergeable,
-                    project_id, parent_ref_key, auto_discovered, assignees_json, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    project_id, parent_ref_key, auto_discovered, assignees_json, created_at, updated_at,
+                    intent, last_review_id
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ref.key,
                     target_id,
@@ -167,26 +285,26 @@ class ForgeStore:
                     ref.repo,
                     ref.kind,
                     ref.iid,
-                    snapshot.title if snapshot else "",
-                    snapshot.created_at if snapshot else "",
-                    snapshot.updated_at if snapshot else "",
+                    safe_text(snapshot.title) if snapshot else "",
+                    safe_text(snapshot.created_at) if snapshot else "",
+                    safe_text(snapshot.updated_at) if snapshot else "",
                     max(0, int(last_note_id)),
                     max(0, int(last_review_note_id)),
-                    snapshot.head_sha if snapshot else "",
-                    snapshot.pipeline_status if snapshot else "",
-                    snapshot.state if snapshot else "",
+                    safe_text(snapshot.head_sha) if snapshot else "",
+                    safe_text(snapshot.pipeline_status) if snapshot else "",
+                    safe_text(snapshot.state) if snapshot else "",
                     int(bool(snapshot.unmergeable)) if snapshot else 0,
                     snapshot.project_id if snapshot else None,
                     parent_ref_key,
                     int(bool(auto_discovered)),
-                    json.dumps(list(snapshot.assignees)) if snapshot else "[]",
+                    json.dumps([safe_text(a) for a in snapshot.assignees]) if snapshot else "[]",
                     now,
                     now,
+                    intent,
+                    last_review_id,
                 ),
             )
-            row = db.execute(
-                "SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)).fetchone()
             return dict(row)
 
     def remove_watch(self, ref_key: str, *, target_id: str | None = None) -> bool:
@@ -194,8 +312,8 @@ class ForgeStore:
             if target_id is not None:
                 cur = db.execute(
                     """UPDATE forge_watches SET ignored=1, updated_at=?
-                       WHERE ref_key=? AND target_id=? AND ignored=0""",
-                    (utc_now(), ref_key, target_id),
+                       WHERE ref_key=? AND target_id IN (?,?) AND ignored=0""",
+                    (utc_now(), ref_key, *_aliases(target_id)),
                 )
             else:
                 cur = db.execute(
@@ -211,10 +329,10 @@ class ForgeStore:
         where_ignored = "" if include_ignored else "ignored=0"
         with self.connect() as db:
             if target_id is not None:
-                clause = f"target_id=? AND {where_ignored}" if where_ignored else "target_id=?"
+                clause = "target_id IN (?,?)" + (f" AND {where_ignored}" if where_ignored else "")
                 rows = db.execute(
                     f"SELECT * FROM forge_watches WHERE {clause} ORDER BY created_at ASC",
-                    (target_id,),
+                    _aliases(target_id),
                 ).fetchall()
             else:
                 clause = f"WHERE {where_ignored}" if where_ignored else ""
@@ -223,13 +341,9 @@ class ForgeStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def find_watch(
-        self, ref_key: str, *, include_ignored: bool = False
-    ) -> dict[str, Any] | None:
+    def find_watch(self, ref_key: str, *, include_ignored: bool = False) -> dict[str, Any] | None:
         with self.connect() as db:
-            row = db.execute(
-                "SELECT * FROM forge_watches WHERE ref_key=?", (ref_key,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref_key,)).fetchone()
             if not row:
                 return None
             if not include_ignored and row["ignored"]:
@@ -243,48 +357,60 @@ class ForgeStore:
         snapshot: ItemSnapshot,
         new_last_note_id: int,
         new_last_review_note_id: int = 0,
+        new_last_review_id: int = 0,
+        intent: str = "",
+        target_id: str = "",
+        notes_complete: bool = True,
         events: list[ForgeEvent],
-        discovered_children: list[tuple[WorkRef, str, ItemSnapshot, int]] = (),
+        discovered_children: tuple[tuple[ItemSnapshot, str], ...] = (),
     ) -> list[ForgeEvent]:
         """Atomically advance cursors, register discovered child MRs, and enqueue new events."""
         now = utc_now()
-        inserted: list[ForgeEvent] = []
+        assignees = json.dumps([safe_text(a) for a in snapshot.assignees])
         with self.connect(write=True) as db:
-            db.execute(
+            cur = db.execute(
                 """UPDATE forge_watches
                    SET title=?, item_created_at=CASE WHEN item_created_at='' THEN ? ELSE item_created_at END,
                        last_updated_at=?, last_note_id=max(last_note_id, ?),
                        last_review_note_id=max(last_review_note_id, ?),
+                       last_review_id=max(last_review_id, ?), intent=COALESCE(NULLIF(?, ''), intent),
                        last_head_sha=?, last_ci_status=?, last_state=?,
                        last_unmergeable=?, project_id=COALESCE(?, project_id),
                        assignees_json=CASE WHEN ? != '[]' THEN ? ELSE assignees_json END,
                        updated_at=?
-                   WHERE ref_key=?""",
+                   WHERE ref_key=? AND ignored=0 AND (?='' OR target_id=?)""",
                 (
-                    snapshot.title,
-                    snapshot.created_at,
-                    snapshot.updated_at,
+                    safe_text(snapshot.title),
+                    safe_text(snapshot.created_at),
+                    safe_text(snapshot.updated_at) if notes_complete else "",
                     int(new_last_note_id),
                     int(new_last_review_note_id),
-                    snapshot.head_sha,
-                    snapshot.pipeline_status,
-                    snapshot.state,
+                    int(new_last_review_id),
+                    intent,
+                    safe_text(snapshot.head_sha),
+                    safe_text(snapshot.pipeline_status),
+                    safe_text(snapshot.state),
                     int(bool(snapshot.unmergeable)),
                     snapshot.project_id,
-                    json.dumps(list(snapshot.assignees)),
-                    json.dumps(list(snapshot.assignees)),
+                    assignees,
+                    assignees,
                     now,
                     ref_key,
+                    target_id,
+                    target_id,
                 ),
             )
-            for child_ref, target_id, child_snap, child_note_id in discovered_children:
+            if not cur.rowcount:
+                return []
+            for child_snap, child_intent in discovered_children:
+                child_ref = child_snap.ref
+                # No notes fetched yet: never seed updated_at or terminal state here.
                 db.execute(
                     """INSERT OR IGNORE INTO forge_watches(
                         ref_key, target_id, forge, host, repo, kind, iid,
-                        title, item_created_at, last_updated_at, last_note_id,
-                        last_head_sha, last_ci_status, last_state, last_unmergeable,
+                        title, item_created_at, intent,
                         project_id, parent_ref_key, auto_discovered, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         child_ref.key,
                         target_id,
@@ -293,14 +419,9 @@ class ForgeStore:
                         child_ref.repo,
                         child_ref.kind,
                         child_ref.iid,
-                        child_snap.title,
-                        child_snap.created_at,
-                        child_snap.updated_at,
-                        max(0, int(child_note_id)),
-                        child_snap.head_sha,
-                        child_snap.pipeline_status,
-                        child_snap.state,
-                        int(bool(child_snap.unmergeable)),
+                        safe_text(child_snap.title),
+                        safe_text(child_snap.created_at),
+                        child_intent,
                         child_snap.project_id,
                         ref_key,
                         1,
@@ -308,50 +429,38 @@ class ForgeStore:
                         now,
                     ),
                 )
-            for event in events:
-                cur = db.execute(
-                    """INSERT OR IGNORE INTO forge_events(
-                        event_key, target_id, ref_key, kind, summary, payload_json,
-                        status, attempts, created_at
-                    ) VALUES(?,?,?,?,?,?,'pending',0,?)""",
-                    (
-                        event.event_key,
-                        event.target_id,
-                        event.ref.key,
-                        event.kind,
-                        event.summary,
-                        json.dumps(event.payload, ensure_ascii=False),
-                        event.created_at or now,
-                    ),
-                )
-                if cur.rowcount > 0:
-                    inserted.append(event)
-        return inserted
+            return self._enqueue(db, events, intent)
 
     def enqueue_events(self, events: list[ForgeEvent]) -> list[ForgeEvent]:
         if not events:
             return []
-        now = utc_now()
-        inserted: list[ForgeEvent] = []
         with self.connect(write=True) as db:
-            for event in events:
-                cur = db.execute(
-                    """INSERT OR IGNORE INTO forge_events(
-                        event_key, target_id, ref_key, kind, summary, payload_json,
-                        status, attempts, created_at
-                    ) VALUES(?,?,?,?,?,?,'pending',0,?)""",
-                    (
-                        event.event_key,
-                        event.target_id,
-                        event.ref.key,
-                        event.kind,
-                        event.summary,
-                        json.dumps(event.payload, ensure_ascii=False),
-                        event.created_at or now,
-                    ),
-                )
-                if cur.rowcount > 0:
-                    inserted.append(event)
+            return self._enqueue(db, events)
+
+    def _enqueue(self, db, events: list[ForgeEvent], intent: str = "") -> list[ForgeEvent]:
+        inserted = []
+        for event in events:
+            if event.target_id and self._archived(db, event.target_id):
+                continue
+            payload = {k: safe_text(v) if isinstance(v, str) else v for k, v in event.payload.items()}
+            if intent:
+                payload["intent"] = intent
+            cur = db.execute(
+                """INSERT OR IGNORE INTO forge_events(
+                    event_key, target_id, ref_key, kind, summary, payload_json, created_at
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    safe_text(event.event_key),
+                    event.target_id,
+                    event.ref.key,
+                    event.kind,
+                    safe_text(event.summary),
+                    json.dumps(payload, ensure_ascii=False),
+                    safe_text(event.created_at) or utc_now(),
+                ),
+            )
+            if cur.rowcount:
+                inserted.append(event)
         return inserted
 
     def pending_events(
@@ -361,20 +470,16 @@ class ForgeStore:
         max_attempts: int = 2,
         redeliver_after_sec: int = 600,
     ) -> list[dict[str, Any]]:
-        stale_cutoff = (
-            datetime.now(UTC) - timedelta(seconds=max(0, redeliver_after_sec))
-        ).isoformat()
-        ready_clause = (
-            "(status='pending' OR (status='delivered' AND COALESCE(delivered_at, '') <= ?))"
-        )
+        stale_cutoff = (datetime.now(UTC) - timedelta(seconds=max(0, redeliver_after_sec))).isoformat()
+        ready_clause = "(status='pending' OR (status='delivered' AND COALESCE(delivered_at, '') <= ?))"
         with self.connect() as db:
             if target_id is not None:
                 rows = db.execute(
                     f"""SELECT * FROM forge_events
                         WHERE {ready_clause}
-                          AND target_id=? AND attempts < ?
+                          AND target_id IN (?,?) AND attempts < ?
                         ORDER BY created_at ASC""",
-                    (stale_cutoff, target_id, max_attempts),
+                    (stale_cutoff, *_aliases(target_id), max_attempts),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -384,10 +489,7 @@ class ForgeStore:
                         ORDER BY target_id ASC, created_at ASC""",
                     (stale_cutoff, max_attempts),
                 ).fetchall()
-            return [
-                {**dict(r), "payload": json.loads(r["payload_json"])}
-                for r in rows
-            ]
+            return [{**dict(r), "payload": json.loads(r["payload_json"])} for r in rows]
 
     def has_active_delivery(self, target_id: str, *, cooldown_sec: int = 600) -> bool:
         """True when a batch is still in flight on target_id within the cooldown window."""
@@ -397,10 +499,10 @@ class ForgeStore:
         with self.connect() as db:
             row = db.execute(
                 """SELECT 1 FROM forge_events
-                   WHERE target_id=? AND status='delivered'
+                   WHERE target_id IN (?,?) AND status='delivered'
                      AND COALESCE(delivered_at, '') > ?
                    LIMIT 1""",
-                (target_id, cutoff),
+                (*_aliases(target_id), cutoff),
             ).fetchone()
             return row is not None
 
@@ -412,9 +514,9 @@ class ForgeStore:
         with self.connect() as db:
             row = db.execute(
                 """SELECT 1 FROM forge_events
-                   WHERE target_id=? AND COALESCE(delivered_at, '') > ?
+                   WHERE target_id IN (?,?) AND COALESCE(delivered_at, '') > ?
                    LIMIT 1""",
-                (target_id, cutoff),
+                (*_aliases(target_id), cutoff),
             ).fetchone()
             return row is not None
 
@@ -431,11 +533,22 @@ class ForgeStore:
             )
             return cur.rowcount
 
-    def mark_delivered(self, event_keys: list[str]) -> int:
+    def mark_delivered(
+        self, event_keys: list[str], *, target_id: str = "", intents: tuple[str, ...] = ()
+    ) -> int:
         if not event_keys:
             return 0
         now = utc_now()
         with self.connect(write=True) as db:
+            if target_id and intents and not self._archived(db, target_id):
+                key = f"woke_intents:{owner_key(target_id)}"
+                row = db.execute("SELECT value FROM forge_meta WHERE key=?", (key,)).fetchone()
+                seen = set(json.loads(row[0])) if row else set()
+                db.execute(
+                    """INSERT INTO forge_meta VALUES(?,?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (key, json.dumps(sorted(seen.union(intents)))),
+                )
             cur = db.executemany(
                 """UPDATE forge_events
                    SET status='delivered', attempts=attempts+1, delivered_at=?
@@ -466,10 +579,7 @@ class ForgeStore:
                    ORDER BY created_at ASC""",
                 (max_attempts,),
             ).fetchall()
-            return [
-                {**dict(r), "payload": json.loads(r["payload_json"])}
-                for r in rows
-            ]
+            return [{**dict(r), "payload": json.loads(r["payload_json"])} for r in rows]
 
     def reset_for_retry(self, event_keys: list[str]) -> int:
         """Reset exhausted events back to pending with attempts=0 for one explicit user retry."""
@@ -486,12 +596,8 @@ class ForgeStore:
 
     def counts(self) -> dict[str, int]:
         with self.connect() as db:
-            watches = db.execute(
-                "SELECT COUNT(*) FROM forge_watches WHERE ignored=0"
-            ).fetchone()[0]
-            pending = db.execute(
-                "SELECT COUNT(*) FROM forge_events WHERE status!='done'"
-            ).fetchone()[0]
+            watches = db.execute("SELECT COUNT(*) FROM forge_watches WHERE ignored=0").fetchone()[0]
+            pending = db.execute("SELECT COUNT(*) FROM forge_events WHERE status!='done'").fetchone()[0]
             unassigned = db.execute(
                 "SELECT COUNT(*) FROM forge_events WHERE status!='done' AND target_id=''"
             ).fetchone()[0]

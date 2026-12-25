@@ -15,13 +15,21 @@ from neko_plugin_sdk import (
     DigestItem,
     DigestRequest,
     PluginBase,
-    redact_secrets,
+    PluginHttpError,
 )
 
-from .forge.sensor import ForgeSensor
+from .forge.sensor import DEFAULT_BOTS, ForgeSensor
 from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource
 from .forge.store import ForgeStore
-from .forge.types import WorkRef
+from .forge.types import (
+    INTENTS,
+    ForgeSource,
+    Intent,
+    SourceKey,
+    WorkRef,
+    parse_url,
+    safe_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +38,7 @@ class _WatchBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     target_id: str = Field(min_length=1, max_length=128)
     urls: list[str] = Field(min_length=1, max_length=20)
+    intent: Intent | None = None
     establish_baseline: bool = True
 
 
@@ -57,6 +66,7 @@ def _human_event_line(ev: dict[str, Any]) -> str:
         "mr_updated": "新提交",
         "mr_attention": "需关注",
         "mr_merged": "已合入",
+        "item_closed": "已关闭",
         "peer_hold": "对方等待",
         "inbox_item": "新通知",
     }.get(str(ev.get("kind") or ""), "动态")
@@ -79,6 +89,7 @@ class ForgeCollabPlugin(PluginBase):
     def __init__(self, ctx):
         super().__init__(ctx)
         self._card_events = {}
+        self.sources: dict[SourceKey, ForgeSource] = {}
 
     def _secret(self, name: str) -> str:
         if self.ctx.secret_vault and self.ctx.secret_vault.has(name):
@@ -88,17 +99,29 @@ class ForgeCollabPlugin(PluginBase):
     def _build_sensor(self) -> ForgeSensor:
         assert self.store is not None
         cfg = self.ctx.config
-        forge_type = str(cfg.get("forge_type") or "gitlab")
-        base_url = str(
-            cfg.get("base_url")
-            or ("https://api.github.com" if forge_type == "github" else "https://gitlab.com")
-        )
-        token = self._secret("access_token")
-        source = (
-            GitHubSource(base_url, token, http=self.ctx.http)
-            if forge_type == "github"
-            else GitLabSource(base_url, token, http=self.ctx.http)
-        )
+        defaults = {"gitlab": "https://gitlab.com", "github": "https://api.github.com"}
+        enabled = [kind for kind in defaults if cfg.get(f"{kind}_enabled")]
+        legacy = not enabled and bool(self._secret("access_token"))
+        if legacy:
+            enabled = [str(cfg.get("forge_type") or "gitlab")]
+        self.sources = {}
+        usernames = {}
+        for kind in enabled:
+            prefix = "" if legacy else f"{kind}_"
+            base_url = str(cfg.get(prefix + "base_url") or defaults[kind])
+            token = self._secret(prefix + "access_token")
+            try:
+                source = (
+                    GitHubSource(base_url, token, http=self.ctx.http)
+                    if kind == "github"
+                    else GitLabSource(base_url, token, http=self.ctx.http)
+                )
+            except ValueError as exc:
+                logger.warning("平台配置无效：%s", safe_text(f"{kind}: {exc}"))
+                continue
+            key = (source.forge, source.host)
+            self.sources[key] = source
+            usernames[key] = str(cfg.get(prefix + "username") or "")
         presence = None
         if cfg.get("peer_presence_enabled") and str(cfg.get("peer_presence_url") or "").strip():
             try:
@@ -108,11 +131,12 @@ class ForgeCollabPlugin(PluginBase):
                     http=self.ctx.http,
                 )
             except ValueError as exc:
-                logger.warning("旁路配置无效，已跳过：%s", redact_secrets(str(exc)))
+                logger.warning("旁路配置无效，已跳过：%s", safe_text(str(exc)))
         return ForgeSensor(
             self.store,
-            source,
-            self_username=str(cfg.get("username") or ""),
+            sources=self.sources,
+            usernames=usernames,
+            ignored_bots=cfg.get("ignored_bots", DEFAULT_BOTS),
             presence=presence,
             max_delivery_attempts=int(cfg.get("max_delivery_attempts") or 2),
             min_wakeup_interval_sec=int(cfg.get("min_wakeup_interval_sec", 300)),
@@ -126,7 +150,7 @@ class ForgeCollabPlugin(PluginBase):
             return
         old = self.sensor
         self.sensor = None
-        await old.source.aclose()
+        await asyncio.gather(*(src.aclose() for src in old.sources.values()))
         if old.presence is not None:
             await old.presence.aclose()
 
@@ -171,9 +195,7 @@ class ForgeCollabPlugin(PluginBase):
             },
         )
 
-    async def _deliver_batch(
-        self, target_id: str, events: list[dict[str, Any]], message: str
-    ) -> bool:
+    async def _deliver_batch(self, target_id: str, events: list[dict[str, Any]], message: str) -> bool:
         """Decoupled delivery via host domain event bus; falls back to host attention if no subscriber."""
         event_keys = [e["event_key"] for e in events]
         payload = {
@@ -202,25 +224,51 @@ class ForgeCollabPlugin(PluginBase):
             return
         status = str(data.get("status") or "")
         keys = [str(k) for k in (data.get("event_keys") or []) if isinstance(k, str) and k]
-        if status == "done" and keys:
+        target_id = str(data.get("target_id") or "").strip()
+        if status == "archived" and target_id:
+            await asyncio.to_thread(self.store.archive_target, target_id)
+        elif status == "done" and keys:
             await asyncio.to_thread(self.store.mark_done, keys)
         elif status == "failed" and keys:
             await asyncio.to_thread(self.store.mark_retryable, keys)
+
+    async def on_branch_watch_requested(self, event: str, data: dict[str, Any]) -> None:
+        if not self.store:
+            return
+        fields = ("target_id", "forge", "host", "repo", "branch")
+        if not all(isinstance(data.get(k), str) and data[k].strip() for k in fields):
+            return
+        try:
+            await asyncio.to_thread(
+                self.store.upsert_branch_watch,
+                data["target_id"].strip(),
+                data["forge"],
+                data["host"].lower(),
+                data["repo"].strip("/"),
+                data["branch"],
+                data.get("intent") or "own_pr",
+            )
+        except ValueError as exc:
+            logger.warning("无效分支上报：%s", safe_text(str(exc)))
+
+    def _parse_ref(self, raw: str) -> WorkRef:
+        if raw.strip().startswith(("github:", "gitlab:")):
+            return WorkRef.parse(raw)
+        host, _ = parse_url(raw.strip())
+        default = "github" if ("github", host) in self.sources else "gitlab"
+        return WorkRef.parse(raw, default_forge=default)
 
     async def on_unwatch_requested(self, event: str, data: dict[str, Any]) -> None:
         if self.store is None:
             return
         target_id = str(data.get("target_id") or "").strip()
         urls = [str(u).strip() for u in (data.get("urls") or []) if isinstance(u, str) and u.strip()]
-        default_forge = str(self.ctx.config.get("forge_type") or "gitlab")
         for raw in urls[:20]:
             try:
-                ref = WorkRef.parse(raw, default_forge=default_forge)  # type: ignore[arg-type]
+                ref = self._parse_ref(raw)
             except ValueError:
                 continue
-            await asyncio.to_thread(
-                self.store.remove_watch, ref.key, target_id=target_id or None
-            )
+            await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target_id or None)
 
     async def on_watch_requested(self, event: str, data: dict[str, Any]) -> None:
         """Bind explicit watch requests or newly self-created Issues mentioned by a project anchor."""
@@ -229,34 +277,35 @@ class ForgeCollabPlugin(PluginBase):
         target_id = str(data.get("target_id") or "").strip()
         urls = [str(u).strip() for u in (data.get("urls") or []) if isinstance(u, str) and u.strip()]
         mode = str(data.get("mode") or "explicit")
-        if not target_id or not urls:
+        intent = data.get("intent") or None
+        if not target_id or not urls or (intent and intent not in INTENTS):
             return
-        default_forge = str(self.ctx.config.get("forge_type") or "gitlab")
         if mode == "explicit":
             for raw in urls[:20]:
                 try:
-                    ref = WorkRef.parse(raw, default_forge=default_forge)  # type: ignore[arg-type]
-                    await self.sensor.bind(target_id, ref, establish_baseline=True)
-                except Exception:
+                    await self.sensor.bind(target_id, self._parse_ref(raw), intent=intent)
+                except Exception as exc:
+                    logger.warning("绑定外部跟进失败：%s", safe_text(str(exc))[:180])
                     continue
             return
         # Auto mode: only bind newly created Issues authored by self_username to avoid false positives.
-        me = await self.sensor.ensure_identity()
         cutoff = datetime.now(UTC) - timedelta(minutes=30)
         for raw in urls[:10]:
             try:
-                ref = WorkRef.parse(raw, default_forge=default_forge)  # type: ignore[arg-type]
+                ref = self._parse_ref(raw)
+                source = self.sensor.source_for(ref)
             except ValueError:
                 continue
-            if ref.kind != "issue" or ref.host != self.sensor.source.host:
+            if ref.kind != "issue":
                 continue
-            if await asyncio.to_thread(self.store.find_watch, ref.key):
+            if await asyncio.to_thread(self.store.find_watch, ref.key, include_ignored=True):
                 continue
+            me = await self.sensor.ensure_identity(source)
             try:
-                snap = await self.sensor.source.fetch_item(ref)
+                snap = await source.fetch_item(ref)
             except Exception:
                 continue
-            if me and snap.author and snap.author.lower() != me:
+            if not me or snap.author.lower() != me:
                 continue
             if snap.created_at:
                 try:
@@ -267,7 +316,7 @@ class ForgeCollabPlugin(PluginBase):
                         continue
                 except ValueError:
                     continue
-            await self.sensor.bind(target_id, ref, establish_baseline=True)
+            await self.sensor.bind(target_id, ref, intent=intent)
 
     async def _publish_unassigned(self, events: list[dict[str, Any]]) -> None:
         self._upsert_decision_card(
@@ -363,9 +412,10 @@ class ForgeCollabPlugin(PluginBase):
 
         @router.post("/watches")
         async def watch_items(body: _WatchBody):
-            return await self._watch_external(
-                body.target_id, body.urls, establish_baseline=body.establish_baseline
-            )
+            try:
+                return await self._watch_external(**body.model_dump())
+            except (ValueError, PluginHttpError) as exc:
+                raise HTTPException(400, safe_text(str(exc))) from None
 
         @router.post("/poll")
         async def poll_now():
@@ -382,15 +432,19 @@ class ForgeCollabPlugin(PluginBase):
         return router
 
     async def _watch_external(
-        self, target_id: str, urls: list[str], *, establish_baseline: bool = True
+        self,
+        target_id: str,
+        urls: list[str],
+        *,
+        establish_baseline: bool = True,
+        intent: Intent | None = None,
     ) -> dict[str, Any]:
         assert self.sensor is not None
-        default_forge = str(self.ctx.config.get("forge_type") or "gitlab")
         bound = []
         for raw in urls:
-            ref = WorkRef.parse(raw, default_forge=default_forge)  # type: ignore[arg-type]
+            ref = self._parse_ref(raw)
             row = await self.sensor.bind(
-                target_id, ref, establish_baseline=establish_baseline
+                target_id, ref, establish_baseline=establish_baseline, intent=intent
             )
             bound.append(row)
         return {"ok": True, "bound": bound}
@@ -399,20 +453,13 @@ class ForgeCollabPlugin(PluginBase):
         assert self.store is not None and self.sensor is not None
         try:
             if name == "watch_external":
-                return await self._watch_external(
-                    str(args["target_id"]),
-                    list(args["urls"]),
-                    establish_baseline=bool(args.get("establish_baseline", True)),
-                )
+                return await self._watch_external(**_WatchBody.model_validate(args).model_dump())
             if name == "unwatch_external":
                 target_id = str(args["target_id"])
-                default_forge = str(self.ctx.config.get("forge_type") or "gitlab")
                 removed = 0
                 for raw in args["urls"]:
-                    ref = WorkRef.parse(raw, default_forge=default_forge)  # type: ignore[arg-type]
-                    if await asyncio.to_thread(
-                        self.store.remove_watch, ref.key, target_id=target_id
-                    ):
+                    ref = self._parse_ref(raw)
+                    if await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target_id):
                         removed += 1
                 return {"ok": True, "removed": removed}
             if name == "list_watches":
@@ -430,20 +477,18 @@ class ForgeCollabPlugin(PluginBase):
                 )
                 return {**result, "pending_events": events}
             if name == "ack_events":
-                acked = await asyncio.to_thread(
-                    self.store.mark_done, list(args["event_keys"])
-                )
+                acked = await asyncio.to_thread(self.store.mark_done, list(args["event_keys"]))
                 return {"ok": True, "acked": acked}
-            return {"ok": False, "error": f"未知工具：{name}"}
-        except (ValueError, KeyError, TypeError) as exc:
-            return {"ok": False, "error": redact_secrets(str(exc))}
+            return {"ok": False, "error": safe_text(f"未知工具：{name}")}
+        except (ValueError, KeyError, TypeError, PluginHttpError) as exc:
+            return {"ok": False, "error": safe_text(str(exc))}
 
     async def sync_now(self) -> ActionResult:
         if self.sensor is None:
             return ActionResult(False, error="感官器未初始化")
         res = await self.sensor.poll_once()
         if not res["ok"]:
-            return ActionResult(False, error=redact_secrets(str(res.get("error", "同步失败"))))
+            return ActionResult(False, error=safe_text(str(res.get("error", "同步失败"))))
         return ActionResult(
             True,
             f"同步完成：新增 {res['new_events']} 条动态，投递 {len(res['delivered_targets'])} 个项目",
@@ -453,13 +498,22 @@ class ForgeCollabPlugin(PluginBase):
     async def test_connection(self) -> ActionResult:
         if self.sensor is None:
             return ActionResult(False, error="感官器未初始化")
-        try:
-            user = await self.sensor.source.probe_identity()
-        except Exception as exc:
-            return ActionResult(False, error=f"连接失败：{type(exc).__name__}")
-        if not user:
-            return ActionResult(False, error="未能识别当前用户名，请检查只读令牌")
-        return ActionResult(True, f"已连接 {self.sensor.source.host}（@{user}）")
+        sources = list(self.sensor.sources.values())
+        if not sources:
+            return ActionResult(False, error="请启用 GitLab 或 GitHub")
+        results = await asyncio.gather(
+            *(src.probe_identity() for src in sources), return_exceptions=True
+        )
+        lines = []
+        failed = False
+        for src, user in zip(sources, results, strict=True):
+            if not isinstance(user, str) or not user:
+                failed = True
+                lines.append(f"{src.host} 连接失败，请检查只读令牌")
+            else:
+                lines.append(f"已连接 {src.host}（@{user}）")
+        message = safe_text("；".join(lines))
+        return ActionResult(False, error=message) if failed else ActionResult(True, message)
 
     def get_status_panel(self) -> dict[str, Any]:
         counts = self.store.counts() if self.store else {"watches": 0, "pending": 0, "unassigned": 0}
@@ -467,7 +521,7 @@ class ForgeCollabPlugin(PluginBase):
         return {
             "summary": (
                 f"已跟进 {counts['watches']} 个对象 · 待处理 {counts['pending']} 条"
-                f"（未归属 {counts['unassigned']} 条）{redact_secrets(err)}"
+                f"（未归属 {counts['unassigned']} 条）{safe_text(err)}"
             )
         }
 
@@ -483,7 +537,5 @@ class ForgeCollabPlugin(PluginBase):
             section_id="forge_collab",
             title="外部协作跟进",
             status="ok" if counts["watches"] else "empty",
-            summary=(
-                f"跟进中 {counts['watches']} 个 Issue/PR，待处理 {counts['pending']} 条动态"
-            ),
+            summary=(f"跟进中 {counts['watches']} 个 Issue/PR，待处理 {counts['pending']} 条动态"),
         )

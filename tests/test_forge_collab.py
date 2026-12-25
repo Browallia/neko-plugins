@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import DEV_PROJECTS, REPO, enable, new_host
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 FORGE = "neko-plugin-forge-collab"
 PLUGIN_ROOT = REPO / "plugins" / FORGE
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from forge.sensor import ForgeSensor  # noqa: E402
+from forge.sensor import DEFAULT_BOTS, ForgeSensor  # noqa: E402
 from forge.sources import AiOrgPresence, GitHubSource, GitLabSource  # noqa: E402
 from forge.store import ForgeStore  # noqa: E402
 from forge.types import (  # noqa: E402
@@ -86,6 +91,9 @@ class FakeSource:
 
     async def fetch_related_mrs(self, ref: WorkRef) -> list[ItemSnapshot]:
         return list(self.related.get(ref.key, []))
+
+    async def fetch_reviews_since(self, ref, after_review_id):
+        return []
 
     async def aclose(self) -> None:
         return None
@@ -380,5 +388,636 @@ async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(root, tmp_path
         assert "Please review the patch" in seen_prompts[0]
         assert forge_plugin.store.counts()["pending"] == 0
         assert fresh_issue.key in {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=pid)}
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_v2_config_legacy_secrets_api_and_domain_hooks(root):
+    manifest = json.loads((PLUGIN_ROOT / "plugin.json").read_text())
+    props = manifest["config_schema"]["properties"]
+    assert props["ignored_bots"]["default"] == DEFAULT_BOTS
+    for prefix in ("gitlab_", "github_", ""):
+        assert props[prefix + "access_token"]["x-secret"] is True
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, FORGE)
+        for kind, url, web_host in (
+            ("gitlab", "https://gl.example.com", "gl.example.com"),
+            ("github", "https://api.github.com", "github.com"),
+        ):
+            await host.configure(
+                FORGE,
+                {
+                    "forge_type": kind,
+                    "base_url": url,
+                    "access_token": "legacy-read-token",
+                    "username": "old",
+                },
+                [],
+            )
+            assert list(plugin.sources) == [(kind, web_host)]
+            assert plugin.sensor.source._token == "legacy-read-token"
+            assert plugin.sensor.self_username == "old"
+        await host.configure(
+            FORGE,
+            {
+                "gitlab_enabled": True,
+                "gitlab_base_url": "https://gl.example.com",
+                "gitlab_access_token": "lab-read-token",
+                "gitlab_username": "alice",
+                "github_enabled": True,
+                "github_access_token": "hub-read-token",
+                "github_username": "bob",
+                "ignored_bots": "custom[bot], Other",
+            },
+            [],
+        )
+        gl, gh = ("gitlab", "gl.example.com"), ("github", "github.com")
+        assert set(plugin.sources) == {gl, gh}
+        assert plugin.sensor.usernames == {gl: "alice", gh: "bob"}
+        assert plugin.sources[gl]._token == "lab-read-token"
+        assert plugin.sources[gh]._token == "hub-read-token"
+        assert plugin.sensor.ignored_bots == {"custom[bot]", "other"}
+        assert not any("token" in k for k in plugin.ctx.config)
+        urls = ["https://gl.example.com/a/b/-/issues/3", "https://github.com/a/b/pull/4"]
+        args = {
+            "urls": urls,
+            "target_id": "thread:1",
+            "intent": "dependency",
+            "establish_baseline": False,
+        }
+        result = await plugin.invoke_tool("watch_external", args)
+        assert [w["intent"] for w in result["bound"]] == ["dependency", "dependency"]
+        assert not (await plugin.invoke_tool("watch_external", {**args, "intent": "wrong"}))["ok"]
+        assert not (await plugin.invoke_tool("watch_external", {**args, "urls": []}))["ok"]
+        assert not (
+            await plugin.invoke_tool(
+                "watch_external", {**args, "urls": ["https://other.example.com/a/b/-/issues/3"]}
+            )
+        )["ok"]
+        assert b"read-token" not in plugin.store.db_path.read_bytes()
+        app = FastAPI()
+        app.include_router(plugin.get_api_router())
+        with TestClient(app) as client:
+            response = client.post("/forge/watches", json={**args, "intent": "mention_only"})
+            assert response.json()["bound"][0]["intent"] == "mention_only"
+            assert client.post("/forge/watches", json={**args, "intent": "wrong"}).status_code == 422
+        await host.configure(FORGE, {"gitlab_enabled": False}, [])
+        assert list(plugin.sources) == [gh]
+        assert len(plugin.store.list_watches()) == 2
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_multisource_parallel_isolated_and_coalesced(tmp_path):
+    store = ForgeStore(tmp_path / "db")
+    lab, hub = FakeSource(), FakeSource()
+    hub.forge, hub.host, hub.identity = "github", "github.com", "carol"
+    sources = {(s.forge, s.host): s for s in (lab, hub)}
+    entered = {s.host: asyncio.Event() for s in (lab, hub)}
+    batches = []
+
+    async def on_batch(target, batch, message):
+        batches.append((target, batch, message))
+        return True
+
+    async def inbox(src, other):
+        entered[src.host].set()
+        await asyncio.wait_for(entered[other.host].wait(), timeout=2)
+        return []
+
+    lab.fetch_inbox = lambda: inbox(lab, hub)
+    hub.fetch_inbox = lambda: inbox(hub, lab)
+    sensor = ForgeSensor(store, sources=sources, on_batch=on_batch, min_wakeup_interval_sec=0)
+    for src, owner in ((lab, "proj-one"), (hub, "project:proj-one")):
+        ref = WorkRef(src.forge, src.host, "a/b", "mr", 1)
+        src.items[ref.key] = ItemSnapshot(ref, "test", "opened", "1", author=src.identity)
+        await sensor.bind(owner, ref)
+        src.items[ref.key] = replace(src.items[ref.key], updated_at="2")
+        src.notes[ref.key] = [NoteItem(1, src.identity, "skip", ""), NoteItem(2, "bob", "keep", "")]
+    result = await sensor.poll_once()
+    assert result["ok"] and result["new_events"] == 2
+    assert len(batches) == 1 and len(batches[0][1]) == 2
+    assert batches[0][2].count("[own_pr]") == 1
+    assert all(e["payload"]["excerpt"] == "keep" for e in batches[0][1])
+    store.mark_done([e["event_key"] for e in batches[0][1]])
+
+    async def broken():
+        raise RuntimeError("auth token=sk-1234567890abcdefghijklmnop")
+
+    lab.fetch_inbox = broken
+    hub.items[ref.key] = replace(hub.items[ref.key], updated_at="3")
+    hub.notes[ref.key].append(NoteItem(3, "dave", "new", ""))
+    result = await sensor.poll_once()
+    assert not result["ok"] and "sk-123" not in result["error"]
+    assert len(batches) == 2 and batches[-1][0] == "project:proj-one"
+    assert sensor.consecutive_errors == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["mentioned", "directly_addressed", "mention", "review_requested"])
+async def test_bound_inbox_forces_unchanged_then_falls_back_once(tmp_path, action):
+    src = FakeSource()
+    if action in ("mention", "review_requested"):
+        src.forge, src.host = "github", "github.com"
+    store = ForgeStore(tmp_path / "db")
+    ref = WorkRef(src.forge, src.host, "acme/app", "mr", 9)
+    src.items[ref.key] = ItemSnapshot(ref, "test", "opened", "unchanged", author="alice")
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("thread:123", ref)
+    await sensor.poll_once()
+    before = src.note_fetches
+    body = "@alice take a look"
+    src.inbox = [InboxEntry("1", action, ref, "bob", "t", body, "")]
+    src.notes[ref.key] = [NoteItem(101, "bob", body, "")]
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert src.note_fetches == before + 1
+    assert (await sensor.poll_once())["new_events"] == 0
+    assert src.note_fetches == before + 1
+    assert [e["kind"] for e in store.pending_events()] == ["comment_added"]
+    # An unrelated comment must not suppress the fallback for a missed mention.
+    src.notes[ref.key].append(NoteItem(102, "carol", "another review", ""))
+    src.inbox.append(InboxEntry("2", action, ref, "bob", "t", "@alice missed", ""))
+    assert (await sensor.poll_once())["new_events"] == 2
+    src.fail_items.add(ref.key)
+    src.inbox.append(InboxEntry("3", action, ref, "bob", "t", "@alice unavailable", ""))
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert (await sensor.poll_once())["new_events"] == 0
+    pending = store.pending_events()
+    assert [e["payload"]["inbox_id"] for e in pending if e["kind"] == "inbox_item"] == ["2", "3"]
+    assert {e["target_id"] for e in pending} == {"thread:123"}
+
+
+@pytest.mark.anyio
+async def test_child_mr_first_discussion_not_pruned_and_retry_after_failure(tmp_path):
+    src = FakeSource()
+    store = ForgeStore(tmp_path / "db")
+    sensor = ForgeSensor(store, src)
+    issue = WorkRef("gitlab", src.host, "a/b", "issue", 7)
+    child = replace(issue, kind="mr", iid=8)
+    src.items[issue.key] = ItemSnapshot(
+        issue, "test", "opened", "1", author="alice", assignees=("bob",)
+    )
+    assert (await sensor.bind("proj-1", issue))["intent"] == "delegate"
+    src.items[issue.key] = replace(src.items[issue.key], updated_at="2")
+    mr = ItemSnapshot(child, "fix #7", "opened", "same", author="bob")
+    src.items[child.key] = mr
+    src.related[issue.key] = [
+        mr,
+        replace(mr, ref=replace(child, repo="other/repo")),
+        replace(mr, ref=replace(child, iid=9), author="other"),
+        replace(mr, ref=replace(child, iid=10), title="fix #20"),
+    ]
+    src.notes[child.key] = [NoteItem(5, "bob", "@alice ready", ""), NoteItem(6, "bob", "noise", "")]
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert store.find_watch(child.key)["last_updated_at"] == ""
+    assert len(store.list_watches()) == 2
+    original = src.fetch_notes_since
+
+    async def fail_once(*a, **kw):
+        src.fetch_notes_since = original
+        raise RuntimeError("unavailable")
+
+    src.fetch_notes_since = fail_once
+    await sensor.poll_once()
+    assert store.find_watch(child.key)["last_updated_at"] == ""
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert store.find_watch(child.key)["last_note_id"] == 6
+    assert [e["kind"] for e in store.pending_events()] == ["mr_discovered", "comment_added"]
+    assert (await sensor.poll_once())["new_events"] == 0
+
+
+@pytest.mark.anyio
+async def test_new_child_and_mention_same_pass_no_orphan_or_duplicate(tmp_path):
+    store, src = ForgeStore(tmp_path / "db"), FakeSource()
+    sensor = ForgeSensor(store, src)
+    issue = WorkRef(src.forge, src.host, "a/b", "issue", 1)
+    child = replace(issue, kind="mr", iid=2)
+    src.items[issue.key] = ItemSnapshot(issue, "report", "opened", "1", author="alice")
+    await sensor.bind("proj-parent", issue)
+    await sensor.poll_once()
+    src.items[issue.key] = replace(src.items[issue.key], updated_at="2")
+    src.items[child.key] = ItemSnapshot(child, "fix #1", "opened", "2", author="bob")
+    src.related[issue.key] = [src.items[child.key]]
+    src.notes[child.key] = [NoteItem(11, "bob", "@alice ready", "")]
+    src.inbox = [InboxEntry("42", "mentioned", child, "bob", "t", "@alice ready", "")]
+    assert (await sensor.poll_once())["new_events"] == 2
+    assert [e["kind"] for e in store.pending_events(target_id="proj-parent")] == [
+        "mr_discovered",
+        "comment_added",
+    ]
+    assert store.counts()["unassigned"] == 0
+    assert (await sensor.poll_once())["new_events"] == 0
+    src.inbox.append(InboxEntry("43", "build_failed", child, "github-actions[bot]", "CI", "", ""))
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert store.pending_events()[-1]["kind"] == "mr_attention"
+
+
+@pytest.mark.anyio
+async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_path):
+    store = ForgeStore(tmp_path / "db")
+    ref = WorkRef("github", "github.com", "a/b", "mr", 42)
+    pr = {"user": {"login": "ALICE"}, "head": {"sha": "abc"}, "updated_at": "same"}
+    comments = [{"id": 99, "body": "old"}]
+    inline = [{"id": 2, "path": "old"}]
+    reviews = [{"id": 1, "state": "COMMENTED", "body": "history"}]
+    runs = [{"status": "in_progress"}]
+    notifications = []
+
+    def handler(url, kwargs):
+        assert kwargs["follow_redirects"] is False
+        assert kwargs["headers"]["Authorization"] == "Bearer test"
+        return FakeResponse(
+            200,
+            {
+                "/notifications": notifications,
+                "/repos/a/b/pulls/42": pr,
+                "/repos/a/b/issues/42/comments": comments,
+                "/repos/a/b/pulls/42/comments": inline,
+                "/repos/a/b/pulls/42/reviews": reviews,
+                "/repos/a/b/commits/abc/check-runs": {"check_runs": runs},
+            }[url.removeprefix("https://api.github.com")],
+        )
+
+    http = FakeHttpPort(handler)
+    source = GitHubSource(http=http, token="test")
+    sensor = ForgeSensor(store, source, self_username="alice")
+    watch = await sensor.bind("project:x", ref)
+    assert (watch["intent"], watch["last_ci_status"], watch["last_review_id"]) == (
+        "own_pr",
+        "running",
+        1,
+    )
+    assert (await sensor.poll_once())["new_events"] == 0
+    reviews.extend(
+        [
+            {"id": 2, "user": {"login": "bob"}, "state": "CHANGES_REQUESTED", "body": ""},
+            {"id": 3, "state": "APPROVED", "body": "ok"},
+            {"id": 4, "state": "COMMENTED"},
+        ]
+    )
+    assert (await sensor.poll_once())["new_events"] == 1  # unchanged PR timestamp
+    assert store.find_watch(ref.key)["last_review_id"] == 2
+    comments.extend(
+        [
+            {"id": 100, "user": {"login": "carol"}, "body": "please fix"},
+            {"id": 101, "user": {"login": "coderabbitai[bot]"}, "body": "review"},
+            {"id": 102, "user": {"login": "github-actions[bot]"}, "body": "spam"},
+            {"id": 103, "user": {"login": "alice"}, "body": "self"},
+        ]
+    )
+    inline.append({"id": 100, "user": {"login": "dave"}, "path": "a.py", "body": "line"})
+    reviews.append({"id": 100, "state": "COMMENTED", "body": "summary", "user": {"login": "bob"}})
+    runs.append({"status": "completed", "conclusion": "failure"})
+    assert (await sensor.poll_once())["new_events"] == 5
+    watch = store.find_watch(ref.key)
+    assert (watch["last_note_id"], watch["last_review_note_id"], watch["last_review_id"]) == (
+        103,
+        100,
+        100,
+    )
+    assert watch["last_ci_status"] == "failed"
+    events = store.pending_events()
+    assert sum(e["payload"].get("note_id") == 100 for e in events) == 3
+    assert {e["payload"].get("excerpt") for e in events} == {
+        None,
+        "",
+        "please fix",
+        "review",
+        "line",
+        "summary",
+    }
+    assert any(e["payload"].get("review_state") == "CHANGES_REQUESTED" for e in events)
+    runs[:] = [{"status": "completed", "conclusion": "success"}]
+    assert (await sensor.poll_once())["new_events"] == 0
+    assert store.find_watch(ref.key)["last_ci_status"] == "success"
+    # The notification thread id is reused on the next mention.
+    notifications.append(
+        {
+            "id": "12",
+            "updated_at": "a",
+            "reason": "mention",
+            "repository": {"full_name": "a/b"},
+            "subject": {"url": "url/42", "type": "PullRequest"},
+        }
+    )
+    assert (await sensor.poll_once())["new_events"] == 1
+    notifications[0]["updated_at"] = "b"
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert (await sensor.poll_once())["new_events"] == 0
+
+
+@pytest.mark.anyio
+async def test_gitlab_discussion_pages_cached_headers_and_cap():
+    ref = WorkRef("gitlab", "gitlab.com", "a/sub/repo", "mr", 3)
+
+    def handler(url, kwargs):
+        assert url.endswith("/projects/a%2Fsub%2Frepo/merge_requests/3/discussions")
+        page = kwargs["params"]["page"]
+        if page < 5 and kwargs["headers"].get("If-None-Match"):
+            return FakeResponse(304)
+        return FakeResponse(
+            200,
+            [{"notes": [{"id": page, "body": "@alice"}]}],
+            {"X-Next-Page": str(page + 1), "etag": str(page)},
+        )
+
+    http = FakeHttpPort(handler)
+    source = GitLabSource("https://gitlab.com", "", http=http)
+    assert [n.note_id for n in await source.fetch_notes_since(ref, 0)] == [1, 2, 3, 4, 5]
+    assert [n.note_id for n in await source.fetch_notes_since(ref, 4)] == [5]
+    assert len(http.calls) == 10
+
+
+@pytest.mark.anyio
+async def test_intents_filter_notes_inbox_edges_and_holds(tmp_path):
+    store = ForgeStore(tmp_path / "db")
+    src, presence = FakeSource(), FakePresence()
+    sensor = ForgeSensor(store, src, presence=presence)
+    intents = ["own_pr", "delegate", "dependency", "mention_only", "dependency"]
+    refs = [WorkRef("gitlab", src.host, "a/b", "mr", i) for i in range(1, 6)]
+    for ref, intent in zip(refs, intents, strict=True):
+        src.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", author="bob")
+        await sensor.bind("proj", ref, intent=intent)
+    other = replace(refs[0], kind="issue")
+    src.items[other.key] = ItemSnapshot(other, "Issue", "opened", "1", author="bob")
+    assert (await sensor.bind("proj", other))["intent"] == "mention_only"
+    await sensor.poll_once()
+    for ref in refs:
+        src.items[ref.key] = replace(
+            src.items[ref.key],
+            updated_at="2",
+            pipeline_status="failed",
+            head_sha="abc",
+            unmergeable=True,
+        )
+        src.notes[ref.key] = [
+            NoteItem(10, "bob", "ordinary", ""),
+            NoteItem(11, "bob", "inline", "", "code:23"),
+            NoteItem(12, "bob", "@ALICE question", ""),
+            NoteItem(13, "alice", "@alice ping", ""),
+            NoteItem(14, "bob", "@alice", "", system=True),
+            NoteItem(15, "bob", "@alice-other", ""),
+            NoteItem(16, "dependabot[bot]", "spam", ""),
+        ]
+        presence.statuses[ref.key] = PeerStatus("running")
+        presence.holds.append((ref, PeerStatus("hold", "reason")))
+        src.inbox.append(InboxEntry(str(ref.iid), "mentioned", ref, "bob", "t", "@ALICE question", ""))
+    src.inbox.append(InboxEntry("review", "review_requested", refs[3], "", "", "", ""))
+    await sensor.poll_once()
+    events = store.pending_events()
+    assert not any(e["kind"] == "inbox_item" for e in events)
+    assert not any(e["payload"]["intent"] == "dependency" for e in events)
+    for intent, expected in (
+        ("own_pr", [10, 11, 12, 15]),
+        ("delegate", [11, 12]),
+        ("mention_only", [12]),
+    ):
+        assert [
+            e["payload"]["note_id"]
+            for e in events
+            if e["kind"] == "comment_added" and e["payload"]["intent"] == intent
+        ] == expected
+    assert [e["ref_key"] for e in events if e["kind"] == "peer_hold"] == [refs[1].key]
+    assert [e["ref_key"] for e in events if e["kind"] == "mr_attention"] == [
+        refs[0].key,
+        refs[0].key,
+        refs[1].key,
+    ]
+    for ref in refs:
+        src.items[ref.key] = replace(src.items[ref.key], state="closed" if ref == refs[4] else "merged")
+    assert (await sensor.poll_once())["new_events"] == 4
+    assert (await sensor.poll_once())["new_events"] == 0
+    assert [e["kind"] for e in store.pending_events() if e["payload"]["intent"] == "dependency"] == [
+        "mr_merged",
+        "item_closed",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("intent", ["own_pr", "delegate", "mention_only", "dependency"])
+async def test_first_guidance_persisted_only_on_accepted_batch(tmp_path, intent):
+    path = tmp_path / "db"
+    src, messages = FakeSource(), []
+
+    async def on_batch(target, events, message):
+        messages.append(message)
+        return len(messages) > 1
+
+    for iid, owner in enumerate(("proj-1", "project:proj-1", "thread:2"), 1):
+        store = ForgeStore(path)
+        sensor = ForgeSensor(store, src, on_batch=on_batch, min_wakeup_interval_sec=0)
+        ref = WorkRef(src.forge, src.host, "a/b", "mr", iid)
+        src.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1")
+        await sensor.bind(owner, ref, intent=intent)
+        src.items[ref.key] = replace(
+            src.items[ref.key], updated_at="2", state="merged" if intent == "dependency" else "opened"
+        )
+        src.notes[ref.key] = [NoteItem(1, "bob", "@alice fix", "")]
+        if iid == 1:
+            assert not (await sensor.poll_once())["delivered_targets"]
+            assert not store.woke_intents(owner)
+        assert (await sensor.poll_once())["delivered_targets"] == [owner]
+        assert store.woke_intents(owner) == {intent}
+        pending = store.pending_events(target_id=owner, redeliver_after_sec=0)
+        store.mark_done([e["event_key"] for e in pending])
+    assert [len(m.split(f"[{intent}] ")[1].splitlines()) for m in messages] == [3, 3, 1, 3]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["gitlab", "github"])
+async def test_branch_hook_promotes_once_and_archive_stops_target(root, forge):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, FORGE)
+        await host.configure(FORGE, {f"{forge}_enabled": True, f"{forge}_username": "alice"}, [])
+        src = plugin.sensor.source
+        store = plugin.store
+        payload = {
+            "forge": forge,
+            "host": src.host,
+            "repo": "a/b",
+            "target_id": "thread:slot",
+            "branch": "feature/test",
+            "intent": "own_pr",
+        }
+        hook = "dev_projects.branch_watch_requested"
+        for branch in (
+            "main",
+            "master",
+            "develop",
+            "release/v2",
+            "HEAD",
+            "Main",
+            "refs/heads/main",
+            "",
+        ):
+            await plugin.on_branch_watch_requested(hook, {**payload, "branch": branch})
+        assert not store.list_branch_watches()
+        await plugin.on_branch_watch_requested(hook, payload)
+        await plugin.on_branch_watch_requested(hook, payload)
+        assert len(store.list_branch_watches()) == 1
+        open_rows = []
+        branch_queries = []
+
+        def handler(url, kwargs):
+            if url.endswith(("/merge_requests", "/pulls")):
+                branch_queries.append((url, kwargs["params"]))
+                return FakeResponse(200, open_rows)
+            if url.endswith("/9"):
+                return FakeResponse(200, {"updated_at": "1"})
+            note = {
+                "id": 1,
+                "body": "first review",
+                "user": {"login": "bob"},
+                "author": {"username": "bob"},
+            }
+            if url.endswith("/discussions"):
+                return FakeResponse(200, [{"notes": [note]}])
+            if url.endswith("/issues/9/comments"):
+                return FakeResponse(200, [note])
+            return FakeResponse(200, [])
+
+        src._http = FakeHttpPort(handler)
+        plugin.sensor.on_batch = None
+        assert not (await plugin.sensor.poll_once())["new_events"]
+        if forge == "gitlab":
+            assert branch_queries == [
+                (
+                    "https://gitlab.com/api/v4/projects/a%2Fb/merge_requests",
+                    {"state": "opened", "source_branch": "feature/test"},
+                )
+            ]
+            open_rows.append({"iid": 9})
+        else:
+            assert branch_queries == [
+                ("https://api.github.com/repos/a/b/pulls", {"state": "open", "head": "a:feature/test"})
+            ]
+            open_rows.append({"number": 9})
+        assert (await plugin.sensor.poll_once())["new_events"] == 1
+        assert not store.list_branch_watches()
+        watch = store.list_watches()[0]
+        assert (watch["target_id"], watch["intent"], watch["iid"]) == ("thread:slot", "own_pr", 9)
+        open_rows.clear()
+        await plugin.on_branch_watch_requested(hook, payload)
+        await plugin.sensor.poll_once()
+        assert len(branch_queries) == 2 and len(store.list_watches()) == 1
+        await plugin.on_branch_watch_requested(hook, {**payload, "branch": "feature/other"})
+        await plugin.on_branch_watch_requested(hook, {**payload, "target_id": "thread:another"})
+        keys = [e["event_key"] for e in store.pending_events()]
+        store.mark_delivered(keys)
+        settled = {"target_id": "thread:slot", "request_id": "turn", "event_keys": keys}
+        await plugin.on_delivery_settled(
+            "dev_projects.delivery_settled", {**settled, "status": "failed"}
+        )
+        assert store.pending_events()[0]["status"] == "pending"
+        await plugin.on_delivery_settled(
+            "dev_projects.delivery_settled", {**settled, "status": "archived"}
+        )
+        await plugin.on_branch_watch_requested(hook, {**payload, "branch": "after/archive"})
+        assert not store.list_watches() and not store.pending_events()
+        assert [w["target_id"] for w in store.list_branch_watches()] == ["thread:another"]
+        assert store.counts()["pending"] == 0
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_legacy_watch_migration_idempotent_unchanged_and_redacted(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    src = FakeSource()
+    ref = WorkRef("gitlab", src.host, "a/b", "mr", 2)
+    token = "sk-1234567890abcdefghijklmnop"
+    snap = ItemSnapshot(ref, "old", "opened", "unchanged", author="alice")
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE forge_watches (
+            ref_key TEXT PRIMARY KEY, target_id TEXT, forge TEXT, host TEXT, repo TEXT,
+            kind TEXT, iid INTEGER, title TEXT, item_created_at TEXT, last_updated_at TEXT,
+            last_note_id INTEGER, last_review_note_id INTEGER, last_head_sha TEXT,
+            last_ci_status TEXT, last_state TEXT, last_unmergeable INTEGER, project_id INTEGER,
+            parent_ref_key TEXT, auto_discovered INTEGER, ignored INTEGER,
+            assignees_json TEXT, created_at TEXT, updated_at TEXT
+        )""")
+        db.execute(
+            """INSERT INTO forge_watches VALUES (
+            ?, 'proj-old', 'gitlab', ?, 'a/b', 'mr', 2, 'old', '', 'unchanged',
+            13, 7, '', '', 'opened', 0, NULL, '', 0, 0, '[]', '', ''
+        )""",
+            (ref.key, ref.host),
+        )
+    store = ForgeStore(path)
+    store = ForgeStore(path)
+    watch = store.list_watches(target_id="project:proj-old")[0]
+    assert (watch["last_note_id"], watch["last_review_note_id"], watch["last_review_id"]) == (13, 7, 0)
+    src.items[ref.key] = replace(snap, title=f"title {token}")
+    src.notes[ref.key] = [NoteItem(13, "bob", "old", ""), NoteItem(14, "bob", "fix " + token, "")]
+    assert (await ForgeSensor(store, src).poll_once())["new_events"] == 1
+    assert store.find_watch(ref.key)["intent"] == "own_pr"
+    assert store.pending_events()[0]["payload"]["excerpt"] == "fix [已脱敏]"
+    assert token.encode() not in path.read_bytes()
+    store.archive_target("project:proj-old")
+    assert not store.pending_events() and not store.list_watches()
+
+
+@pytest.mark.anyio
+async def test_first_inbox_pass_keeps_post_bind_mention_but_not_historical_todos(tmp_path):
+    store, src = ForgeStore(tmp_path / "db"), FakeSource()
+    ref = WorkRef(src.forge, src.host, "a/b", "mr", 1)
+    src.items[ref.key] = ItemSnapshot(ref, "test", "opened", "same")
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("thread:first", ref, intent="mention_only")
+    now = datetime.now(UTC)
+    current = InboxEntry("new", "mentioned", ref, "bob", "t", "@alice new", now.isoformat())
+    src.inbox = [
+        current,
+        replace(current, inbox_id="unbound", ref=replace(ref, iid=2)),
+        replace(current, inbox_id="old", created_at=(now - timedelta(days=1)).isoformat()),
+    ]
+    assert (await sensor.poll_once())["new_events"] == 1
+    assert store.pending_events()[0]["payload"]["inbox_id"] == "new"
+    assert (await sensor.poll_once())["new_events"] == 0
+
+
+@pytest.mark.anyio
+async def test_explicit_watch_hook_delivery_payload_and_ignored_bot(root):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, FORGE)
+        src = FakeSource()
+        plugin.sensor.source = src
+        plugin.sensor.ignored_bots = {"custom[bot]"}
+        ref = WorkRef(src.forge, src.host, "a/b", "mr", 22)
+        src.items[ref.key] = ItemSnapshot(ref, "review", "opened", "1", author="bob")
+        await plugin.on_watch_requested(
+            "dev_projects.watch_requested",
+            {
+                "target_id": "thread:test",
+                "urls": [ref.web_url],
+                "intent": "own_pr",
+            },
+        )
+        await plugin.sensor.poll_once()
+        src.items[ref.key] = replace(src.items[ref.key], updated_at="2")
+        src.notes[ref.key] = [
+            NoteItem(1, "custom[bot]", "noise", ""),
+            NoteItem(2, "bob", "fix it", ""),
+        ]
+        src.inbox = [InboxEntry("1", "mentioned", ref, "custom[bot]", "t", "@alice", "")]
+        published = []
+        emit = plugin.ctx.emit_domain_event
+
+        def record(event, data):
+            published.append((event, data))
+            return emit(event, data)
+
+        plugin.ctx.emit_domain_event = record
+        assert (await plugin.sensor.poll_once())["delivered_targets"] == ["thread:test"]
+        event, data = published[0]
+        assert event == "forge_collab.batch_ready"
+        assert set(data) == {"target_id", "event_keys", "count", "message"}
+        assert data["count"] == 1 and data["event_keys"] == [f"note:{ref.key}:2"]
+        assert "[own_pr]" in data["message"] and "fix it" in data["message"]
     finally:
         await host.close()

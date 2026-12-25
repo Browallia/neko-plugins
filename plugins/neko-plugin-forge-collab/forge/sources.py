@@ -10,9 +10,9 @@ Design invariants:
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
-from urllib.parse import quote, urlsplit
 
 from neko_plugin_sdk import PluginHttpError, PluginHttpPort
 
@@ -23,20 +23,31 @@ from .types import (
     PeerState,
     PeerStatus,
     WorkRef,
+    parse_url,
+    safe_text,
+    valid_branch,
 )
 
 _MAX_NOTE_PAGES = 5
+logger = logging.getLogger(__name__)
 
 
 def _clean_host(base_url: str, *, require_https: bool = False) -> str:
-    parts = urlsplit(base_url.strip())
-    allowed_schemes = ("https",) if require_https else ("http", "https")
-    if parts.scheme not in allowed_schemes or not parts.netloc:
-        scheme_hint = "https://" if require_https else "http(s)://"
-        raise ValueError(f"无效的平台地址，请填写完整的 {scheme_hint} URL")
-    if parts.username or parts.password or parts.query or parts.fragment:
+    if require_https and not base_url.lower().startswith("https://"):
+        raise ValueError("请填写完整的 https:// URL")
+    if "?" in base_url or "#" in base_url or "\\" in base_url:
         raise ValueError("平台地址禁止包含内嵌凭证、查询参数或片段")
-    return parts.netloc.lower()
+    return parse_url(base_url)[0]
+
+
+def _project_path(repo: str) -> str:
+    # GitLab requires a single encoded path segment, including subgroup separators.
+    return "".join(
+        chr(b)
+        if b in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+        else f"%{b:02X}"
+        for b in repo.encode()
+    )
 
 
 class _ETagCache:
@@ -98,9 +109,7 @@ class GitLabSource:
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> tuple[Any, Any]:
         url = f"{self._api_base}/{path.lstrip('/')}"
         cache_key = url + (
-            "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
-            if params
-            else ""
+            "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items())) if params else ""
         )
         headers: dict[str, str] = {}
         if self._token:
@@ -118,11 +127,12 @@ class GitLabSource:
         if resp.status_code == 304:
             cached = self._etag.payload_for(cache_key)
             if cached is not None:
-                return cached, resp.headers
+                # A 304 need not repeat X-Next-Page. Keep it with the cached page.
+                return cached
         if resp.status_code >= 400:
             raise PluginHttpError(f"GitLab API HTTP {resp.status_code}")
         data = resp.json()
-        self._etag.put(cache_key, _header(resp.headers, "etag"), data)
+        self._etag.put(cache_key, _header(resp.headers, "etag"), (data, resp.headers))
         return data, resp.headers
 
     async def probe_identity(self) -> str:
@@ -164,7 +174,7 @@ class GitLabSource:
         return entries
 
     async def fetch_item(self, ref: WorkRef) -> ItemSnapshot:
-        encoded = quote(ref.repo, safe="")
+        encoded = _project_path(ref.repo)
         seg = "merge_requests" if ref.kind == "mr" else "issues"
         data, _ = await self._get(f"projects/{encoded}/{seg}/{ref.iid}")
         pipe = data.get("head_pipeline") or data.get("pipeline") or {}
@@ -201,11 +211,11 @@ class GitLabSource:
         self, ref: WorkRef, after_note_id: int, *, after_review_note_id: int = 0
     ) -> list[NoteItem]:
         """Paginate /discussions so ordinary comments and inline diff threads are all captured."""
-        encoded = quote(ref.repo, safe="")
+        encoded = _project_path(ref.repo)
         seg = "merge_requests" if ref.kind == "mr" else "issues"
         items: list[NoteItem] = []
         page = 1
-        while page <= _MAX_NOTE_PAGES:
+        for _ in range(_MAX_NOTE_PAGES):
             discussions, headers = await self._get(
                 f"projects/{encoded}/{seg}/{ref.iid}/discussions",
                 params={"per_page": 50, "page": page},
@@ -235,7 +245,7 @@ class GitLabSource:
                         )
                     )
             next_page = (_header(headers, "x-next-page") or "").strip()
-            if not next_page.isdigit():
+            if not next_page.isdigit() or int(next_page) <= page:
                 break
             page = int(next_page)
         items.sort(key=lambda n: n.note_id)
@@ -244,10 +254,8 @@ class GitLabSource:
     async def fetch_related_mrs(self, ref: WorkRef) -> list[ItemSnapshot]:
         if ref.kind != "issue":
             return []
-        encoded = quote(ref.repo, safe="")
-        rows, _ = await self._get(
-            f"projects/{encoded}/issues/{ref.iid}/related_merge_requests"
-        )
+        encoded = _project_path(ref.repo)
+        rows, _ = await self._get(f"projects/{encoded}/issues/{ref.iid}/related_merge_requests")
         results: list[ItemSnapshot] = []
         for mr in rows or []:
             iid = mr.get("iid")
@@ -255,7 +263,9 @@ class GitLabSource:
                 continue
             web = str(mr.get("web_url") or "")
             try:
-                mr_ref = WorkRef.parse(web) if web else WorkRef("gitlab", self.host, ref.repo, "mr", iid)
+                mr_ref = (
+                    WorkRef.parse(web) if web else WorkRef("gitlab", self.host, ref.repo, "mr", iid)
+                )
             except ValueError:
                 mr_ref = WorkRef("gitlab", self.host, ref.repo, "mr", iid)
             results.append(
@@ -275,6 +285,27 @@ class GitLabSource:
             )
         return results
 
+    async def fetch_reviews_since(self, ref: WorkRef, after_review_id: int) -> list[NoteItem]:
+        # GitLab reviews are already part of discussions.
+        return []
+
+    async def find_open_mr(self, repo: str, branch: str) -> WorkRef | None:
+        if not valid_branch(branch):
+            return None
+        rows, _ = await self._get(
+            f"projects/{_project_path(repo)}/merge_requests",
+            params={"state": "opened", "source_branch": branch},
+        )
+        for row in rows or []:
+            if (
+                row.get("state", "opened") == "opened"
+                and row.get("source_branch", branch) == branch
+                and row.get("source_project_id") == row.get("target_project_id")
+                and isinstance(row.get("iid"), int)
+            ):
+                return WorkRef("gitlab", self.host, repo, "mr", row["iid"])
+        return None
+
 
 class GitHubSource:
     forge = "github"
@@ -285,12 +316,12 @@ class GitHubSource:
         token: str = "",
         *,
         http: PluginHttpPort,
-        web_host: str = "github.com",
+        web_host: str = "",
         allow_private: bool = False,
     ):
         self.base_url = base_url.strip().rstrip("/")
-        _clean_host(self.base_url)
-        self.host = web_host.lower()
+        api_host = _clean_host(self.base_url)
+        self.host = web_host.lower() or api_host.removeprefix("api.")
         self._token = token
         self._http = http
         self._allow_private = allow_private
@@ -302,9 +333,7 @@ class GitHubSource:
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> tuple[Any, Any]:
         url = f"{self.base_url}/{path.lstrip('/')}"
         cache_key = url + (
-            "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
-            if params
-            else ""
+            "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items())) if params else ""
         )
         headers = {"Accept": "application/vnd.github+json"}
         if self._token:
@@ -355,7 +384,8 @@ class GitHubSource:
             )
             entries.append(
                 InboxEntry(
-                    inbox_id=str(row.get("id")),
+                    # GitHub reuses the thread id across multiple notifications.
+                    inbox_id=f"{row.get('id')}@{row.get('updated_at') or ''}",
                     action=str(row.get("reason") or ""),
                     ref=ref,
                     author="",
@@ -376,6 +406,14 @@ class GitHubSource:
         head = data.get("head") or {}
         mergeable_state = str(data.get("mergeable_state") or "")
         unmergeable = data.get("mergeable") is False or mergeable_state == "dirty"
+        sha = str(head.get("sha") or "")
+        pipeline_status = ""
+        if ref.kind == "mr" and state == "opened" and sha:
+            try:
+                pipeline_status = await self._check_status(ref.repo, sha)
+            except PluginHttpError as exc:
+                # Checks read permission is independent of PR read permission.
+                logger.warning("GitHub checks: %s", safe_text(str(exc)))
         return ItemSnapshot(
             ref=ref,
             title=str(data.get("title") or ""),
@@ -389,12 +427,59 @@ class GitHubSource:
                 if isinstance(a, dict) and a.get("login")
             ),
             web_url=str(data.get("html_url") or ref.web_url),
-            head_sha=str(head.get("sha") or ""),
+            head_sha=sha,
+            pipeline_status=pipeline_status,
             merge_commit_sha=str(data.get("merge_commit_sha") or ""),
             draft=bool(data.get("draft")),
             unmergeable=unmergeable,
             user_notes_count=int(data.get("comments") or 0) + int(data.get("review_comments") or 0),
         )
+
+    async def _check_status(self, repo: str, sha: str) -> str:
+        running = False
+        seen = 0
+        for page in range(1, _MAX_NOTE_PAGES + 1):
+            data, _ = await self._get(
+                f"repos/{repo}/commits/{sha}/check-runs",
+                params={"per_page": 100, "page": page},
+            )
+            runs = data.get("check_runs") or []
+            for run in runs:
+                if run.get("conclusion") in {
+                    "failure",
+                    "timed_out",
+                    "action_required",
+                    "startup_failure",
+                    "stale",
+                    "cancelled",
+                }:
+                    return "failed"
+                if run.get("status") != "completed" and not run.get("conclusion"):
+                    running = True
+            seen += len(runs)
+            if not runs or seen >= data.get("total_count", seen):
+                break
+        else:
+            return "running"
+        return "running" if running else ("success" if seen else "")
+
+    async def find_open_mr(self, repo: str, branch: str) -> WorkRef | None:
+        if not valid_branch(branch):
+            return None
+        owner = repo.split("/", 1)[0]
+        rows, _ = await self._get(
+            f"repos/{repo}/pulls", params={"state": "open", "head": f"{owner}:{branch}"}
+        )
+        for row in rows or []:
+            head = row.get("head") or {}
+            if (
+                row.get("state", "open") == "open"
+                and head.get("ref", branch) == branch
+                and (head.get("repo") or {}).get("full_name", repo).lower() == repo.lower()
+                and isinstance(row.get("number"), int)
+            ):
+                return WorkRef("github", self.host, repo, "mr", row["number"])
+        return None
 
     async def _paginate_comments(self, path: str) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
@@ -412,9 +497,7 @@ class GitHubSource:
     ) -> list[NoteItem]:
         """Use independent cursors for issue comments vs PR inline review comments."""
         items: list[NoteItem] = []
-        issue_comments = await self._paginate_comments(
-            f"repos/{ref.repo}/issues/{ref.iid}/comments"
-        )
+        issue_comments = await self._paginate_comments(f"repos/{ref.repo}/issues/{ref.iid}/comments")
         for row in issue_comments:
             nid = row.get("id")
             if isinstance(nid, int) and nid > after_note_id:
@@ -452,6 +535,31 @@ class GitHubSource:
 
     async def fetch_related_mrs(self, ref: WorkRef) -> list[ItemSnapshot]:
         return []
+
+    async def fetch_reviews_since(self, ref: WorkRef, after_review_id: int) -> list[NoteItem]:
+        if ref.kind != "mr":
+            return []
+        rows = await self._paginate_comments(f"repos/{ref.repo}/pulls/{ref.iid}/reviews")
+        reviews = []
+        for row in rows:
+            rid = row.get("id")
+            state = str(row.get("state") or "").upper()
+            body = str(row.get("body") or "").strip()
+            if not isinstance(rid, int) or rid <= after_review_id:
+                continue
+            if state != "CHANGES_REQUESTED" and not (state == "COMMENTED" and body):
+                continue
+            reviews.append(
+                NoteItem(
+                    rid,
+                    str((row.get("user") or {}).get("login") or ""),
+                    body,
+                    str(row.get("submitted_at") or ""),
+                    url=str(row.get("html_url") or ""),
+                    review_state=state,
+                )
+            )
+        return reviews
 
 
 class AiOrgPresence:

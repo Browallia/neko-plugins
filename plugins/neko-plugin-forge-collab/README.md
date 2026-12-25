@@ -5,10 +5,10 @@
 ## 设计定位
 
 - **零同事协作成本**：不需要对方安装任何插件、打特定标签或写固定格式，正常使用 GitLab / GitHub 即可与你的本地 Agent 异步接力。
-- **零 LLM 静默感知**：纯代码异步 HTTP 增量感知（复用 `httpx.AsyncClient` 连接池、`ETag / If-None-Match` 条件请求与两级剪枝，不循环 fork CLI 子进程），无变化时零模型消耗，断网自动指数退避。
+- **零 LLM 静默感知**：GitLab 和 GitHub 按 `(forge, host)` 并行轮询，全部只读请求经宿主 `ctx.http`，使用 `ETag / If-None-Match` 和游标剪枝。单源失败不阻塞另一源。
 - **不漏球、不反复**：
   - 同时监听收件箱（`@mention` / Review 请求 / `unmergeable`）与已绑定 Issue/PR 的完整讨论线程（含行内代码评审），**即使对方没 `@` 你也能感知**；
-  - 1 张 Issue 裂变出多个同仓交付 MR/PR 时自动顺藤追踪；
+  - 委派的 GitLab Issue 裂变出多个同仓交付 MR 时自动跟进；GitHub 的普通评论、行内评论和 PR Review 各有独立游标，另按 head SHA 汇总 Checks；
   - 冷启动基线（首次绑定只记高水位，不回放历史洪水）；
   - 两段式游标（`pending -> delivered -> done`，未核销不吞事件）+ 同项目合批 + 单飞排队 + 最大补投上限；
   - 自动忽略自己账号发出的评论、同一 `head_sha` 不重复唤醒，防乒乓死循环。
@@ -18,9 +18,9 @@
 
 1. `forge/types.py`：`WorkRef`、`ItemSnapshot`、`NoteItem`、`InboxEntry`、`ForgeEvent`、`PeerStatus`、`ForgeSource`、`PeerPresence` 纯原语定义，零 I/O。
 2. `forge/sources.py`：`GitLabSource`、`GitHubSource` 与可选旁路 `AiOrgPresence`（只读、TTL 缓存、全容错降级）。
-3. `forge/store.py`：2 张极简 SQLite 表（`forge_watches`、`forge_events`）与元数据高水位表 `forge_meta`，无复杂业务状态机。
-4. `forge/sensor.py`：零 LLM 增量感知、自动扩圈、防乒乓过滤、旁路在忙抑制与静默 `hold` 补漏、同项目合批投递。
-5. `plugin.py`：Neko 1.2.0 插件入口，通过宿主事件总线发布 `forge.batch_ready`（可被 `neko-plugin-dev-projects` 等项目插件解耦订阅）并兼容宿主 `attention` 收件箱独立运行。
+3. `forge/store.py`：在原 `forge_collab.sqlite3` 上增量升级。`forge_watches` 保存对象、意图和游标，`forge_branch_watches` 保存待升级分支，`forge_events` 是投递队列，`forge_meta` 保存收件箱水位、归档标记与按会话记录的 `woke_intents`。
+4. `forge/sensor.py`：按意图过滤，直接通知强制刷新并在缺失对应评论时兜底。按归属合批，同一意图首次附完整准则，后续只附一行。
+5. `plugin.py`：Neko 1.4.0 插件入口，发布 `forge_collab.batch_ready`，接收 `dev_projects.delivery_settled`（`done` 核销、`failed` 重试、`archived` 停用目标及其分支订阅）。未路由的批次回退到宿主 `attention`。
 
 ## 旁路观察源（`PeerPresence`）定位
 
