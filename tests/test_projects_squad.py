@@ -7,7 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 from conftest import mock_outbound
@@ -148,6 +148,219 @@ def dispatch(api, room, *slots, revision=1):
     assert response.status_code == 200, response.text
     wait_until(lambda: not module("runtime")._workers)
     return api.get(room).json()["slots"]
+
+
+@pytest.fixture
+def domain_events(client, monkeypatch):
+    ctx = manager.host().get(ID).instance.ctx
+    emit = ctx.emit_domain_event
+    seen = []
+
+    def record(name, data):
+        seen.append((name, data))
+        return emit(name, data)
+
+    monkeypatch.setattr(ctx, "emit_domain_event", record)
+    return seen
+
+
+def forge_batch(client, target, message="follow up", keys=("b", "a")):
+    data = dict(target_id=target, message=message, event_keys=list(keys), count=len(keys))
+    instance = manager.host().get(ID).instance
+    client.portal.call(instance.on_forge_batch, "forge_collab.batch_ready", data)
+    return dict(
+        target_id=target,
+        request_id=str(uuid5(NAMESPACE_URL, f"forge:{target}:" + ",".join(sorted(keys)))),
+        event_keys=list(keys),
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", "project:"])
+def test_forge_project_settles_original_target_and_reacks_retry(
+    client, room, domain_events, prefix
+):
+    target = prefix + room.rsplit("/", 1)[1]
+    receipt = forge_batch(client, target)
+    wait_until(lambda: domain_events)
+    expected = ("dev_projects.delivery_settled", dict(**receipt, status="done"))
+    assert domain_events == [expected]
+    messages = client.get(room + "/messages").json()["messages"]
+    assert [m["status"] for m in messages] == ["done", "done"]
+    assert messages[0]["text"] == "follow up"
+    assert messages[0]["request_id"] == receipt["request_id"]
+    forge_batch(client, target)
+    assert domain_events == [expected, expected]
+    assert len(client.calls) == 1
+    assert not module("runtime")._external_batches
+
+
+def test_forge_thread_resumes_only_native_session_and_settles_after_turn(
+    client, codex_dirs, repo, domain_events
+):
+    _, home = codex_dirs
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads(id TEXT, archived INTEGER, cwd TEXT)")
+        db.execute("INSERT INTO threads VALUES('native',0,?)", (str(repo),))
+    executor = client.port.executor
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await asyncio.wait_for(release.wait(), 5)
+        return await executor(*args, **kwargs)
+
+    client.port.executor = delayed
+    receipt = forge_batch(client, "thread:native", "review " + SECRET)
+    wait_until(started.is_set)
+    forge_batch(client, "thread:native", "review " + SECRET)
+    queued = forge_batch(client, "thread:native", "second", ("next",))
+    assert not domain_events
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("UPDATE threads SET archived=1 WHERE id='native'")
+    client.portal.call(release.set)
+    wait_until(lambda: len(domain_events) == 2)
+    assert domain_events == [
+        ("dev_projects.delivery_settled", dict(**receipt, status="done")),
+        ("dev_projects.delivery_settled", dict(**queued, status="archived")),
+    ]
+    task, = client.calls
+    assert task["native_session_id"] == "native" and task["require_session"]
+    assert task["workdir"] == str(repo) and task["target_provider"] == "codex"
+    assert task["_followup_prompt"] == "review [已脱敏]"
+    assert SECRET not in str(task)
+    with module("host").database() as db:
+        for table in ("projects", "project_messages", "desktop_threads", "desktop_turns"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+
+
+def test_forge_thread_archived_deleted_and_unavailable_database(
+    client, codex_dirs, domain_events
+):
+    _, home = codex_dirs
+    path = home / "state_5.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE threads(id TEXT, archived INTEGER, cwd TEXT)")
+        db.execute("INSERT INTO threads VALUES('closed',1,NULL)")
+    for tid in ("closed", "deleted"):
+        receipt = forge_batch(client, "thread:" + tid)
+        wait_until(lambda: domain_events)
+        assert domain_events.pop() == (
+            "dev_projects.delivery_settled", dict(**receipt, status="archived")
+        )
+    path.rename(home / "unavailable")
+    receipt = forge_batch(client, "thread:unknown")
+    wait_until(lambda: domain_events)
+    assert domain_events == [
+        ("dev_projects.delivery_settled", dict(**receipt, status="failed"))
+    ]
+    assert not path.exists() and not client.calls
+
+
+def test_forge_native_error_is_terminal_without_leaking_details(
+    client, codex_dirs, repo, domain_events
+):
+    _, home = codex_dirs
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads(id TEXT, archived INTEGER, cwd TEXT)")
+        db.execute("INSERT INTO threads VALUES('native',0,?)", (str(repo),))
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError(SECRET)
+
+    client.port.executor = fail
+    receipt = forge_batch(client, "thread:native")
+    wait_until(lambda: domain_events)
+    assert domain_events == [
+        ("dev_projects.delivery_settled", dict(**receipt, status="failed"))
+    ]
+
+
+def test_watch_external_optional_intent_and_mcp_schema(client, room, domain_events):
+    pid = room.rsplit("/", 1)[1]
+    urls = ["https://github.com/org/repo/pull/17"]
+    intents = ["own_pr", "delegate", "dependency", "mention_only"]
+    for intent in [None, *intents]:
+        body = dict(urls=urls)
+        if intent:
+            body["intent"] = intent
+        assert client.post(room + "/watch-external", json=body).is_success
+        assert domain_events.pop() == (
+            "dev_projects.watch_requested", dict(target_id=pid, mode="explicit", **body)
+        )
+    for bad in ({"intent": "own_pr"}, {"urls": urls, "intent": "other"}):
+        assert client.post(room + "/watch-external", json=bad).status_code == 422
+    assert not domain_events
+    listing = subprocess.check_output(
+        ["node", str(REPO / "plugins" / ID / "mcp_bridge.mjs")],
+        text=True, input='{"id":1,"method":"tools/list"}\n', timeout=10,
+    )
+    tools = {t["name"]: t["inputSchema"] for t in json.loads(listing)["result"]["tools"]}
+    schema = tools["neko_projects.squad_watch_external"]
+    assert schema["required"] == ["project_id", "urls"]
+    assert schema["properties"]["intent"]["enum"] == intents
+    assert "intent" not in tools["neko_projects.squad_unwatch_external"]["properties"]
+
+
+def test_forge_dispatch_reports_only_independent_worktree(client, room, repo, domain_events):
+    git(repo, "remote", "add", "origin", "git@github.com:org/repo.git")
+    response = client.post(
+        room + "/slots",
+        json=dict(expected_revision=1, slots=[
+            dict(slot_id="dev", task="work", touches=["src/**"]),
+            dict(slot_id="review", task="review", workspace="shared", read_only=True),
+        ]),
+    )
+    assert response.is_success
+    slot = response.json()["slots"][0]
+    wait_until(lambda: not module("runtime")._workers)
+    pid = room.rsplit("/", 1)[1]
+    assert domain_events == [
+        ("dev_projects.branch_watch_requested", dict(
+            target_id="project:" + pid, forge="github", host="github.com",
+            repo="org/repo", branch=slot["branch"], intent="own_pr",
+        ))
+    ]
+    domain_events.clear()
+    key = "branch." + slot["branch"]
+    git(repo, "config", key + ".remote", "origin")
+    git(repo, "config", key + ".merge", "refs/heads/published/dev")
+    assert client.get(room).is_success
+    assert "published/dev" in [data["branch"] for _, data in domain_events]
+
+
+def test_forge_sync_reports_origin_upstream_and_rejects_trunk(
+    client, repo, codex_dirs, domain_events
+):
+    squads, home = codex_dirs
+    git(repo, "remote", "add", "origin", f"https://user:{SECRET}@gitlab.test/a/b/c.git")
+    path = squads / "desk/roles/dev"
+    git(repo, "worktree", "add", "-qb", "local/dev", str(path), "main")
+    git(path, "config", "branch.local/dev.remote", "origin")
+    git(path, "config", "branch.local/dev.merge", "refs/heads/remote/dev")
+    rollout(home, "anchor", native("user", "start"))
+    write_squad(squads, repo, "desk", "anchor", status="active", slots=[
+        dict(slotId="dev", branch="local/dev", worktreePath=str(path),
+             baseSha=git(path, "rev-parse", "HEAD"), rounds=[dict(stage="running")])
+    ])
+    assert sync_desktop(client) == ["desk"]
+    expected = dict(target_id="project:desk", forge="gitlab", host="gitlab.test",
+                    repo="a/b/c", intent="own_pr")
+    assert domain_events == [
+        ("dev_projects.branch_watch_requested", dict(**expected, branch=branch))
+        for branch in ("local/dev", "remote/dev")
+    ]
+    assert SECRET not in str(domain_events)
+    domain_events.clear()
+    git(path, "config", "branch.local/dev.merge", "refs/heads/release/1.0")
+    assert not sync_desktop(client)
+    assert all(data["branch"] == "local/dev" for _, data in domain_events)
+    workspace = module("git_workspace")
+    for branch in ("main", "master", "develop", "release/1.0", "HEAD", "Main"):
+        assert not workspace.feature_branch(branch)
+    assert workspace.forge_origin("ssh://git@gitlab.test:2222/a/b/c.git") == dict(
+        forge="gitlab", host="gitlab.test", repo="a/b/c"
+    )
+    assert workspace.forge_origin("file:///some/local/repo") is None
 
 
 def test_schema_and_snapshot_projections(client, room, monkeypatch):

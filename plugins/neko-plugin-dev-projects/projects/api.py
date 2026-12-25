@@ -146,13 +146,13 @@ async def watch_external(project_id: str, body: models.WatchExternal):
     await asyncio.to_thread(store.read, project_id)
     scheduled = host.ctx.emit_domain_event(
         "dev_projects.watch_requested",
-        {"target_id": project_id, "urls": list(body.urls), "mode": "explicit"},
+        {"target_id": project_id, "mode": "explicit", **body.model_dump(exclude_none=True)},
     )
     return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
 
 
 @router.post("/{project_id}/unwatch-external")
-async def unwatch_external(project_id: str, body: models.WatchExternal):
+async def unwatch_external(project_id: str, body: models.ExternalUrls):
     await asyncio.to_thread(store.read, project_id)
     scheduled = host.ctx.emit_domain_event(
         "dev_projects.unwatch_requested",

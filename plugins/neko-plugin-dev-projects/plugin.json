@@ -32,6 +32,7 @@
     "events:subscribe:forge_collab.batch_ready",
     "events:publish:dev_projects.delivery_settled",
     "events:publish:dev_projects.watch_requested",
+    "events:publish:dev_projects.branch_watch_requested",
     "events:publish:dev_projects.unwatch_requested"
   ],
   "hooks": [

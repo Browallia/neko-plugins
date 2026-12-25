@@ -43,9 +43,9 @@ route(
   "watch_external",
   "POST",
   room + "/watch-external",
-  { urls: array(text) },
+  { urls: array(text), intent: { enum: ["own_pr", "delegate", "dependency", "mention_only"] } },
   ["urls"],
-  "Bind external GitLab/GitHub Issue or MR/PR URLs to this project for automatic follow-up.",
+  "Bind GitLab/GitHub Issue or MR/PR URLs to this project. Omit intent to infer it from the author and object type.",
 );
 route(
   "unwatch_external",

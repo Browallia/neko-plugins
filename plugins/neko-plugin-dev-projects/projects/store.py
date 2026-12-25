@@ -375,6 +375,36 @@ def delete(pid):
     return {"ok": True, "deleted_id": pid}
 
 
+_reported_branches = set()
+
+
+def _publish_branch(pid, coordinates):
+    key = (pid, coordinates["host"], coordinates["repo"], coordinates["branch"])
+    if key not in _reported_branches and host.ctx.emit_domain_event(
+        "dev_projects.branch_watch_requested",
+        dict(target_id="project:" + pid, intent="own_pr", **coordinates),
+    ):
+        _reported_branches.add(key)
+
+
+def report_branches(project, slots, *, snapshot_checked=False):
+    if project["archived_at"]:
+        return
+    for slot in slots:
+        if slot["stage"] in CLOSED:
+            continue
+        try:
+            for coordinates in git.branch_watches(
+                project, slot, snapshot_checked=snapshot_checked
+            ):
+                # Sync and checkout run in worker threads; the SDK enqueues
+                # synchronously into an asyncio.Queue owned by the gateway.
+                host.loop.call_soon_threadsafe(_publish_branch, project["id"], coordinates)
+        except (HTTPException, OSError, ValueError):
+            # Missing origin / stale external checkout is not a sync failure.
+            continue
+
+
 def workspace_state(project, slot):
     if slot["workspace"] != "worktree":
         return {}
@@ -413,6 +443,12 @@ def refresh(pid, slot_id=None):
                 project["state"]["revision"] += 1
             save(db, project)
         publish(project, slot_id)
+    # A push can set a new upstream without changing any tracked file or HEAD.
+    checked = [
+        slot for slot, info in zip(slots, results, strict=True)
+        if info.get("_workspace_error") is False
+    ]
+    report_branches(project, checked, snapshot_checked=True)
     return detail(project)
 
 
