@@ -24,14 +24,9 @@ from backend.plugins import installer
 from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
-PLUGIN_IDS = {
-    APPLE,
-    BARK,
-    DEV_PROJECTS,
-    TUNNEL,
-    "neko-plugin-custom-providers",
-    "neko-plugin-forge-collab",
-}
+CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
+FORGE_COLLAB = "neko-plugin-forge-collab"
+PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, CUSTOM_PROVIDERS, FORGE_COLLAB}
 
 
 @pytest.mark.parametrize("plugin_id", sorted(PLUGIN_IDS))
@@ -244,7 +239,7 @@ def test_registry_rejects_duplicate_entries():
 
 
 @pytest.mark.parametrize("kind", ["local", "registry"])
-def test_host_installation_for_both_plugins(root, kind):
+def test_host_installation_for_settings_plugins(root, kind):
     async def scenario():
         host = await new_host(root)
         try:
@@ -252,6 +247,9 @@ def test_host_installation_for_both_plugins(root, kind):
                 item["id"] for item in await host.registry(str(REPO / "registry.json"))
             } == PLUGIN_IDS
             await enable(host, BARK, kind)
+            providers = await enable(host, CUSTOM_PROVIDERS, kind)
+            assert providers.get_status_panel()["summary"] == "已接入 0 个模型服务"
+            assert host.get(CUSTOM_PROVIDERS).origin["kind"] == kind
             tunnel = await enable(host, TUNNEL, kind)
             assert len(tunnel.get_status_panel()["checklist"]) == 6
             assert host.get(TUNNEL).origin["kind"] == kind

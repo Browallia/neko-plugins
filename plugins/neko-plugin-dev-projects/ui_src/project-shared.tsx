@@ -41,9 +41,28 @@ export function ProjectSheet({ title, close, children }: { title: string; close:
   </ModalDialog>;
 }
 
+const stages = new Map([
+  ["waiting", "等待开始"], ["running", "工作进行中"], ["coding", "编码阶段"],
+  ["planning", "规划阶段"], ["review", "审阅阶段"], ["quiescent", "本轮已结束"],
+  ["blocked", "遇到阻碍"], ["escalated", "需要协助"], ["planned", "已安排"], ["accepted", "已验收"],
+  ["integrated", "已合并"], ["superseded", "已被替换"], ["retired", "已退出"],
+]);
+const activities = new Map([
+  ["waiting", "等待中"], ["running", "忙碌"], ["active", "忙碌"],
+  ["quiescent", "空闲"], ["failed", "执行失败"],
+]);
+
+export function slotStageLabel(stage: string) {
+  return stages.get(stage) ?? "阶段未知";
+}
+
+export function slotActivityLabel(activity: string) {
+  return activities.get(activity) ?? "状态未知";
+}
+
 export function Pulse({ slot }: { slot: SlotPulse }) {
-  return <span className="pr-pulse" data-activity={slot.activity} title={slot.stage + " · " + slot.activity}>
-    <span aria-hidden />@{slot.handle}<span className="pr-sr"> {slot.activity}</span>
+  return <span className="pr-pulse" data-activity={slot.activity} title={`${slotStageLabel(slot.stage)} · ${slotActivityLabel(slot.activity)}`}>
+    <span aria-hidden />@{slot.handle}<span className="pr-sr"> {slotActivityLabel(slot.activity)}</span>
   </span>;
 }
 

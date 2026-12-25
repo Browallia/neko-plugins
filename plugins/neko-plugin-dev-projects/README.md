@@ -32,8 +32,8 @@ test -x "$CODEX_CLI_PATH" || chmod u+x "$CODEX_CLI_PATH"
 ## 诊断和同步
 
 - **检测桌面端**读取 `/Applications/ChatGPT.app/Contents/Info.plist` 的版本。可在设置修改应用路径。
-- **检测 Copilot 桥**（默认关闭）只读本地模型目录（默认 `~/.codex-copilot/models.json`），并请求回环桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。检测不注册模型，也不会创建、覆盖或清理宿主的全局模型文件。需要路由到 Copilot 时，由宿主管理员按下节配置。
-- **同步 Codex Squad**默认读取 `~/.codex/squads-v2`，插件设置 `codex_squads_dir` 优先于环境变量 `NEKO_CODEX_SQUADS_DIR`。同步时沿用项目删除标记和活跃项目筛选。项目及消息由插件私有 SQLite 管理。桌面 `state.json` 与 `STATE.md` 只读；Neko 中的拍板、验收与归档不回写桌面。同步时按桌面源版本和本地版本合并，较新的桌面快照可以更新本地项目状态。
+- **检查 Copilot 连接**（默认关闭）只读本地模型目录（默认 `~/.codex-copilot/models.json`），并请求回环桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。检测不注册模型，也不会创建、覆盖或清理宿主的全局模型文件。需要路由到 Copilot 时，由宿主管理员按下节配置。
+- **同步桌面小队**默认读取 `~/.codex/squads-v2`，插件设置 `codex_squads_dir` 优先于环境变量 `NEKO_CODEX_SQUADS_DIR`。同步时沿用项目删除标记和活跃项目筛选。项目及消息由插件私有 SQLite 管理。桌面 `state.json` 与 `STATE.md` 只读；Neko 中的拍板、验收与归档不回写桌面。同步时按桌面源版本和本地版本合并，较新的桌面快照可以更新本地项目状态。
 
 ## 手动配置
 

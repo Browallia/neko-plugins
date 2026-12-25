@@ -12,6 +12,6 @@ Cloudflare Named 与 Quick 要求宿主报告强 `AGENT_TOKEN`。Tailscale Serve
 
 将 `cloudflared` 或 `tailscale` 放进 **Neko 服务进程** 的 PATH。在 macOS 可以通过 Homebrew 安装；Linux 可使用 [Cloudflare 软件包](https://pkg.cloudflare.com/) 和 [Tailscale 安装指南](https://tailscale.com/download/linux)。Tailscale 使用前台 Serve 会话，关闭时由 tailscaled 清理并复核会话；有 Serve 或 Funnel 占用目标端口时，应选择另一个端口。Named 模式的路由由 Cloudflare 后台管理，启动后用插件自检确认公网主机名确实指向 Neko。
 
-「一键健康自检」检查 CLI、宿主鉴权强度、本机 Web App Manifest、远程 HTTPS 和 Manifest、匿名访问是否得到 401，以及可观察到的 SSE 响应头。若 Cloudflare Access 返回登录跳转，请检查 PWA 和快捷指令所访问的路径及访问策略。SSE 首帧需要登录后的浏览器验证。可在同一远程地址的已登录浏览器中打开开发者工具 Network，观察 `/api/events` 返回 `text/event-stream` 并及时收到 `sync` 事件。插件的诊断请求始终匿名，遇到 401 会提示需要浏览器验证。
+「检查远程连接」检查 CLI、宿主鉴权强度、本机 Web App Manifest、远程 HTTPS 和 Manifest、匿名访问是否得到 401，以及可观察到的 SSE 响应头。若 Cloudflare Access 返回登录跳转，请检查 PWA 和快捷指令所访问的路径及访问策略。SSE 首帧需要登录后的浏览器验证。可在同一远程地址的已登录浏览器中打开开发者工具 Network，观察 `/api/events` 返回 `text/event-stream` 并及时收到 `sync` 事件。插件的诊断请求始终匿名，遇到 401 会提示需要浏览器验证。
 
-连接在线后，插件面板显示可复制的 HTTPS 地址和本地渲染的二维码。扫码后在 Neko 锁屏输入令牌。添加到 iPhone 主屏幕后，独立 PWA 可能要求重新输入令牌。
+连接在线后，插件面板显示可复制的 HTTPS 地址和本地渲染的二维码。扫码后输入 Neko 的访问口令。添加到 iPhone 主屏幕后，首次从图标打开时需再输入一次。

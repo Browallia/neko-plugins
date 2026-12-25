@@ -103,7 +103,7 @@ def test_project_digest_facts_and_attention_dedup(root, monkeypatch):
                     assert datetime.fromisoformat(fact.as_of).tzinfo is not None
                 assert "3 个未归档项目" in result.facts[1].text
                 assert "1 个项目有待拍板门禁" in result.facts[0].text
-                assert "3 项验收" in result.facts[2].text
+                assert "3 项待验收" in result.facts[2].text
                 if scope != "dreaming":
                     assert result.deep_link == "#projects/blocked-gate"
                     assert result.dedup_keys == ("*",)

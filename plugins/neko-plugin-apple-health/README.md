@@ -28,10 +28,10 @@
 
 ### 高级版（直连推送 / Webhook）
 
-1. 选中「高级版（直连推送）」，填写「HTTPS 公网源地址」（如 Neko Tunnel 根地址）并点击「生成同步令牌」。
-2. 将新令牌保存到插件的「同步令牌」字段并保存配置，顶部状态卡会展示完整的「HTTPS 同步地址」及二维码（仅含地址，不含令牌）。
-3. 设置记录使用的 IANA 时区，例如 `Asia/Shanghai`。接收端将带偏移的时间戳转换至该时区后归日。请求顶层也可提供 `timezone`。
-4. 手机端向以下路径发起 POST，请求头为 `Content-Type: application/json`，凭证用 `Authorization: Bearer <同步令牌>` 或 `X-Plugin-Token: <同步令牌>`：
+1. 选中「高级版（直连推送）」，填写「远程访问地址」（如远程连接插件提供的访问地址）并点击「生成同步口令」。
+2. 将新令牌保存到插件的「同步口令」字段并保存配置，顶部状态卡会展示完整的「HTTPS 同步地址」及二维码（仅含地址，不含令牌）。
+3. 填写「所在时区」，例如 `Asia/Shanghai`。接收端将带偏移的时间戳转换至该时区后归日。请求顶层也可提供 `timezone`。
+4. 手机端向以下路径发起 POST，请求头为 `Content-Type: application/json`，凭证用 `Authorization: Bearer <同步口令>` 或 `X-Plugin-Token: <同步口令>`：
 
    ```text
    /api/plugins/neko-plugin-apple-health/webhooks/ingest
@@ -75,7 +75,7 @@
 
 ## 与 Tunnel 一起使用
 
-启用 `neko-plugin-tunnel` 后，将其固定 HTTPS 源地址填入本插件的「HTTPS 公网源地址」。Cloudflare Named Tunnel 若启用了 Access，可为本插件 Webhook 路径单独配置放行并继续使用插件令牌鉴权；Tailscale Serve 需要手机加入同一 tailnet；Quick Tunnel 临时域名变更后需更新手机端 URL。
+启用 `neko-plugin-tunnel` 后，将其固定 HTTPS 源地址填入本插件的「远程访问地址」。Cloudflare Named Tunnel 若启用了 Access，可为本插件 Webhook 路径单独配置放行并继续使用插件令牌鉴权；Tailscale Serve 需要手机加入同一 tailnet；Quick Tunnel 临时域名变更后需更新手机端 URL。
 
 ## 历史导入与健身目标
 
@@ -89,7 +89,7 @@
 在已安装并启用插件的本机实例上运行（使用一次性测试令牌和模拟数据）：
 
 ```bash
-read -rs -p '同步令牌 ' health_token
+read -rs -p '同步口令 ' health_token
 curl -fsS 'http://127.0.0.1:8000/api/plugins/neko-plugin-apple-health/webhooks/ingest?format=simple' \
   -H "Authorization: Bearer ${health_token}" \
   -H 'Content-Type: application/json' \

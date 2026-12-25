@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "id": "neko-plugin-custom-providers",
-  "name": "自定义模型与代理（Custom Providers）",
-  "version": "0.2.0",
-  "description": "支持 OpenAI / Anthropic 中转站、本地模型网关及独立 Codex Profile 的通用执行器插件。",
+  "name": "接入自定义 AI 模型",
+  "version": "0.2.1",
+  "description": "将 OpenAI 或 Anthropic 兼容服务、本机运行的模型或独立 Codex 配置，添加到 Neko 的模型选择器。",
   "author": {
     "name": "Neko contributors"
   },
@@ -41,7 +41,7 @@
   "views": [
     {
       "id": "providers_overview",
-      "title": "自定义执行器",
+      "title": "已接入的模型服务",
       "mode": "declarative"
     }
   ],
@@ -55,7 +55,7 @@
       "actions": [
         {
           "id": "import_from_config",
-          "label": "导入草稿"
+          "label": "应用模型配置"
         },
         {
           "id": "refresh_all_models",
@@ -166,34 +166,28 @@
       },
       "allow_loopback_http": {
         "type": "boolean",
-        "title": "允许本机回环地址使用 HTTP",
-        "description": "非回环地址始终要求使用 HTTPS。",
+        "title": "允许本机地址使用未加密连接（HTTP）",
+        "description": "仅对这台电脑上的服务有效，例如 localhost；其他地址仍须使用 HTTPS。",
         "default": true,
         "x-tier": "advanced"
       },
       "quick_edit_json": {
         "type": "string",
-        "title": "多实例 JSON 草稿（不要填写凭证值）",
+        "title": "批量配置文件（JSON，高级）",
         "maxLength": 65536,
         "x-widget": "textarea",
-        "x-tier": "advanced"
-      },
-      "credential_name": {
-        "type": "string",
-        "title": "凭证引用名称"
-      },
-      "credential_value": {
-        "type": "string",
-        "title": "凭证（导入后可清空）",
-        "x-secret": true
+        "x-tier": "advanced",
+        "description": "填写完整的服务列表，不要在这里写密钥。应用后会替换现有列表；只添加一个模型时请留空。"
       },
       "wizard_id": {
         "type": "string",
-        "title": "快速添加：执行器 ID"
+        "title": "服务简称",
+        "description": "取一个不重复的简称，用 2–40 个小写字母、数字、连字符或下划线，以小写字母开头。同名会更新原配置。",
+        "x-placeholder": "例如 my-gateway"
       },
       "wizard_protocol": {
         "type": "string",
-        "title": "接口协议",
+        "title": "接口类型",
         "default": "openai-chat",
         "enum": [
           "openai-chat",
@@ -202,20 +196,39 @@
           "codex-cli-profile"
         ],
         "x-enum-labels": {
-          "openai-chat": "OpenAI 聊天补全接口",
-          "openai-responses": "OpenAI 响应接口",
-          "anthropic-messages": "Anthropic 消息接口",
-          "codex-cli-profile": "独立 Codex CLI 配置"
-        }
+          "openai-chat": "OpenAI 兼容（聊天接口）",
+          "openai-responses": "OpenAI 兼容（响应接口）",
+          "anthropic-messages": "Anthropic 兼容（消息接口）",
+          "codex-cli-profile": "独立 Codex 配置"
+        },
+        "description": "按服务商提供的接口选择，不按模型品牌选。不确定时请查服务商的接入说明。",
+        "x-placeholder": "例如 OpenAI 兼容（聊天接口）"
       },
       "wizard_url": {
         "type": "string",
         "title": "服务地址",
-        "x-widget": "url"
+        "x-widget": "url",
+        "description": "填服务商给出的基础地址；若以 /v1 结尾请保留，不用再加 /chat/completions 等请求路径。",
+        "x-placeholder": "https://api.example.com/v1"
       },
       "wizard_model": {
         "type": "string",
-        "title": "模型 ID"
+        "title": "模型名称（服务商提供）",
+        "description": "照抄服务商列出的模型标识。填完先「保存配置」，再点「应用模型配置」，才会出现在模型选择器里。",
+        "x-placeholder": "例如 gpt-4o-mini"
+      },
+      "credential_name": {
+        "type": "string",
+        "title": "密钥备注名（可选）",
+        "description": "为密钥取一个便于辨认的名字，不是密钥本身；服务不要求密钥时留空。",
+        "x-placeholder": "例如 provider_my-gateway_api_key"
+      },
+      "credential_value": {
+        "type": "string",
+        "title": "服务密钥（可选）",
+        "x-secret": true,
+        "description": "粘贴服务商提供的 API Key。应用模型配置后可清空此输入框；服务不要求密钥时留空。",
+        "x-placeholder": "粘贴服务商提供的 API Key"
       }
     }
   }

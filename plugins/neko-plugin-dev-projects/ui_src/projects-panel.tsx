@@ -442,7 +442,7 @@ function ProjectCard({ item, client, open, refresh, refreshing, checked, toggle,
         {title}
       </label>}
     {!isLightSession && <div className="pr-progress">
-      <progress value={verified} max={total || 1} aria-label="验收进度" />Criteria {verified}/{total}
+      <progress value={verified} max={total || 1} aria-label="验收进度" />验收 {verified}/{total}
     </div>}
     <div className="pr-actions pr-card-actions">
       <div className="pr-pulses">

@@ -50,9 +50,9 @@ async def phase(plugin, expected):
 @pytest.mark.parametrize(
     ("token", "settings", "error"),
     [
-        ("", NAMED, "AGENT_TOKEN"),
-        ("", QUICK, "AGENT_TOKEN"),
-        ("", TAIL, "AGENT_TOKEN"),
+        ("", NAMED, "Neko 访问口令"),
+        ("", QUICK, "Neko 访问口令"),
+        ("", TAIL, "Neko 访问口令"),
         ("123456", NAMED, "足够强"),
         ("123456", QUICK, "足够强"),
         (STRONG, {"mode": "cloudflare_quick"}, "确认"),
@@ -168,7 +168,7 @@ def test_missing_cli_keeps_status_panel_available_after_reload(
             assert not package.broken
             package.instance.validate_config(package.instance.ctx.config)
             result = await host.action(TUNNEL, "check_environment")
-            expected = "自定义路径" if override else "宿主 PATH 中未找到 CLI"
+            expected = "自定义路径" if override else "系统默认路径中找不到连接程序"
             assert not result["ok"] and expected in result["error"]
             panel = host.public(package)["status_panel"]
             env = next(item for item in panel["checklist"] if item["id"] == "env")
@@ -410,7 +410,7 @@ def test_health_checks_without_credentials(
                     item for item in result["data"]["checks"] if item["id"] == "sse"
                 )
                 assert (
-                    "鉴权门禁与路径透传正常，登录态完整首帧流可在浏览器端验证"
+                    "本机和远程均能拦截未登录访问。请登录后试发一条消息，确认回复是否逐字显示。"
                     in item["detail"]
                 )
             assert {request.url.scheme for request in requests} == {"http", "https"}

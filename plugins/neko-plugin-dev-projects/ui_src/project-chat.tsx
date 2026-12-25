@@ -423,7 +423,7 @@ export function ProjectChat({ client, id, subscribeEvents, archived, hasDesktopA
         <button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X aria-hidden /></button>
       </div>}
       <form className="pr-compose" onSubmit={e => { e.preventDefault(); submit(); }}>
-        <button type="button" disabled={archived === undefined} onClick={showSquad} aria-label="打开 Squad 抽屉"><SlidersHorizontal aria-hidden /></button>
+        <button type="button" disabled={archived === undefined} onClick={showSquad} aria-label="打开小队详情"><SlidersHorizontal aria-hidden /></button>
         <textarea ref={input} value={draft} rows={1} disabled={readOnly} aria-label="主聊消息"
           placeholder={archived === undefined ? "正在读取项目…" : readOnly ? "已归档，恢复后可继续" : "发消息给主会话…"}
           onChange={e => edit(e.target.value)}

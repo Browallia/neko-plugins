@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-dev-projects",
   "name": "研发项目与桌面伴侣",
-  "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
+  "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",
   "version": "1.2.2",
   "author": {
     "name": "Neko PA contributors"
@@ -68,8 +68,8 @@
       },
       "copilot_base_url": {
         "type": "string",
-        "title": "Copilot 桥地址",
-        "description": "仅允许本机回环 HTTP(S) 地址，不跟随重定向。",
+        "title": "Copilot 本机连接地址",
+        "description": "只能填写这台电脑的地址（例如 localhost）；不会自动跳转到别的地址。",
         "default": "http://127.0.0.1:22690",
         "x-tier": "advanced",
         "x-visible-when": {
@@ -103,10 +103,10 @@
       },
       "copilot_bridge_enabled": {
         "type": "boolean",
-        "title": "启用 Copilot 桥诊断",
+        "title": "启用 Copilot 连接检查",
         "default": false,
         "x-tier": "primary",
-        "description": "仅检查本机桥和模型目录，不修改宿主模型路由。"
+        "description": "仅检查本机 Copilot 连接和模型列表，不会更改 Neko 使用的模型。"
       }
     }
   },
@@ -138,7 +138,7 @@
         },
         {
           "id": "sync_copilot_bridge",
-          "label": "检测 Copilot 桥",
+          "label": "检查 Copilot 连接",
           "tier": "secondary",
           "x-visible-when": {
             "copilot_bridge_enabled": [
@@ -148,7 +148,7 @@
         },
         {
           "id": "sync_codex_squads",
-          "label": "同步 Codex Squad",
+          "label": "同步桌面小队",
           "tier": "primary"
         }
       ]
