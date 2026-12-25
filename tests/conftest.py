@@ -20,6 +20,7 @@ from backend.plugins.manager import PluginManager  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 APPLE = "neko-plugin-apple-health"
 BARK = "neko-plugin-bark"
+CUSTOM_THEME = "neko-plugin-custom-theme"
 DEV_PROJECTS = "neko-plugin-dev-projects"
 TUNNEL = "neko-plugin-tunnel"
 STRONG = "Sk9+aV8k1p%3TMvM_!e2jdKpD3XvL5"

@@ -11,6 +11,7 @@ import pytest
 from conftest import (
     APPLE,
     BARK,
+    CUSTOM_THEME,
     DEV_PROJECTS,
     REPO,
     TUNNEL,
@@ -25,10 +26,18 @@ from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
-PLUGIN_IDS = {APPLE, BARK, DEV_PROJECTS, TUNNEL, CUSTOM_PROVIDERS}
+CONTRACT_VERSIONS = {
+    APPLE: ("2.0", "1.4.0"),
+    BARK: ("1.0", "1.3.0"),
+    DEV_PROJECTS: ("2.0", "1.4.0"),
+    TUNNEL: ("1.0", "1.3.0"),
+    CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
+    CUSTOM_THEME: ("2.0", "1.5.0"),
+}
+PLUGIN_IDS = set(CONTRACT_VERSIONS)
 
 
-@pytest.mark.parametrize("plugin_id", sorted(PLUGIN_IDS))
+@pytest.mark.parametrize("plugin_id", sorted(PLUGIN_IDS - {CUSTOM_THEME}))
 def test_official_config_declares_chinese_labels(plugin_id):
     manifest = load_manifest(REPO / "plugins" / plugin_id)
     for name, field in manifest["config_schema"]["properties"].items():
@@ -94,9 +103,10 @@ def test_registry_integrity_and_reproducibility(source_registry):
     for key, item in entries.items():
         package = REPO / "plugins" / key
         manifest = load_manifest(package)
-        pilot = key in {APPLE, DEV_PROJECTS}
-        assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
-        assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
+        schema, minimum = CONTRACT_VERSIONS[key]
+        assert manifest["schema_version"] == schema
+        assert manifest["min_pa_version"] == item["min_pa_version"] == minimum
+        assert manifest["runtime"]["type"] == item["runtime_type"]
         data = (source_registry.parent / item["download_url"]).read_bytes()
         assert builder.build_archive(package) == data
         assert manifest["version"] == item["latest_version"]
@@ -214,9 +224,10 @@ def test_published_registry_references_valid_archives(source_registry):
         assert hashlib.sha256(data).hexdigest() == item["sha256"]
         _, files = installer.pick_package(installer.archive_files(data), key)
         manifest = json.loads(files["plugin.json"])
-        pilot = key in {APPLE, DEV_PROJECTS}
-        assert manifest["schema_version"] == ("2.0" if pilot else "1.0")
-        assert manifest["min_pa_version"] == item["min_pa_version"] == ("1.4.0" if pilot else "1.3.0")
+        schema, minimum = CONTRACT_VERSIONS[key]
+        assert manifest["schema_version"] == schema
+        assert manifest["min_pa_version"] == item["min_pa_version"] == minimum
+        assert manifest["runtime"]["type"] == item["runtime_type"]
         assert manifest["version"] == item["latest_version"]
 
 

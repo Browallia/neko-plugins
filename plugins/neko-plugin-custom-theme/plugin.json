@@ -1,0 +1,25 @@
+{
+  "schema_version": "2.0",
+  "id": "neko-plugin-custom-theme",
+  "name": "自定义主题",
+  "version": "1.0.0",
+  "description": "一块干净的外观底板。启用后可自由定制配色、字体、圆角、头像插画、思考提示语与界面质感，不绑定固定皮肤。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Browallia/neko-plugins",
+  "min_pa_version": "1.5.0",
+  "runtime": { "type": "static_theme" },
+  "capabilities": ["theme"],
+  "permissions": [],
+  "theme": {
+    "palettes": [
+      {
+        "id": "custom-theme",
+        "name": "自定义主题",
+        "extends": "tide"
+      }
+    ]
+  }
+}

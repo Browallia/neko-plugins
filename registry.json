@@ -38,6 +38,18 @@
       "sha256": "b310f536d4fbb3441be5f6c22df603ec572579ae4f755d02bfc06fac6c19069d"
     },
     {
+      "id": "neko-plugin-custom-theme",
+      "name": "自定义主题",
+      "description": "一块干净的外观底板。启用后可自由定制配色、字体、圆角、头像插画、思考提示语与界面质感，不绑定固定皮肤。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "1.0.0",
+      "min_pa_version": "1.5.0",
+      "runtime_type": "static_theme",
+      "download_url": "dist/neko-plugin-custom-theme-1.0.0.tar.gz",
+      "sha256": "349b5da0cd9bb33ae6762fb4fcc7d46b610904d1421ea69d51c2aeb4f26717b0"
+    },
+    {
       "id": "neko-plugin-dev-projects",
       "name": "研发项目与桌面伴侣",
       "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",

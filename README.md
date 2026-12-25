@@ -21,10 +21,11 @@
 
 ## 官方插件一览
 
-以下 5 个官方插件均采用 MIT 开源协议，可在 Neko 插件中心一键安装与升级：
+以下 6 个官方插件均采用 MIT 开源协议，可在 Neko 插件中心一键安装与升级：
 
 | 插件 | 版本 | 最低宿主 | 它是干嘛的 |
 | --- | --- | --- | --- |
+| [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
 | [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `1.2.1` | `1.4.0` | 多项目进度战情室，同步 Codex 桌面端任务、汇总跨端决策卡，并把进展写入每日简报 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
@@ -51,7 +52,7 @@
 
 ### 5 条核心开发约定
 
-1. **只走官方 SDK**：入口继承 `neko_plugin_sdk.PluginBase`，所有出站请求走 `ctx.http`，禁止导入 `backend.*` 或裸用 `requests` / `httpx`。
+1. **只走官方 SDK**：Python 插件入口继承 `neko_plugin_sdk.PluginBase`，所有出站请求走 `ctx.http`，禁止导入 `backend.*` 或裸用 `requests` / `httpx`。纯外观主题使用 `static_theme`，不带代码入口或权限。
 2. **最小权限声明**：在 `plugin.json` 如实申报能力与网络范围，所有对话工具统一设为二级按需发现（`"exposure": "secondary"`）。
 3. **摘要快读不阻塞**：日报/周报与 Dreaming 回调只读本地缓存（≤ 3–4 秒），严禁在回调里现拉慢速外网接口。
 4. **工作台默认进沙箱**：独立页面默认使用 `sandbox_iframe` 隔离，通过 `HostBridge v1` 与宿主通信，源码放 `ui_src/`、编译产物放 `ui/`。
