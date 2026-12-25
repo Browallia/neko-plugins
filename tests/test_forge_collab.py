@@ -393,32 +393,17 @@ async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(root, tmp_path
 
 
 @pytest.mark.anyio
-async def test_v2_config_legacy_secrets_api_and_domain_hooks(root):
+async def test_multi_forge_config_secrets_api_and_domain_hooks(root):
     manifest = json.loads((PLUGIN_ROOT / "plugin.json").read_text())
     props = manifest["config_schema"]["properties"]
     assert props["ignored_bots"]["default"] == DEFAULT_BOTS
-    for prefix in ("gitlab_", "github_", ""):
+    for prefix in ("gitlab_", "github_"):
         assert props[prefix + "access_token"]["x-secret"] is True
+    assert not {"forge_type", "base_url", "access_token", "username"} & set(props)
     host = await new_host(root)
     try:
         plugin = await enable(host, FORGE)
-        for kind, url, web_host in (
-            ("gitlab", "https://gl.example.com", "gl.example.com"),
-            ("github", "https://api.github.com", "github.com"),
-        ):
-            await host.configure(
-                FORGE,
-                {
-                    "forge_type": kind,
-                    "base_url": url,
-                    "access_token": "legacy-read-token",
-                    "username": "old",
-                },
-                [],
-            )
-            assert list(plugin.sources) == [(kind, web_host)]
-            assert plugin.sensor.source._token == "legacy-read-token"
-            assert plugin.sensor.self_username == "old"
+        assert plugin.sources == {}
         await host.configure(
             FORGE,
             {

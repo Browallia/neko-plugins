@@ -161,50 +161,6 @@
         "x-tier": "advanced",
         "x-group": "感知策略"
       },
-      "forge_type": {
-        "type": "string",
-        "title": "旧版平台（仅在新分组均未启用时读取）",
-        "default": "gitlab",
-        "enum": [
-          "gitlab",
-          "github"
-        ],
-        "x-widget": "segmented",
-        "x-enum-labels": {
-          "gitlab": "GitLab 平台",
-          "github": "GitHub 平台"
-        },
-        "x-tier": "advanced",
-        "x-collapsed": true,
-        "x-group": "旧版单源兼容"
-      },
-      "base_url": {
-        "type": "string",
-        "title": "平台地址",
-        "description": "GitLab 填实例根地址（如 https://gitlab.com 或自建域名），GitHub 默认 https://api.github.com。",
-        "maxLength": 256,
-        "x-widget": "url",
-        "x-tier": "advanced",
-        "x-group": "旧版单源兼容"
-      },
-      "access_token": {
-        "type": "string",
-        "title": "只读访问令牌",
-        "description": "仅需只读权限（GitLab read_api / GitHub notifications + repo read）。凭证以 0600 独立加密保存。",
-        "x-secret": true,
-        "maxLength": 512,
-        "x-tier": "advanced",
-        "x-group": "旧版单源兼容"
-      },
-      "username": {
-        "type": "string",
-        "title": "我的平台用户名",
-        "description": "用于忽略自己发出的评论、防止乒乓循环。留空时首次同步自动探测。",
-        "default": "",
-        "maxLength": 128,
-        "x-tier": "advanced",
-        "x-group": "旧版单源兼容"
-      },
       "poll_enabled": {
         "type": "boolean",
         "title": "启用后台增量感知",

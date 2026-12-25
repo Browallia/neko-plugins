@@ -89,12 +89,12 @@ class ForgeCollabPlugin(PluginBase):
     def __init__(self, ctx):
         super().__init__(ctx)
         self._card_events = {}
+        self.sources: dict[SourceKey, ForgeSource] = {}
 
     def _invalidate_digest(self) -> None:
         invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
         if callable(invalidate):
             invalidate()
-        self.sources: dict[SourceKey, ForgeSource] = {}
 
     def _secret(self, name: str) -> str:
         if self.ctx.secret_vault and self.ctx.secret_vault.has(name):
@@ -106,13 +106,10 @@ class ForgeCollabPlugin(PluginBase):
         cfg = self.ctx.config
         defaults = {"gitlab": "https://gitlab.com", "github": "https://api.github.com"}
         enabled = [kind for kind in defaults if cfg.get(f"{kind}_enabled")]
-        legacy = not enabled and bool(self._secret("access_token"))
-        if legacy:
-            enabled = [str(cfg.get("forge_type") or "gitlab")]
         self.sources = {}
         usernames = {}
         for kind in enabled:
-            prefix = "" if legacy else f"{kind}_"
+            prefix = f"{kind}_"
             base_url = str(cfg.get(prefix + "base_url") or defaults[kind])
             token = self._secret(prefix + "access_token")
             try:
