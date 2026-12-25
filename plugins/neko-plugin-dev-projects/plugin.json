@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目与桌面伴侣",
   "description": "项目战情室、协作槽位、Codex 桌面同步与 Copilot 桥诊断。",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": {
     "name": "Neko PA contributors"
   },
