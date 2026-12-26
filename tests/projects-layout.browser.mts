@@ -1,0 +1,107 @@
+// PA_HOST=<Neko checkout> [PLAYWRIGHT_CHANNEL=chrome] node --test tests/projects-layout.browser.mts
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import { build } from "esbuild";
+import { PROJECT_PLUGIN_ID, type Project } from "../plugins/neko-plugin-dev-projects/ui_src/projects-client.ts";
+
+if (!process.env.PA_HOST) throw new Error("Set PA_HOST to the Neko host checkout");
+const frontend = path.resolve(process.env.PA_HOST, "frontend");
+const { chromium } = createRequire(path.join(frontend, "package.json"))("playwright");
+
+test("packaged workbench in the host shell: light desktop, dark phone and narrow split view", async t => {
+  const { outputFiles } = await build({
+    bundle: true, write: false, outdir: "memory", jsx: "automatic",
+    external: ["*.webp", "*.png", "*.svg"], define: { "process.env.NODE_ENV": '"production"' },
+    stdin: {
+      resolveDir: path.join(frontend, "src"), loader: "tsx",
+      contents: `
+        import "./styles/style.css";
+        import "./components/plugins.css";
+        import { useState } from "react";
+        import { createRoot } from "react-dom/client";
+        import { PluginWorkbench } from "./plugin-views/registry";
+        const id = "${PROJECT_PLUGIN_ID}";
+        const props = {
+          slot: { id: "projects", label: "项目", plugin_id: id, route_hash: "#projects",
+            entry: "ui/workbench.js", style: "ui/workbench.css", isolation: "trusted_esm" },
+          plugin: { enabled: true, status: "active", manifest: { id, name: "项目", capabilities: ["api"] } },
+          authSignal: new AbortController().signal, subscribeEvents: () => () => {}, revision: 1,
+          api: (path, init) => fetch("/api/" + path, init)
+        };
+        function App() {
+          const [hash, writeHash] = useState("#projects");
+          return <div className="shell"><div className="workspace"><header>项目</header>
+            <main className="workbench-main"><PluginWorkbench {...props} hash={hash} actions={{ writeHash }} /></main>
+          </div></div>;
+        }
+        createRoot(document.getElementById("root")).render(<App />);
+      `,
+    },
+  });
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  page.setDefaultTimeout(5000);
+  const errors: string[] = [];
+  page.on("pageerror", (error: Error) => errors.push(error.message));
+  const project: Project = {
+    id: "alpha", title: "核对发布说明", goal: "核对发布说明中的所有链接", revision: 1, status: "waiting",
+    summary: "已检查文档", blocker: "需要确认上线时间", next_step: "发布前复核", updated_at: "2026-09-01T10:00:00Z",
+    tasks: [{ id: 5, title: "记录结果", status: "done" }], document: "## 范围\n" + "a".repeat(500),
+    tracks: [{ title: "网站", note: "核对链接", task_ids: [5], refs: ["https://example.org/" + "x".repeat(300)] }],
+    criteria: [{ text: "核对结果", evidence: "#5 链接有效", verified: true }],
+  };
+  const prefix = `/api/plugins/${PROJECT_PLUGIN_ID}/`;
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "http://localhost" || route.request().method() !== "GET") return route.abort();
+    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: '<!doctype html><div id="root"></div>' });
+    for (const ext of ["css", "js"]) {
+      if (url.pathname === prefix + "ui/ui/workbench." + ext) {
+        return route.fulfill({ path: `plugins/${PROJECT_PLUGIN_ID}/ui/workbench.${ext}` });
+      }
+    }
+    if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project] } });
+    if (url.pathname === prefix + "api/projects/alpha") return route.fulfill({ json: project });
+    if (url.pathname === prefix + "api/projects/alpha/messages") return route.fulfill({ json: { items: [
+      { id: 1, role: "assistant", text: "请提供发布时间。", created_at: project.updated_at, status: "done" },
+    ] } });
+    return route.abort();
+  });
+  await page.goto("http://localhost/");
+  await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css"))!.text });
+  await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js"))!.text });
+  await page.getByText(project.title, { exact: true }).click();
+  await page.getByText("请提供发布时间。").waitFor();
+  const overflow = () => page.evaluate(() => [...document.querySelectorAll(
+    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
+  )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
+  const background = () => page.locator(".pr-root").evaluate(node => getComputedStyle(node).backgroundColor);
+  const light = await background();
+  assert.deepEqual(await overflow(), []);
+  assert.ok(await page.locator(".pr-work").isVisible());
+  assert.ok(await page.locator(".pr-chat").isVisible());
+  await page.evaluate(() => { document.documentElement.dataset.resolvedTheme = "dark"; });
+  await page.setViewportSize({ width: 320, height: 620 });
+  assert.notEqual(await background(), light);
+  assert.ok(await page.locator(".pr-chat").isHidden());
+  assert.deepEqual(await overflow(), []);
+  await page.getByRole("button", { name: "项目会话" }).click();
+  await page.getByLabel("项目消息").fill("明天下午");
+  assert.deepEqual(await overflow(), []);
+  await page.getByRole("button", { name: "项目进展" }).click();
+  assert.ok(await page.locator(".pr-chat").isHidden());
+  await page.setViewportSize({ width: 1280, height: 700 });
+  await page.locator(".workspace").evaluate(node => { node.style.cssText = "flex:none;width:540px"; });
+  await page.getByRole("button", { name: "项目会话" }).click();
+  assert.equal(await page.getByLabel("项目消息").inputValue(), "明天下午");
+  await page.setViewportSize({ width: 360, height: 680 });
+  await page.locator(".workspace").evaluate(node => node.removeAttribute("style"));
+  await page.getByRole("button", { name: "返回项目列表" }).click();
+  await page.getByRole("button", { name: "新建项目" }).click();
+  await page.getByLabel("项目目标").fill("核对链接");
+  assert.deepEqual(await overflow(), []);
+  assert.deepEqual(errors, []);
+});

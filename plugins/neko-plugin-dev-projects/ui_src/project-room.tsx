@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, ListChecks, Sparkles, Users } from "lucide-react";
-import type { HostBridge } from "./workbench-bridge";
-import type { ProjectGate, ProjectsClient } from "./projects-client";
-import { GateCard, Notice, Pulse, SlotRepoBadge, useProjectDetail, useProjectEvents, type ProjectEvents } from "./project-shared";
+import { useState } from "react";
+import { Archive, ArrowLeft, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
+import { ProjectRequestError, type Project, type ProjectChange, type ProjectsClient } from "./projects-client";
+import { errorText, Notice, progress, Status, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
 import { ProjectChat } from "./project-chat";
-import { SquadSheet } from "./squad-sheet";
+import { ProjectWork } from "./project-work";
+import type { HostBridge } from "./workbench-bridge";
 
 type RoomProps = {
   client: ProjectsClient;
@@ -12,111 +12,116 @@ type RoomProps = {
   subscribeEvents: ProjectEvents;
   bridge?: HostBridge;
   returnHash: string;
-  slotId?: string;
-  selectSlot: (id?: string) => void;
   back: () => void;
 };
 
-export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, slotId, selectSlot, back }: RoomProps) {
-  const [askError, setAskError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const detail = useProjectDetail(client, id, revision, true);
-  const { room, error, refresh, busy } = detail;
-  // Only the contract tab is local. A member tab follows the hash, even on back/forward.
-  const [contractOpen, setContractOpen] = useState(false);
-  useEffect(() => { if (slotId) setContractOpen(false); }, [slotId]);
-  const sheetOpen = room && (contractOpen || !!slotId);
-  function showContract() {
-    setContractOpen(true);
-    if (slotId) selectSlot(undefined);
-  }
-  useProjectEvents(subscribeEvents, event => {
-    if (event.type === "sync") detail.reload();
-    else if (event.project_id === id && event.type === "project_updated") {
-      if (event.revision > revision) setRevision(previous => Math.max(previous, event.revision));
-      else detail.reload();
-    }
-  });
-  const progress = room?.summary.criteria_progress;
-  const gate = room?.state.active_gate;
-  const archived = room && room.summary.lifecycle === "archived";
-  async function askNeko(focusGate?: ProjectGate) {
-    if (!bridge || !room) return;
-    setAskError("");
-    const title = contextLine(room.summary.title, 70);
-    const criteria = `验收 ${progress?.verified ?? 0}/${progress?.total ?? 0}。`;
-    const intent = contextLine(room.state.intent, 120);
-    const gateTitle = focusGate ? contextLine(focusGate.title, 65) : "";
-    const question = focusGate ? contextLine(focusGate.question, 130) : "";
-    const failure = "无法带回主聊草稿，请重试。";
+function contextLine(value: string, limit: number) {
+  return value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ").trim().slice(0, limit);
+}
+
+function projectContext(p: Project) {
+  return [
+    p.stale && "进展可能已过时",
+    progress(p),
+    p.blocker && "受阻：" + contextLine(p.blocker, 70),
+    contextLine(p.summary || p.goal, 100),
+    p.next_step && "下一步：" + contextLine(p.next_step, 70),
+  ].filter(Boolean).join(" · ");
+}
+
+export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
+  const [chat, setChat] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmArchive, setConfirmArchive] = useState<number>();
+  const { version, refresh } = useRefresh(subscribeEvents, id);
+  const { data: project, accept, error: readError } = useSnapshot(version, signal => client.detail(id, signal),
+    p => p?.status === "running" ? 3500 : 15000, (current, next) => {
+      if (current.revision !== next.revision) return current.revision > next.revision ? current : next;
+      return current.updated_at > next.updated_at ? current : next;
+    });
+  const archived = project?.status === "archived";
+  const paused = project?.status === "paused";
+
+  async function update(change: ProjectChange) {
+    if (!project || busy || archived || readError) return false;
+    setBusy(true);
+    setError("");
+    setConfirmArchive(undefined);
     try {
-      // Compose directly from the click (before awaiting other work). The host
-      // stages a quote and protects the existing draft; nothing is sent here.
+      accept(await client.update(id, project.revision, change));
+      return true;
+    } catch (e) {
+      setError(e instanceof ProjectRequestError && e.status === 409
+        ? "项目有新变化，未保存本次操作。请核对最新内容后重试。" : errorText(e));
+      return false;
+    } finally {
+      refresh();
+      setBusy(false);
+    }
+  }
+
+  async function askNeko() {
+    if (!bridge || !project) return;
+    setError("");
+    try {
       await bridge.chat.compose({
         mode: "preserve",
-        text: focusGate ? "帮我梳理这个门禁的决策点和需要补充的证据。" : "帮我梳理这个项目的当前进度和下一步。",
+        text: "帮我梳理这个项目的进度和下一步。",
         quote: {
-          label: (focusGate ? `门禁：${gateTitle}` : `项目：${title}`).slice(0, 80),
-          summary: focusGate ? `项目：${title} · v${room.state.revision}。${criteria}${question}`
-            : `v${room.state.revision}。${criteria}${gate?.status === "open" ? "有门禁待拍板。" : ""}${intent}`,
-          entity_ref: `project:${id}`,
+          label: "项目：" + contextLine(project.title || project.goal, 70),
+          summary: projectContext(project),
+          entity_ref: "project:" + id,
           deep_link: returnHash,
         },
       });
     } catch {
-      setAskError(failure);
-      void bridge.ui.toast(failure, "warn").catch(() => {});
+      setError("无法带回主聊草稿，请重试。");
     }
   }
-  return <div className="pr-root pr-room">
-    <div className="pr-room-head">
-      <div className="pr-column">
-        <div className="pr-line">
-          <button onClick={back} aria-label="返回项目列表"><ArrowLeft aria-hidden /></button>
-          <h2>{room?.summary.title ?? "战情室"}</h2>
-          {bridge && room && <button type="button" className="pr-ask-neko" onClick={() => void askNeko()}>
-            <Sparkles aria-hidden />问 Neko
-          </button>}
-          <button disabled={!room} onClick={showContract}><Users aria-hidden />小队</button>
-        </div>
-        {room && <div className="pr-strip">
-          <button onClick={showContract} title={room.state.intent}>
-            <span>{room.state.intent || room.summary.repo_name}</span>
-          </button>
-          <button onClick={showContract}>
-            <ListChecks aria-hidden />验收 {progress?.verified}/{progress?.total}
-          </button>
-          {room.slots.map(slot => <button key={slot.slot_id} onClick={() => selectSlot(slot.slot_id)}>
-            <Pulse slot={slot} />
-            <SlotRepoBadge repo={slot.repo_path} projectRepo={room.summary.repo_path} />
-          </button>)}
-        </div>}
-        {room && !archived && gate?.status === "open" &&
-          <GateCard key={[gate.id, room.state.revision].join(":")} gate={gate} revision={room.state.revision}
-            busy={busy || detail.stale} resolve={resolution => detail.resolveGate(resolution)}
-            ask={bridge && <button type="button" className="pr-ask-neko" disabled={busy || detail.stale}
-              onClick={() => void askNeko(gate)}><Sparkles aria-hidden />带门禁问 Neko</button>} />}
-        {gate?.status !== "open" && room?.summary.attention_summary &&
-          <button className="pr-attention" onClick={showContract}>{room.summary.attention_summary}</button>}
-        {askError && <Notice text={askError} />}
-        {!sheetOpen && error && <Notice text={error} retry={refresh} />}
-      </div>
-    </div>
-    <ProjectChat client={client} id={id} archived={archived} subscribeEvents={subscribeEvents}
-      bridge={bridge} showSquad={showContract} />
-    {room && sheetOpen && <SquadSheet client={client} room={room} selected={slotId}
-      select={slot => slot ? selectSlot(slot) : showContract()}
-      close={() => {
-        setContractOpen(false);
-        if (slotId) selectSlot(undefined);
-      }} busy={busy} error={error} refresh={refresh}
-      integrate={slotId => void detail.mutate(async () => {
-        const result = await client.integrate(id, slotId, { expected_revision: room.state.revision });
-        return result.project;
-      })} />}
-  </div>;
-}
 
-function contextLine(value: string, limit: number) {
-  return value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ").trim().slice(0, limit);
+  return <div className="pr-root pr-room" data-pane={chat ? "chat" : "work"}>
+    <header className="pr-head">
+      <div className="pr-line">
+        <button className="pr-icon" onClick={back} aria-label="返回项目列表"><ArrowLeft aria-hidden /></button>
+        <h2 title={project?.title}>{project?.title || project?.goal || "项目"}</h2>
+        {project && <Status project={project} />}
+        <button className="pr-icon" onClick={() => { setError(""); refresh(); }} aria-label="刷新项目">
+          <RefreshCw aria-hidden />
+        </button>
+      </div>
+      {project && <div className="pr-actions">
+        {bridge?.chat && <button disabled={!!readError} title="带项目引用回主聊，不会自动发送" onClick={askNeko}>
+          <Sparkles aria-hidden />问 Neko
+        </button>}
+        {!archived && <>
+          <button disabled={busy || !!readError} onClick={() => update({ action: paused ? "resume" : "pause" })}>
+            {paused ? <><Play aria-hidden />恢复</> : <><Pause aria-hidden />暂停</>}
+          </button>
+          <button disabled={busy || !!readError} onClick={() => setConfirmArchive(project.revision)}>
+            <Archive aria-hidden />归档
+          </button>
+        </>}
+      </div>}
+      {project && confirmArchive === project.revision && !archived && <div className="pr-confirm">
+        归档后，项目将仅供查阅。
+        <button onClick={() => setConfirmArchive(undefined)}>取消</button>
+        <button className="pr-warn" disabled={busy || !!readError} onClick={() => update({ action: "archive" })}>确认归档</button>
+      </div>}
+      {readError && <Notice text={project ? `进展可能已过时。${readError}` : readError} retry={refresh} />}
+      {error && <Notice text={error} />}
+      {!project && !readError && <p role="status">正在读取项目…</p>}
+    </header>
+    {project && <>
+      <div className="pr-switch" role="group" aria-label="查看项目">
+        <button aria-pressed={!chat} onClick={() => setChat(false)}><PanelsTopLeft aria-hidden />项目进展</button>
+        <button aria-pressed={chat} onClick={() => setChat(true)}><MessageCircle aria-hidden />项目会话</button>
+      </div>
+      <div className="pr-panes">
+        <ProjectWork project={project} bridge={bridge} busy={busy || !!readError} update={update} />
+        <ProjectChat project={project} bridge={bridge} client={client} version={version} refresh={refresh}
+          selected={chat} />
+      </div>
+    </>}
+  </div>;
 }

@@ -26,13 +26,15 @@ from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
+FORGE_COLLAB = "neko-plugin-forge-collab"
 CONTRACT_VERSIONS = {
     APPLE: ("2.0", "1.4.0"),
     BARK: ("1.0", "1.3.0"),
-    DEV_PROJECTS: ("2.0", "1.4.0"),
+    DEV_PROJECTS: ("2.0", "1.6.0"),
     TUNNEL: ("1.0", "1.3.0"),
     CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
+    FORGE_COLLAB: ("2.0", "1.6.0"),
 }
 PLUGIN_IDS = set(CONTRACT_VERSIONS)
 
@@ -67,7 +69,8 @@ def test_projects_registry_archive_installs_and_loads(root):
             instance = await enable(host, DEV_PROJECTS, "registry")
             assert instance is not None
             files = host.get(DEV_PROJECTS).files
-            assert b"messageTurnIds" in files["projects/desktop_bridge.py"]
+            assert b"send_thread_turn" in files["projects/desktop_bridge.py"]
+            assert b"projects-v2.sqlite3" in files["projects/host.py"]
             for period, key, start in (
                 ("daily", "2026-12-20", "2026-12-19"),
                 ("weekly", "2026-W51", "2026-12-14"),
@@ -184,13 +187,25 @@ def test_health_registry_archive_installs_and_loads(root):
 def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
-    assert manifest["min_pa_version"] == "1.4.0"
-    assert manifest["schema_version"] == "2.0"
+    assert manifest["min_pa_version"] == "1.6.0"
+    assert manifest["version"] == "2.0.1" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
     assert next(slot for slot in manifest["ui_slots"] if slot["slot"] == "workspace.nav")["isolation"] == "trusted_esm"
-    assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish", "network:loopback"}
+    assert set(manifest["permissions"]) == {
+        "storage:own",
+        "runtime:invoke",
+        "continuation:signal",
+        "attention:publish",
+        "network:loopback",
+        "events:subscribe:forge_collab.batch_ready",
+        "events:subscribe:forge_collab.watches_updated",
+        "events:publish:dev_projects.delivery_settled",
+        "events:publish:dev_projects.watch_requested",
+        "events:publish:dev_projects.unwatch_requested",
+        "events:publish:dev_projects.branch_watch_requested",
+    }
     assert manifest["runtime"]["timeout_sec"] == 60
     assert all(
         tool["exposure"] == "secondary" and len(f"plugin__{DEV_PROJECTS}__{tool['name']}") <= 64
@@ -204,7 +219,7 @@ def test_projects_manifest_contract():
     actions = {
         action["id"]: action for slot in manifest["ui_slots"] for action in slot.get("actions", [])
     }
-    assert {name for name, action in actions.items() if action["tier"] == "primary"} == {"sync_codex_squads"}
+    assert set(actions) == {"probe_desktop", "sync_copilot_bridge"}
     assert actions["sync_copilot_bridge"]["x-visible-when"] == {"copilot_bridge_enabled": [True]}
     assert not fields["copilot_bridge_enabled"]["default"]
     docs = manifest["docs"]["entry"]

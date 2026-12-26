@@ -1,7 +1,7 @@
 import asyncio
 import plistlib
 import re
-from datetime import UTC, datetime
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,9 +14,10 @@ from neko_plugin_sdk import (
     DigestRequest,
     PluginBase,
     PluginHttpError,
+    ViewRenderContext,
 )
 
-from .projects import api, codex_sync, host, models, runtime, store
+from .projects import api, cards, forge, host, models, runtime, store
 
 
 def desktop_version(app):
@@ -42,7 +43,11 @@ def loopback_bridge_url(url):
     parts = urlsplit(url)
     if (
         parts.scheme not in {"http", "https"}
-        or not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parts.netloc, re.ASCII | re.I)
+        or not re.fullmatch(
+            r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?",
+            parts.netloc,
+            re.ASCII | re.I,
+        )
         or parts.port == 0
     ):
         raise ValueError("Copilot 连接地址必须指向这台电脑（例如 localhost）")
@@ -57,7 +62,7 @@ def default_catalog():
 class Companion(PluginBase):
     version = None
     bridge = "未检测"
-    session = None
+    initialized = False
 
     def validate_config(self, config):
         loopback_bridge_url(config["copilot_base_url"])
@@ -66,18 +71,11 @@ class Companion(PluginBase):
         return api.router
 
     async def on_load(self):
+        runtime.require_project_runtime(self.ctx.runtime)
         await asyncio.to_thread(host.initialize, self.ctx)
-        session = runtime.lifespan()
-        await session.__aenter__()
-        self.session = session
-        await asyncio.to_thread(self.refresh_inbox)
+        self.initialized = True
         await self.on_config_changed({}, self.ctx.config)
-
-    def refresh_inbox(self):
-        items = store.projects(include_archived=True)
-        store.update_badge(items)
-        for project in items:
-            store.project_attention(project)
+        await runtime.load()
 
     async def on_config_changed(self, old, new):
         if new.get("codex_desktop_sync"):
@@ -87,9 +85,9 @@ class Companion(PluginBase):
         self.bridge = "待检测" if new.get("copilot_bridge_enabled") else "未开启诊断"
 
     async def on_unload(self):
-        if self.session:
-            await self.session.__aexit__(None, None, None)
-            self.session = None
+        if self.initialized:
+            await runtime.close()
+            self.initialized = False
 
     async def probe_desktop(self):
         app = self.ctx.config.get("app_path") or "/Applications/ChatGPT.app"
@@ -115,7 +113,9 @@ class Companion(PluginBase):
             )
             if not provider:
                 raise ValueError
-            models = await asyncio.to_thread(self.ctx.runtime.codex_provider_models, provider)
+            models = await asyncio.to_thread(
+                self.ctx.runtime.codex_provider_models, provider
+            )
             if not models:
                 self.bridge = "模型目录不可用或没有可见模型"
                 return ActionResult(False, error=self.bridge)
@@ -140,10 +140,6 @@ class Companion(PluginBase):
         self.bridge += "（仅诊断；模型路由由宿主管理）"
         return ActionResult(True, self.bridge)
 
-    async def sync_codex_squads(self):
-        ids = await asyncio.to_thread(codex_sync.sync_squads)
-        return ActionResult(True, f"已同步 {len(ids)} 个项目", data={"synced_ids": ids})
-
     def get_status_panel(self):
         return {
             "summary": f"ChatGPT {self.version or '未检测到'} · Copilot {self.bridge}"
@@ -151,7 +147,21 @@ class Companion(PluginBase):
 
     async def invoke_tool(self, name, args):
         try:
-            return await asyncio.to_thread(self.command, name, args.copy())
+            result = await api.command(name, args.copy())
+            if name in ("create_project", "control_project"):
+                result = dict(store.summary(result), _ui_view=cards.progress(result))
+            elif name == "update_project":
+                result = store.summary(result)
+            elif name == "inspect_project":
+                result["_ui_view"] = cards.progress(result)
+            elif name == "send_project_message":
+                project = await asyncio.to_thread(api.detail, args["project_id"])
+                result["_ui_view"] = cards.progress(project)
+            return dict(ok=True, **result)
+        except PermissionError:
+            return dict(
+                ok=False, error="无权访问该项目", status=403, skipped="invalid_request"
+            )
         except HTTPException as exc:
             return dict(
                 ok=False,
@@ -162,166 +172,106 @@ class Companion(PluginBase):
         except (TypeError, ValueError, KeyError):
             return dict(ok=False, error="参数无效", skipped="invalid_request")
 
-    def command(self, name, args):
-        if name == "list_projects":
-            return dict(
-                ok=True, items=[store.summary(p) for p in store.projects(**args)]
-            )
-        pid = args.pop("project_id")
-        if name == "inspect_project":
-            return dict(ok=True, **store.detail(store.read(pid)))
-        if name == "watch_project":
-            return dict(ok=True, summary=store.watch(pid, models.Watch(**args)))
-        if name == "resolve_project_gate":
-            revision = args.pop("expected_revision")
-            resolution = models.Resolution(id=args.pop("gate_id"), **args)
-            return dict(
-                ok=True,
-                **store.update(
-                    pid,
-                    models.Update(expected_revision=revision, resolve_gate=resolution),
-                ),
-            )
-        raise ValueError
+    async def render_view(self, view_id, params, ctx: ViewRenderContext):
+        if (
+            view_id != cards.VIEW_ID
+            or not isinstance(params, Mapping)
+            or set(params) != {"project_id"}
+        ):
+            return None
+        pid = params["project_id"]
+        if not isinstance(pid, str) or not re.fullmatch(r"proj-[0-9a-f]{32}", pid):
+            return None
+        api.authorize(self.ctx.runtime.caller_owner(), "inspect_project", pid)
+        return cards.progress(await asyncio.to_thread(api.detail, pid))
+
+    async def on_task_delivery(self, project_id, payload):
+        return await runtime.delivery(project_id, payload)
+
+    async def on_forge_watches_updated(self, event, data):
+        pid = str(data.get("project_id") or "").strip().removeprefix("project:")
+        if pid and isinstance(data.get("watches"), list):
+            await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"))
+
+    async def on_forge_batch(self, event, data):
+        await forge.batch(data, runtime.send)
 
     async def resolve_attention_decision(
         self, item_key, *, option_id, resolution_text, mode, expected_revision
     ):
-        if not item_key.startswith("gate:"):
-            raise HTTPException(409, "待办已失效")
-        pid = item_key.removeprefix("gate:")
-        project = await asyncio.to_thread(store.read, pid)
-        store.check_revision(project, expected_revision)
-        gate = project["state"]["active_gate"]
-        if not gate or gate["status"] != "open":
-            raise HTTPException(409, "待决事项已处理")
-        changes = mode != "option"
-        if changes:
-            option_id = None
-        elif not isinstance(option_id, str) or not option_id:
-            raise HTTPException(409, "选项已失效")
-        elif gate["options"]:
-            choice = store.gate_options(gate).get(option_id)
-            if not choice:
-                raise HTTPException(409, "选项已失效")
-            option_id = choice["id"]
-        elif option_id in ("approve", "changes"):
-            changes = option_id == "changes"
-            option_id = None
+        if not item_key.startswith("project:"):
+            raise HTTPException(409, "待确认事项已失效")
+        if mode == "option" and option_id in ("pause", "continue"):
+            pause = option_id == "pause"
+            decision = "暂停项目" if pause else "继续推进"
+        elif mode == "custom" and resolution_text.strip():
+            pause, decision = False, resolution_text.strip()
         else:
-            raise HTTPException(409, "选项已失效")
-        resolution = models.Resolution(
-            id=gate["id"],
-            status="changes_requested" if changes else "approved",
-            option_id=option_id,
-            resolution_text=resolution_text or ("已关闭" if changes else ""),
-        )
-        return await asyncio.to_thread(
-            store.update,
-            pid,
-            models.Update(expected_revision=expected_revision, resolve_gate=resolution),
+            raise HTTPException(409, "请明确选择或填写决定")
+        return await runtime.update(
+            item_key.removeprefix("project:"),
+            models.Update(
+                expected_revision=expected_revision,
+                action="pause" if pause else None,
+                blocker="",
+            ),
+            decision=decision,
         )
 
     async def collect_digest(self, request: DigestRequest) -> DigestItem | None:
-        if request.scope not in ("daily", "weekly", "dreaming"):
-            return None
-        if request.max_items < 1 or (
-            request.scope == "dreaming"
-            and (not request.include_facts or request.max_fact_chars <= 0)
+        if (
+            request.scope not in ("daily", "weekly", "dreaming")
+            or request.max_items < 1
         ):
             return None
-        return await asyncio.to_thread(project_digest, request)
-
-
-def project_digest(request: DigestRequest) -> DigestItem | None:
-    # This store has a live snapshot, not historical project state. Read it
-    # without refreshing Git, publishing attention, or starting any runtimes.
-    items = [store.summary(project) for project in store.projects()]
-    gates = [item for item in items if item["lifecycle"] == "needs_you"]
-    blocked = [item for item in items if item["lifecycle"] == "exception"]
-    running = sum(item["lifecycle"] == "active" for item in items)
-    open_criteria = sum(
-        item["criteria_progress"]["total"] - item["criteria_progress"]["verified"]
-        for item in items
-    )
-    running_slots = sum(
-        slot["activity"] == "running" for item in items for slot in item["slot_pulse"]
-    )
-    as_of = datetime.now(UTC).isoformat(timespec="seconds")
-    focus = gates or blocked
-    deep_link = f"#projects/{focus[0]['id']}" if len(focus) == 1 else "#projects"
-    facts = []
-    if request.include_facts and items:
-        remaining = min(320, request.max_fact_chars)
-        # Counts only: no repository names, paths, Gate prose or runtime transcripts.
-        for fact_id, text, kind, tone in (
+        items = await asyncio.to_thread(store.projects, False)
+        waiting = [p for p in items if p["blocker"] and p["status"] != "paused"]
+        failed = [p for p in items if p["status"] == "failed"]
+        running = sum(p["status"] == "running" for p in items)
+        remaining = sum(not c["verified"] for p in items for c in p["criteria"])
+        stamp = store.now()
+        facts = []
+        budget = request.max_fact_chars if request.include_facts and items else 0
+        # Offline facts are counts only; never include repository or conversation text.
+        for key, text in (
             (
-                "blocking-gates",
-                f"{len(gates)} 个项目有待拍板门禁，另有 {len(blocked)} 个项目有执行异常。",
-                "blocker" if focus else "metric",
-                "warn" if focus else "neutral",
+                "waiting",
+                f"{len(waiting)} 个项目等待确认，{len(failed)} 个项目执行失败。",
             ),
             (
                 "active-projects",
-                f"项目工作台有 {len(items)} 个未归档项目，其中 {running} 个处于推进状态。",
-                "metric",
-                "neutral",
+                f"{len(items)} 个未归档项目，其中 {running} 个正在推进。",
             ),
-            (
-                "sprint-load",
-                f"小队进度：{running_slots} 位成员正在工作，{open_criteria} 项待验收。",
-                "metric",
-                "neutral",
-            ),
+            ("criteria", f"{remaining} 项待验收。"),
         ):
-            if len(text) <= min(120, remaining):
+            if len(text) <= budget:
                 facts.append(
-                    DigestFact(
-                        fact_id,
-                        "dev",
-                        text,
-                        kind=kind,
-                        tone=tone,
-                        sensitivity="normal",
-                        as_of=as_of,
-                        deep_link="#projects",
-                    )
+                    DigestFact(key, "dev", text, as_of=stamp, deep_link="#projects")
                 )
-                remaining -= len(text)
-    if request.scope == "dreaming":
-        return (
-            DigestItem(
-                section_id="projects_dreaming", title="研发项目事实", facts=facts
+                budget -= len(text)
+        if request.scope == "dreaming":
+            return (
+                DigestItem("projects_dreaming", "项目概况", facts=facts)
+                if facts
+                else None
             )
-            if facts
-            else None
+        link = "#projects/" + waiting[0]["id"] if len(waiting) == 1 else "#projects"
+        return DigestItem(
+            "projects",
+            "研发项目",
+            status="ok" if items else "empty",
+            summary=f"{len(items)} 个未归档项目，{len(waiting)} 个等待确认，{len(failed)} 个执行失败。",
+            metrics=[
+                {"label": "推进中", "value": running},
+                {"label": "等待确认", "value": len(waiting)},
+                {"label": "待验收", "value": remaining},
+            ]
+            if items
+            else [],
+            highlights=[f"{p['title']} · {p['blocker']}"[:160] for p in waiting[:3]],
+            data_as_of=stamp,
+            deep_link=link,
+            ask_prompt="梳理项目进展和需要我决定的事项。",
+            dedup_keys=("*",),
+            facts=facts,
         )
-    return DigestItem(
-        section_id="projects",
-        title="研发项目",
-        subtitle="当前工作台快照",
-        status="ok" if items else "empty",
-        summary=f"{len(items)} 个未归档项目，{len(gates)} 个待拍板，{len(blocked)} 个有执行异常。",
-        metrics=[
-            {"label": "推进中", "value": running},
-            {
-                "label": "待拍板",
-                "value": len(gates),
-                "tone": "warn" if gates else "neutral",
-            },
-            {"label": "未验证验收项", "value": open_criteria},
-        ]
-        if items
-        else [],
-        highlights=[
-            f"{item['title']} · {item['attention_summary']}"[:160]
-            for item in (gates + blocked)[:3]
-        ],
-        data_as_of=as_of,
-        deep_link=deep_link,
-        ask_prompt="帮我梳理项目工作台当前的推进进度、待拍板门禁和验收负载。"
-        if items
-        else "",
-        dedup_keys=("*",),
-        facts=facts,
-    )

@@ -1,0 +1,150 @@
+import asyncio
+import importlib
+
+import pytest
+from conftest import DEV_PROJECTS, enable, new_host
+from fastapi import HTTPException
+
+from backend.core import storage
+
+
+@pytest.mark.anyio
+async def test_progress_uses_attention_without_model_and_replays_once(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        runtime, store, models = module.runtime, module.store, module.models
+        monkeypatch.setattr(runtime, "start", lambda pid: None)
+        pid = (await runtime.create(models.Create(goal="MixCode"), "neko"))["id"]
+        await runtime.update(pid, models.Update(summary="普通进展", expected_revision=1))
+        with storage.database() as db:
+            assert db.execute("SELECT count(*) FROM attention_items").fetchone()[0] == 0
+        await runtime.close()
+        store.update(pid, models.Update(expected_revision=2, summary="已换包", announce="milestone"))
+        await runtime.load()
+        async with asyncio.timeout(3):
+            while True:
+                with store.database() as db:
+                    if not db.execute("SELECT 1 FROM project_announcements").fetchone():
+                        break
+                await asyncio.sleep(.02)
+        with storage.database() as db:
+            item = db.execute("SELECT * FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()
+            assert item["level"] == "followup" and "已换包" in item["summary"]
+            assert item["revision"] == 3
+        plugin.ctx.attention.flush()
+        with storage.database() as db:
+            assert not db.execute("SELECT 1 FROM continuation_plans").fetchone()
+            assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
+        with pytest.raises(HTTPException):
+            store.update(pid, models.Update(expected_revision=3, blocker="决定", summary="冲突", announce="milestone"))
+        await runtime.update(pid, models.Update(expected_revision=3, action="archive"))
+        with storage.database() as db:
+            assert db.execute("SELECT status FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()[0] == "resolved"
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_paused_project_accepts_before_execution_and_deduplicates_regrouped_events(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        runtime, store, models = module.runtime, module.store, module.models
+        monkeypatch.setattr(runtime, "start", lambda pid: None)
+        pid = (await runtime.create(models.Create(goal="MixCode"), "neko"))["id"]
+        await runtime.update(pid, models.Update(expected_revision=1, action="pause"))
+        receipts = []
+        monkeypatch.setattr(module.forge, "settle", lambda r, s: receipts.append((r["event_keys"], s)))
+
+        async def send(keys):
+            await plugin.on_forge_batch("forge_collab.batch_ready", dict(
+                target_id="project:" + pid, event_keys=keys, message=" + ".join(keys),
+                changes=[{"ref": "backend!485", "text": key} for key in keys],
+            ))
+
+        await send(["old", "also"])
+        await send(["old", "also"])
+        await send(["also", "fresh"])
+        assert [s for _, s in receipts] == ["accepted"] * 3
+        assert store.claim(pid) is None
+        rows = store.messages(pid)
+        assert len(rows) == 3 and "fresh" in rows[-1]["text"] and "also" not in rows[-1]["text"]
+        store.update(pid, models.Update(expected_revision=2, action="resume"))
+        _, first, _ = store.claim(pid)
+        store.finish(first, "done", "ok")
+        assert store.claim(pid)[1]["source"] == "forge"
+        store.recover()
+        await send(["old"])
+        assert len(store.messages(pid)) == 4
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_unwatch_during_pause_revokes_only_matching_changes(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        monkeypatch.setattr(module.runtime, "start", lambda pid: None)
+        pid = (await module.runtime.create(module.models.Create(goal="MixCode")))["id"]
+        await module.runtime.update(pid, module.models.Update(expected_revision=1, action="pause"))
+        batch = dict(target_id="project:" + pid, event_keys=["a", "b"], message="first, second",
+                     changes=[dict(ref="backend!485", text="first"), dict(ref="web!141", text="second")])
+        await plugin.on_forge_batch("forge_collab.batch_ready", batch)
+        await plugin.on_forge_watches_updated("forge_collab.watches_updated", dict(
+            project_id=pid, watches=[], removed=["backend!485"],
+        ))
+        await plugin.on_forge_batch("forge_collab.batch_ready", batch)
+        rows = module.store.messages(pid)
+        assert len(rows) == 2
+        assert "second" in rows[-1]["text"] and "first" not in rows[-1]["text"]
+        await plugin.on_forge_watches_updated("forge_collab.watches_updated", dict(
+            project_id=pid, watches=[], removed=["web!141"],
+        ))
+        assert module.store.messages(pid)[-1]["status"] == "archived"
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from backend.api import plugins
+    from backend.api.chat import ChatExecution
+    from backend.plugins import manager
+    from backend.runtime import continuations
+    from backend.safety.broker import get_approval_broker
+
+    host = await new_host(root)
+    monkeypatch.setattr(manager, "host", lambda: host)
+    monkeypatch.setattr(plugins, "get_host", lambda: host)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        pid = module.store.create(module.models.Create(goal="MixCode"), "user")["id"]
+        with storage.database() as db:
+            mid = db.execute("""INSERT INTO messages(domain,content,reply,created_at,archived)
+                   VALUES('work','验收','',CURRENT_TIMESTAMP,0)""").lastrowid
+        app = FastAPI()
+        app.include_router(plugins.router)
+        req = dict(operation="invoke", name=f"plugin__{DEV_PROJECTS}__follow_project",
+                   message_id=mid, arguments=dict(action="add", project_id=pid, continue_with="独立验收"))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     headers={"x-pa-safety-secret": get_approval_broker().hook_secret},
+                                     base_url="http://127.0.0.1") as client:
+            assert (await client.post(plugins.INTERNAL_PLUGIN_PATH, json=req)).status_code == 403
+            assert not continuations.listing()
+            app.state.chat_execution = ChatExecution(mid, mid, None, emit=lambda event: None)
+            result = await client.post(plugins.INTERNAL_PLUGIN_PATH, json=req)
+            assert result.status_code == 200 and result.json()["ok"], result.text
+            assert continuations.listing()[0]["next_instruction"] == "独立验收"
+            await plugin.invoke_tool("follow_project", dict(action="remove", project_id=pid))
+            assert continuations.listing()[0]["status"] == "cancelled"
+    finally:
+        await host.close()

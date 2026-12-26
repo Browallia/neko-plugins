@@ -3,60 +3,38 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-const text = { type: "string" };
-const integer = { type: "integer" };
-const object = { type: "object" };
-const array = items => ({ type: "array", items });
-const revision = { expected_revision: integer };
-const send = {
-  text, request_id: { type: "string", format: "uuid" }, mode: text,
-  reply_to: integer, quoted_role: text, quoted_text: text,
+// The optional desktop client uses the same schemas as Neko, never a second task API.
+const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
+const routes = {
+  create_project: ["POST", ""],
+  list_projects: ["GET", ""],
+  inspect_project: ["GET", "/:project_id"],
+  send_project_message: ["POST", "/:project_id/messages"],
+  control_project: ["PATCH", "/:project_id"],
+  update_project: ["PATCH", "/:project_id"],
+  manage_project_watch: ["POST", "/:project_id/watch-external"],
 };
-const room = "/:project_id";
-const slot = room + "/slots/:slot_id";
-const tools = new Map();
-
-function route(name, method, path, fields = {}, required = [], description = name) {
-  const ids = [...path.matchAll(/:(\w+)/g)].map(match => match[1]);
-  const properties = { ...Object.fromEntries(ids.map(id => [id, text])), ...fields };
-  const inputSchema = { type: "object", properties, required: [...ids, ...required], additionalProperties: false };
-  const tool = { name: "neko_projects.squad_" + name, description, inputSchema };
-  tools.set(tool.name, { tool, method, path, ids });
-}
-
-route("list", "GET", "", { include_archived: { type: "boolean" } });
-route("init", "POST", "", {
-  title: text, repo_path: text, slug: text, default_branch: text, intent: text,
-  invariants: array(text), contracts: array(text), criteria: array(object),
-  watch_level: { enum: ["off", "decisions", "milestones"] }, origin_message_id: integer,
-  anchor_thread_id: text, anchor_provider: text, anchor_model: text,
-}, ["title", "repo_path"], "Create a Neko project. Criteria contain id and text.");
-route("status", "GET", room, {}, [], "Read project state, revision and slots.");
-route("state", "PATCH", room + "/state", {
-  ...revision, patch: object, resolve_gate: object, archive: { type: "boolean" },
-  accept_slots: array(text), verify_criteria: array(text), retire_slots: array(text),
-}, ["expected_revision"], "Update project state or resolve a gate at the observed revision.");
-route("dispatch", "POST", room + "/slots", { ...revision, slots: array(object) },
-  ["expected_revision", "slots"], "Dispatch slots with slot_id, task, criteria_ids and touches.");
-route("integrate", "POST", slot + "/integrate", { ...revision, verify_criteria: array(text) }, ["expected_revision"]);
-route("inspect", "GET", slot + "/diff", { path: text }, ["path"], "Inspect a slot file diff.");
-route("close", "PATCH", room + "/state", revision, ["expected_revision"], "Archive this project.");
-route("messages", "GET", room + "/messages", { cursor: integer, limit: integer });
-route("message", "POST", room + "/messages", send, ["text", "request_id"]);
-route("steer", "POST", slot + "/steer", send, ["text", "request_id"]);
-route("by_thread", "GET", "/by-thread/:thread_id");
-route("desktop_sidebar", "GET", "/desktop-sidebar");
-route("candidates", "GET", "/codex-candidates");
-route("import", "POST", "/codex-import", {
-  squad_ids: array(text),
-  thread_ids: array(text),
-  only_live: { type: "boolean" },
-  include_archived_as_archived: { type: "boolean" },
-});
-route("sync", "POST", "/codex-sync", { squad_ids: array(text) });
-route("delete", "DELETE", room, {}, [], "Remove the Neko project record only after explicit authorization.");
+const tools = new Map(manifest.tools.filter(({ name }) => Object.hasOwn(routes, name)).map(({ name, description, parameters }) => {
+  const [method, path] = routes[name];
+  const tool = { name, description, inputSchema: parameters };
+  return [name, { tool, method, path, ids: path ? ["project_id"] : [] }];
+}));
 
 const failure = message => ({ isError: true, content: [{ type: "text", text: message }] });
+
+function summary({ id, title, revision, status, summary, next_step, blocker, updated_at, stale, tasks }) {
+  return { id, title, revision, status, summary, next_step, blocker, updated_at, stale,
+    task_count: stale ? undefined : tasks.length };
+}
+
+function toolOutput(name, data) {
+  if (name === "send_project_message" || name === "manage_project_watch") return data;
+  if (name === "list_projects") return { items: data.items.map(summary) };
+  if (name !== "inspect_project") return summary(data);
+  const tasks = data.tasks.slice(0, 20).map(({ id, title, status, delivery_status, attempt }) =>
+    ({ id, title, status, delivery_status, attempt }));
+  return { ...data, tasks, task_count: data.stale ? undefined : data.tasks.length };
+}
 
 function readOwnedFile(filePath, maxBytes = 65536) {
   try {
@@ -91,7 +69,7 @@ function parseEnvToken(raw) {
 function resolveLocalNekoEndpoint() {
   const explicitUrl = process.env.NEKO_AGENT_URL?.trim();
   const explicitToken = (process.env.NEKO_AGENT_TOKEN || process.env.PERSONAL_AGENT_TOKEN || process.env.AGENT_TOKEN || "").trim();
-  if (explicitUrl) return { url: explicitUrl, token: explicitToken };
+  if (explicitUrl && explicitToken) return { url: explicitUrl, token: explicitToken };
   const homeDir = process.env.PERSONAL_AGENT_HOME?.trim() || process.env.AGENT_HOME?.trim()
     || path.join(process.env.HOME?.trim() || os.homedir(), ".myagent");
   const serverRaw = readOwnedFile(path.join(homeDir, "runtime", "server.json"), 16384);
@@ -102,16 +80,20 @@ function resolveLocalNekoEndpoint() {
       if (Number.isInteger(port) && port >= 1 && port <= 65535) {
         const rawHost = String(server.host || "127.0.0.1");
         const host = rawHost === "0.0.0.0" ? "127.0.0.1" : rawHost === "::" ? "[::1]" : rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+        const url = `http://${host}:${port}`;
+        if (explicitUrl && new URL(explicitUrl).href !== new URL(url).href) {
+          return { url: explicitUrl, token: "" };
+        }
         let token = explicitToken;
         if (!token && typeof server.project_root === "string" && path.isAbsolute(server.project_root)) {
           const envRaw = readOwnedFile(path.join(server.project_root, ".env"));
           if (envRaw) token = parseEnvToken(envRaw);
         }
-        return { url: `http://${host}:${port}`, token };
+        return { url, token };
       }
     } catch {}
   }
-  return { url: "http://127.0.0.1:8000", token: explicitToken };
+  return { url: explicitUrl || "http://127.0.0.1:8000", token: explicitToken };
 }
 
 async function call(spec, args) {
@@ -127,22 +109,26 @@ async function call(spec, args) {
     endpoint = endpoint.replace(":" + id, body[id]);
     delete body[id];
   }
-  if (tool.name === "neko_projects.squad_close") body.archive = true;
-  const resolved = resolveLocalNekoEndpoint();
-  const base = new URL(resolved.url);
+  if (tool.name === "manage_project_watch") {
+    if (!["add", "remove"].includes(body.action)) return failure("Invalid action");
+    if (body.action === "remove") endpoint = endpoint.replace("/watch-external", "/unwatch-external");
+    delete body.action;
+  }
+  const local = resolveLocalNekoEndpoint();
+  const base = new URL(local.url);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(base.hostname) ||
       !["http:", "https:"].includes(base.protocol) || base.username || base.password ||
       base.pathname !== "/" || base.search || base.hash) return failure("Invalid Neko origin");
   const url = new URL("/api/plugins/neko-plugin-dev-projects/api/projects" + endpoint, base);
   const headers = { "Content-Type": "application/json" };
-  const token = resolved.token;
+  const token = local.token;
   if (token) headers.Authorization = "Bearer " + token;
   const options = { method, headers, redirect: "error", signal: AbortSignal.timeout(90000) };
   if (method === "GET") url.search = new URLSearchParams(body);
-  else if (method !== "DELETE") options.body = JSON.stringify(body);
+  else options.body = JSON.stringify(body);
   const response = await fetch(url, options);
   if (!response.ok) return failure("Neko HTTP " + response.status);
-  const data = response.status === 204 ? {} : await response.json();
+  const data = toolOutput(tool.name, await response.json());
   return { isError: false, content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
 }
 
@@ -155,7 +141,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = request;
   if (method === "initialize") {
     reply(id, { result: { protocolVersion: params?.protocolVersion || "2025-06-18",
-      capabilities: { tools: {} }, serverInfo: { name: "neko-plugin-dev-projects", version: "1.0.0" } } });
+      capabilities: { tools: {} }, serverInfo: { name: manifest.id, version: manifest.version } } });
   } else if (method === "ping") reply(id, { result: {} });
   else if (method === "tools/list") reply(id, { result: { tools: [...tools.values()].map(s => s.tool) } });
   else if (method === "tools/call" && tools.has(params?.name)) {

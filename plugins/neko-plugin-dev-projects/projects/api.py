@@ -1,14 +1,13 @@
-"""Project routes inherit the gateway's normal authentication dependencies."""
+"""Both the workbench and Neko operate on the same documents and inboxes."""
 
 import asyncio
-from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import briefs, codex_sync, desktop, git_workspace, host, models, runtime, store
+from . import desktop, forge, host, models, runtime, store
 
 
 class ProjectRoute(APIRoute):
@@ -29,22 +28,18 @@ router = APIRouter(prefix="/projects", route_class=ProjectRoute)
 
 
 @router.get("")
-def projects(include_archived: bool = False):
-    if host.ctx.config["codex_desktop_sync"]:
-        codex_sync.auto_sync()
-    return {"items": [store.summary(p) for p in store.projects(include_archived)]}
+def projects(include_archived: bool = True):
+    return {"items": [store.list_item(p) for p in store.projects(include_archived)]}
 
 
 @router.post("", status_code=201)
-def create(body: models.Create):
-    return store.create(body)
+async def create(body: models.Create):
+    return await runtime.create(body)
 
 
 @router.get("/desktop-sidebar")
-def sidebar(sync: bool = False):
-    if sync and host.ctx.config["codex_desktop_sync"]:
-        codex_sync.auto_sync()
-    return store.desktop_sidebar()
+def sidebar():
+    return {"hidden_thread_ids": []}
 
 
 @router.get("/desktop-models")
@@ -70,100 +65,116 @@ def desktop_read(thread_id: str):
 @router.post("/desktop-turns")
 def desktop_turn(body: desktop.NewTurn):
     turn = desktop.begin(body)
-    return StreamingResponse(desktop.stream(body, turn), media_type="application/x-ndjson")
-
-
-@router.get("/codex-candidates")
-def candidates():
-    return codex_sync.candidates()
-
-
-@router.post("/codex-import")
-def import_squads(body: models.CodexImport):
-    return codex_sync.import_squads(body)
-
-
-@router.post("/codex-sync")
-def sync_squads(body: models.CodexSync | None = None):
-    return {
-        "ok": True,
-        "synced_ids": codex_sync.sync_squads(body.squad_ids if body else None),
-    }
-
-
-@router.get("/by-thread/{thread_id}")
-def by_thread(thread_id: str):
-    return briefs.by_thread(thread_id)
+    return StreamingResponse(
+        desktop.stream(body, turn), media_type="application/x-ndjson"
+    )
 
 
 @router.get("/{project_id}")
-def detail(project_id: str, refresh: bool = True):
-    if not refresh:
-        return store.detail(store.read(project_id))
-    return store.refresh(project_id)
+def detail(project_id: str):
+    return store.detail(store.read(project_id))
 
 
-@router.delete("/{project_id}")
-def delete(project_id: str):
-    return store.delete(project_id)
-
-
-@router.patch("/{project_id}/state")
+@router.patch("/{project_id}")
 async def update(project_id: str, body: models.Update):
-    room = await asyncio.to_thread(store.update, project_id, body)
-    if body.accept_slots:
-        runtime.resume_waiting(room, host.ctx.runtime.run_turn)
-    return room
-
-
-@router.post("/{project_id}/slots")
-async def dispatch(project_id: str, body: models.Dispatch):
-    room = await asyncio.to_thread(runtime.dispatch, project_id, body)
-    for slot in body.slots:
-        runtime.start(project_id, slot.slot_id, host.ctx.runtime.run_turn)
-    return room
-
-
-@router.post("/{project_id}/slots/{slot_id}/integrate")
-async def integrate(project_id: str, slot_id: str, body: models.Integrate):
-    result = await asyncio.to_thread(store.integrate, project_id, slot_id, body)
-    runtime.resume_waiting(result["project"], host.ctx.runtime.run_turn)
-    return result
-
-
-@router.get("/{project_id}/slots/{slot_id}/diff")
-def diff(project_id: str, slot_id: str, path: str):
-    p = store.read(project_id)
-    return git_workspace.diff(p, store.slot_for(p, slot_id), path)
+    return await runtime.update(project_id, body)
 
 
 @router.get("/{project_id}/messages")
-def messages(
-    project_id: str,
-    cursor: Annotated[int, Query(gt=0, lt=2**63)] | None = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 12,
-):
-    codex_sync.sync(project_id)
-    return runtime.feed(project_id, cursor, limit)
-
-
-async def send(project_id, slot_id, body):
-    result = await asyncio.to_thread(runtime.enqueue_message, project_id, slot_id, body)
-    if not result["deduplicated"]:
-        runtime.start(
-            project_id,
-            slot_id,
-            host.ctx.runtime.run_turn,
-            steer=(body.mode or ("steer" if slot_id else "queue")) == "steer",
-        )
-    return result
+def messages(project_id: str):
+    return {"items": store.messages(project_id)}
 
 
 @router.post("/{project_id}/messages")
 async def message(project_id: str, body: models.Send):
-    return await send(project_id, "", body)
+    return await runtime.send(project_id, body.request_id, "user", body.text)
 
 
-@router.post("/{project_id}/slots/{slot_id}/steer")
-async def steer(project_id: str, slot_id: str, body: models.Send):
-    return await send(project_id, slot_id, body)
+@router.get("/{project_id}/external-watches")
+def external_watches(project_id: str):
+    return {"ok": True, "watches": forge.watches(project_id)}
+
+
+async def watch(pid, body, remove=False):
+    project = await asyncio.to_thread(store.read, pid)
+    if project["status"] == "archived":
+        raise HTTPException(409, "项目已归档")
+    data = dict(target_id="project:" + pid, **body.model_dump(exclude_none=True))
+    if not remove:
+        data["mode"] = "explicit"
+    event = (
+        "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
+    )
+    scheduled = host.ctx.emit_domain_event(event, data)
+    return {"ok": True, "project_id": pid, "urls": body.urls, "scheduled": scheduled}
+
+
+@router.post("/{project_id}/watch-external")
+async def watch_external(project_id: str, body: models.WatchExternal):
+    return await watch(project_id, body)
+
+
+@router.post("/{project_id}/unwatch-external")
+async def unwatch_external(project_id: str, body: models.ExternalUrls):
+    return await watch(project_id, body, remove=True)
+
+
+def authorize(caller, name, pid):
+    owner = caller not in (None, "main")
+    if owner and (
+        name not in {"inspect_project", "update_project", "manage_project_watch"}
+        or not isinstance(pid, str)
+        or caller != f"{host.ctx.plugin_id}/{pid}"
+    ):
+        raise HTTPException(403, "负责人只能查看和更新自己的项目")
+    return owner
+
+
+async def command(name, args):
+    pid = args.pop("project_id", None)
+    owner = authorize(host.ctx.runtime.caller_owner(), name, pid)
+    if name == "follow_project":
+        return await asyncio.to_thread(store.follow, pid, **args)
+    if name == "create_project" and pid is None:
+        return await runtime.create(models.Create(**args), "neko")
+    if name == "list_projects" and pid is None and set(args) <= {"include_archived"}:
+        if not isinstance(args.get("include_archived", True), bool):
+            raise ValueError
+        listing = await asyncio.to_thread(projects, **args)
+        return {"items": [store.summary(item) for item in listing["items"]]}
+    if not isinstance(pid, str) or not pid:
+        raise ValueError
+    if name == "manage_project_watch":
+        action = args.pop("action")
+        if action not in {"add", "remove"}:
+            raise ValueError
+        body = models.WatchExternal(**args) if action == "add" else models.ExternalUrls(**args)
+        result = await watch(pid, body, remove=action == "remove")
+        if not result["scheduled"]:
+            raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
+        return {"scheduled": True}
+    if name == "inspect_project" and not args:
+        project = await asyncio.to_thread(detail, pid)
+        tasks = project["tasks"]
+        if not project.get("stale"):
+            project["task_count"] = len(tasks)
+        project["tasks"] = [
+            {
+                key: task[key]
+                for key in ("id", "title", "status", "delivery_status", "attempt")
+                if key in task
+            }
+            for task in tasks[:20]
+        ]
+        watches = await asyncio.to_thread(forge.watches, pid)
+        project["watch_count"] = len(watches)
+        project["watches"] = watches[:10]
+        return project
+    if name == "send_project_message":
+        body = models.Send(**args)
+        return await runtime.send(pid, body.request_id, "neko", body.text)
+    if name == "control_project" and set(args) == {"expected_revision", "action"}:
+        return await runtime.update(pid, models.Update(**args))
+    if name == "update_project" and "action" not in args:
+        return await runtime.update(pid, models.Update(**args), owner=owner)
+    raise ValueError
