@@ -159,62 +159,62 @@
         "default": "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]",
         "maxLength": 2048,
         "x-tier": "advanced",
-        "x-group": "感知策略"
+        "x-group": "同步与提醒"
       },
       "poll_enabled": {
         "type": "boolean",
-        "title": "启用后台增量感知",
+        "title": "启用后台自动检查",
         "default": false,
         "x-tier": "primary",
-        "x-group": "感知策略"
+        "x-group": "同步与提醒"
       },
       "poll_interval_sec": {
         "type": "integer",
-        "title": "感知间隔（秒）",
+        "title": "检查间隔（秒）",
         "default": 180,
         "minimum": 30,
         "maximum": 3600,
         "x-tier": "advanced",
-        "x-group": "感知策略"
+        "x-group": "同步与提醒"
       },
       "min_wakeup_interval_sec": {
         "type": "integer",
-        "title": "同项目最小唤醒间隔（秒）",
-        "description": "冷静期内的新动态会静默合并，到点一次投递，避免高频打断。",
+        "title": "同会话最小提醒间隔（秒）",
+        "description": "间隔内的新动态会自动合并，到时间后一次发送，避免频繁打断。",
         "default": 300,
         "minimum": 0,
         "maximum": 3600,
         "x-tier": "advanced",
-        "x-group": "感知策略"
+        "x-group": "同步与提醒"
       },
       "max_delivery_attempts": {
         "type": "integer",
-        "title": "单批最大补投次数",
-        "description": "超过后停止自动唤醒并转为待处理提醒，防止死循环。",
+        "title": "失败后最多重试次数",
+        "description": "超过上限后停止自动重试，并转为待处理提醒，避免反复触发。",
         "default": 2,
         "minimum": 1,
         "maximum": 5,
         "x-tier": "advanced",
-        "x-group": "感知策略"
+        "x-group": "同步与提醒"
       },
       "peer_presence_enabled": {
         "type": "boolean",
-        "title": "启用旁路执行态观察（可选）",
-        "description": "可选接入第三方只读 HTTPS 看板，用于展示对方在忙状态、抑制重复催单与补漏静默等待。",
+        "title": "启用外部任务看板状态（可选）",
+        "description": "可选接入第三方只读 HTTPS 任务看板，用于查看对方是否正在处理，减少重复提醒。",
         "default": false,
         "x-tier": "advanced",
-        "x-group": "旁路观察（可选）",
+        "x-group": "外部任务看板（可选）",
         "x-collapsed": true
       },
       "peer_presence_url": {
         "type": "string",
-        "title": "旁路看板地址（HTTPS，不含口令）",
+        "title": "任务看板地址（HTTPS，不含口令）",
         "description": "请仅填写 HTTPS 基础地址（勿将访问口令拼在 URL 中）。",
         "default": "",
         "maxLength": 512,
         "x-widget": "url",
         "x-tier": "advanced",
-        "x-group": "旁路观察（可选）",
+        "x-group": "外部任务看板（可选）",
         "x-visible-when": {
           "peer_presence_enabled": [
             true
@@ -223,12 +223,12 @@
       },
       "peer_presence_key": {
         "type": "string",
-        "title": "旁路访问令牌（可选）",
-        "description": "通过 Authorization Bearer Header 鉴权，单独加密保存并全局脱敏。",
+        "title": "任务看板访问令牌（可选）",
+        "description": "通过请求头鉴权，单独加密保存且不会出现在日志中。",
         "x-secret": true,
         "maxLength": 256,
         "x-tier": "advanced",
-        "x-group": "旁路观察（可选）",
+        "x-group": "外部任务看板（可选）",
         "x-visible-when": {
           "peer_presence_enabled": [
             true
@@ -258,7 +258,7 @@
   "tools": [
     {
       "name": "watch_external",
-      "description": "将一个或多个 GitLab/GitHub Issue/PR/MR 链接绑定到指定项目会话进行增量跟进（冷启动只建基线，不回放历史）。",
+      "description": "将一个或多个 GitLab/GitHub Issue、PR 或 MR 链接绑定到指定会话持续跟进（首次绑定默认只记录当前位置，不重复推送历史评论）。",
       "risk_level": "L1",
       "exposure": "secondary",
       "uses_network": true,
@@ -285,7 +285,7 @@
           },
           "establish_baseline": {
             "type": "boolean",
-            "description": "默认 true：首次绑定立即拉取最新游标作为基线，避免历史洪水。"
+            "description": "默认 true：首次绑定时仅记录当前最新位置，不推送历史评论。"
           }
         },
         "required": [
@@ -345,7 +345,7 @@
     },
     {
       "name": "poll_external",
-      "description": "立即执行一次只读增量感知，写入本地事件并按归属投递给已订阅项目会话。",
+      "description": "立即执行一次只读同步检查，写入新动态并按归属通知对应会话。",
       "risk_level": "L1",
       "exposure": "secondary",
       "uses_network": true,
@@ -364,7 +364,7 @@
     },
     {
       "name": "ack_events",
-      "description": "在主会话处理完一批外部事件后将其核销为 done，推进两段式游标并避免重复唤醒。",
+      "description": "在会话处理完一批外部动态后将其标记为已处理，避免重复提醒。",
       "risk_level": "L1",
       "exposure": "secondary",
       "uses_network": false,

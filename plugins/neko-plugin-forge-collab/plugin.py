@@ -438,7 +438,7 @@ class ForgeCollabPlugin(PluginBase):
         @router.post("/poll")
         async def poll_now():
             if self.sensor is None:
-                raise HTTPException(503, "感官器未就绪")
+                raise HTTPException(503, "同步服务未就绪")
             res = await self.sensor.poll_once()
             if res.get("new_events"):
                 self._invalidate_digest()
@@ -516,7 +516,7 @@ class ForgeCollabPlugin(PluginBase):
 
     async def sync_now(self) -> ActionResult:
         if self.sensor is None:
-            return ActionResult(False, error="感官器未初始化")
+            return ActionResult(False, error="同步服务未初始化")
         res = await self.sensor.poll_once()
         if not res["ok"]:
             return ActionResult(False, error=safe_text(str(res.get("error", "同步失败"))))
@@ -530,7 +530,7 @@ class ForgeCollabPlugin(PluginBase):
 
     async def test_connection(self) -> ActionResult:
         if self.sensor is None:
-            return ActionResult(False, error="感官器未初始化")
+            return ActionResult(False, error="同步服务未初始化")
         sources = list(self.sensor.sources.values())
         if not sources:
             return ActionResult(False, error="请启用 GitLab 或 GitHub")

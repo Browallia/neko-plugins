@@ -71,7 +71,7 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-forge-collab-0.2.0.tar.gz",
-      "sha256": "a5d460d42142a5c55f63549ee43c3e22441633db1be1f00ef65f8dd8bdb26832"
+      "sha256": "3d22ba54d9130c84d2945330e479541aabf318e1332a09781e11754f5f0043a6"
     },
     {
       "id": "neko-plugin-tunnel",
