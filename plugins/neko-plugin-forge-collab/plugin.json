@@ -3,7 +3,7 @@
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作与外部跟进",
   "version": "0.2.0",
-  "description": "基于 GitLab / GitHub 的异步外部协作感官层，零 LLM 增量感知评论、裂变 MR/PR 与 CI 变化，防停球、防乒乓并唤醒主会话处理。",
+  "description": "自动跟进 GitLab 和 GitHub 的 Issue、PR/MR 评论、评审与 CI 状态，有新动态时通知对应会话处理。",
   "author": {
     "name": "Neko PA contributors"
   },

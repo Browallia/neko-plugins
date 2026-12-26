@@ -38,6 +38,18 @@
       "sha256": "b310f536d4fbb3441be5f6c22df603ec572579ae4f755d02bfc06fac6c19069d"
     },
     {
+      "id": "neko-plugin-custom-theme",
+      "name": "自定义主题",
+      "description": "一块干净的外观底板。启用后可自由定制配色、字体、圆角、头像插画、思考提示语与界面质感，不绑定固定皮肤。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "1.0.0",
+      "min_pa_version": "1.5.0",
+      "runtime_type": "static_theme",
+      "download_url": "dist/neko-plugin-custom-theme-1.0.0.tar.gz",
+      "sha256": "349b5da0cd9bb33ae6762fb4fcc7d46b610904d1421ea69d51c2aeb4f26717b0"
+    },
+    {
       "id": "neko-plugin-dev-projects",
       "name": "研发项目与桌面伴侣",
       "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",
@@ -52,14 +64,14 @@
     {
       "id": "neko-plugin-forge-collab",
       "name": "Git 协作与外部跟进",
-      "description": "基于 GitLab / GitHub 的异步外部协作感官层，零 LLM 增量感知评论、裂变 MR/PR 与 CI 变化，防停球、防乒乓并唤醒主会话处理。",
+      "description": "自动跟进 GitLab 和 GitHub 的 Issue、PR/MR 评论、评审与 CI 状态，有新动态时通知对应会话处理。",
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "0.2.0",
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-forge-collab-0.2.0.tar.gz",
-      "sha256": "3ed890d76be8e7eb01ae35a769b2fde6bf2bea8ae20d3dd35c517a0dd7c22bac"
+      "sha256": "a5d460d42142a5c55f63549ee43c3e22441633db1be1f00ef65f8dd8bdb26832"
     },
     {
       "id": "neko-plugin-tunnel",
