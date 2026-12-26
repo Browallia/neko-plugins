@@ -1,5 +1,6 @@
 """Each loaded package has its own module namespace and host ports."""
 
+import asyncio
 import sqlite3
 from contextlib import closing, contextmanager
 
@@ -8,6 +9,7 @@ from neko_plugin_sdk import PluginContext
 from .schema import ensure_schema
 
 ctx: PluginContext
+loop: asyncio.AbstractEventLoop
 
 
 def initialize(context):

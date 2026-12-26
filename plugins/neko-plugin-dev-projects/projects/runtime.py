@@ -1,6 +1,7 @@
 """Durable, per-conversation inboxes with a single gateway event loop."""
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -16,6 +17,89 @@ from .touches import check_writers
 
 logger = logging.getLogger(__name__)
 _workers = {}
+_external_batches: dict[tuple[str, str], tuple[str, list[str]]] = {}
+_thread_workers = {}
+_ISSUE_URL_RE = re.compile(
+    r"https?://[^\s<>()\[\]\"'`]+/(?:-/issues/\d+|issues/\d+)"
+)
+
+
+def register_external_batch(pid, request_id, event_keys, target_id):
+    key = (pid, request_id)
+    if key in _external_batches:
+        return False
+    _external_batches[key] = (target_id, event_keys)
+    return True
+
+
+def _settle(target_id, request_id, event_keys, status):
+    # The host rejects A -> B -> A. A terminal receipt is a new root event,
+    # including immediate archive checks and acknowledgements of stale retries.
+    contextvars.Context().run(
+        host.ctx.emit_domain_event,
+        "dev_projects.delivery_settled",
+        dict(
+            target_id=target_id,
+            request_id=request_id,
+            event_keys=event_keys,
+            status=status if status in ("done", "archived") else "failed",
+        ),
+    )
+
+
+def settle_project_batch(pid, request_id, status):
+    batch = _external_batches.pop((pid, request_id), None)
+    if batch:
+        target_id, keys = batch
+        _settle(target_id, request_id, keys, status)
+
+
+def settle_batch_now(target_id, request_id, event_keys, status):
+    """Emit a root-context delivery_settled receipt without needing prior registration."""
+    _settle(target_id, request_id, event_keys, status)
+
+
+async def start_thread_batch(thread_id, request_id, event_keys, message):
+    target_id = "thread:" + thread_id
+    try:
+        cwd = await asyncio.to_thread(codex_sync.native_thread_cwd, thread_id)
+    except Exception:
+        _settle(target_id, request_id, event_keys, "failed")
+        return
+    if cwd is None:
+        _settle(target_id, request_id, event_keys, "archived")
+        return
+
+    # Serialize native resumes without creating any project or desktop_threads row.
+    if thread_id in _thread_workers:
+        _, pending = _thread_workers[thread_id]
+        pending.setdefault(request_id, (event_keys, message))
+        return
+    pending = {request_id: (event_keys, message)}
+
+    async def drain():
+        try:
+            while pending:
+                rid = next(iter(pending))
+                keys, text = pending[rid]
+                try:
+                    # Queued turns may have been archived while the previous turn ran.
+                    path = cwd
+                    if rid != request_id:
+                        path = await asyncio.to_thread(codex_sync.native_thread_cwd, thread_id)
+                    if path is None:
+                        status = "archived"
+                    else:
+                        status = await desktop_bridge.send_thread_turn(thread_id, text, path)
+                except Exception:
+                    status = "failed"
+                del pending[rid]
+                _settle(target_id, rid, keys, status)
+        finally:
+            _thread_workers.pop(thread_id, None)
+
+    task = asyncio.create_task(drain(), context=contextvars.Context())
+    _thread_workers[thread_id] = (task, pending)
 
 
 def message(row):
@@ -84,6 +168,30 @@ def enqueue(db, pid, sid, rid, text, mode, reply_to=None):
             quoted_text,
         ),
     ).fetchone()
+
+
+def batch_message_status(pid, request_ids):
+    """Check existing anchor messages across base_request_id and all prior retry attempts."""
+    with store.database() as db:
+        project = store.load(db, pid)
+        if project["archived_at"]:
+            return "archived"
+        ids = [rid for rid in request_ids if isinstance(rid, str) and rid]
+        if not ids:
+            return None
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            f"""SELECT status FROM project_messages
+                WHERE project_id=? AND slot_id='' AND role='user' AND request_id IN ({placeholders})
+                ORDER BY id DESC""",
+            (pid, *ids),
+        ).fetchall()
+        statuses = [row["status"] for row in rows]
+        if "done" in statuses:
+            return "done"
+        if any(st in ("queued", "running") for st in statuses):
+            return "running"
+        return statuses[0] if statuses else None
 
 
 def enqueue_message(pid, sid, body):
@@ -160,6 +268,7 @@ def dispatch(pid, body):
             for spec in body.slots:
                 enqueue(db, pid, spec.slot_id, str(uuid4()), spec.task, "queue")
         cleanup.pop_all()
+    store.report_branches(project, new)
     return store.detail(project)
 
 
@@ -466,6 +575,15 @@ class Conversation:
         self.pending_result = None
         self.active = False
         self.emit("turn_done", status=status)
+        if not self.sid:
+            settle_project_batch(self.pid, self.row["request_id"], status)
+            if status == "done" and text:
+                urls = list(dict.fromkeys(_ISSUE_URL_RE.findall(text)))
+                if urls:
+                    host.ctx.emit_domain_event(
+                        "dev_projects.watch_requested",
+                        {"target_id": "project:" + self.pid, "urls": urls[:10], "mode": "auto"},
+                    )
         for sid in waiting:
             if not self.cancel.is_set():
                 start(self.pid, sid, self.executor)
@@ -604,6 +722,11 @@ async def lifespan():
         yield
     finally:
         # Let adapters shut down their native subprocesses before providers exit.
+        native = [task for task, _ in _thread_workers.values()]
+        for task in native:
+            task.cancel()
+        if native:
+            await asyncio.gather(*native, return_exceptions=True)
         workers = list(_workers.values())
         for worker in workers:
             worker.cancel.set()

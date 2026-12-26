@@ -1,0 +1,411 @@
+{
+  "schema_version": "2.0",
+  "id": "neko-plugin-forge-collab",
+  "name": "Git 协作与外部跟进",
+  "version": "0.2.0",
+  "description": "自动跟进 GitLab 和 GitHub 的 Issue、PR/MR 评论、评审与 CI 状态，有新动态时通知对应会话处理。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "1.5.0",
+  "repository": "https://github.com/Browallia/neko-plugins",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:ForgeCollabPlugin",
+    "timeout_sec": 30
+  },
+  "capabilities": [
+    "api",
+    "attention",
+    "hooks",
+    "tools",
+    "skills",
+    "digest",
+    "ui_slots"
+  ],
+  "permissions": [
+    "storage:own",
+    "secrets:own",
+    "attention:publish",
+    "events:publish:forge_collab.batch_ready",
+    "events:publish:forge_collab.watches_updated",
+    "events:subscribe:dev_projects.delivery_settled",
+    "events:subscribe:dev_projects.branch_watch_requested",
+    "events:subscribe:dev_projects.watch_requested",
+    "events:subscribe:dev_projects.unwatch_requested",
+    "network:outbound:*",
+    "network:private"
+  ],
+  "hooks": [
+    {
+      "event": "dev_projects.branch_watch_requested",
+      "handler": "on_branch_watch_requested"
+    },
+    {
+      "event": "dev_projects.delivery_settled",
+      "handler": "on_delivery_settled"
+    },
+    {
+      "event": "dev_projects.watch_requested",
+      "handler": "on_watch_requested"
+    },
+    {
+      "event": "dev_projects.unwatch_requested",
+      "handler": "on_unwatch_requested"
+    }
+  ],
+  "docs": {
+    "entry": "docs/guide.md",
+    "title": "快速上手与协作约定"
+  },
+  "bundled_skills": [
+    "skills/forge-collab.md"
+  ],
+  "digest": {
+    "domain": "dev",
+    "scopes": {
+      "daily": {
+        "enabled_by_default": true,
+        "title": "外部协作跟进",
+        "icon": "git-merge",
+        "supports_history": false,
+        "target_offset_days": 0
+      },
+      "weekly": {
+        "enabled_by_default": true,
+        "title": "外部协作跟进",
+        "icon": "git-merge",
+        "supports_history": false
+      }
+    }
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "gitlab_enabled": {
+        "type": "boolean",
+        "title": "启用 GitLab",
+        "description": "开启后自动检查已绑定的 GitLab Issue、MR 评论与 CI 状态。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "GitLab"
+      },
+      "gitlab_base_url": {
+        "type": "string",
+        "title": "GitLab 实例地址",
+        "description": "填写 GitLab 的 HTTPS 根地址，例如官方站或公司自建地址。",
+        "x-placeholder": "https://gitlab.com",
+        "default": "https://gitlab.com",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-tier": "primary",
+        "x-group": "GitLab",
+        "x-visible-when": {"gitlab_enabled": [true]}
+      },
+      "gitlab_access_token": {
+        "type": "string",
+        "title": "GitLab 只读令牌",
+        "description": "在 GitLab 个人设置中创建仅含只读 API 权限的访问令牌，凭证会单独加密保存。",
+        "x-placeholder": "glpat-...",
+        "x-secret": true,
+        "maxLength": 512,
+        "x-tier": "primary",
+        "x-group": "GitLab",
+        "x-visible-when": {"gitlab_enabled": [true]}
+      },
+      "gitlab_username": {
+        "type": "string",
+        "title": "GitLab 用户名（可选）",
+        "description": "用于忽略本人发出的评论，避免重复提醒；留空时会在首次同步自动识别。",
+        "x-placeholder": "留空自动识别",
+        "default": "",
+        "maxLength": 128,
+        "x-tier": "advanced",
+        "x-group": "GitLab",
+        "x-visible-when": {"gitlab_enabled": [true]}
+      },
+      "github_enabled": {
+        "type": "boolean",
+        "title": "启用 GitHub",
+        "description": "开启后自动检查已绑定的 GitHub Issue、PR 评论、评审与 CI 状态。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "GitHub"
+      },
+      "github_base_url": {
+        "type": "string",
+        "title": "GitHub API 地址",
+        "description": "普通 GitHub 用户保持默认即可；使用企业自建实例时改为对应的 HTTPS API 地址。",
+        "x-placeholder": "https://api.github.com",
+        "default": "https://api.github.com",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-tier": "advanced",
+        "x-group": "GitHub",
+        "x-visible-when": {"github_enabled": [true]}
+      },
+      "github_access_token": {
+        "type": "string",
+        "title": "GitHub 只读令牌",
+        "description": "需要通知、仓库、PR 和 Checks 读取权限。",
+        "x-placeholder": "github_pat_...",
+        "x-secret": true,
+        "maxLength": 512,
+        "x-tier": "primary",
+        "x-group": "GitHub",
+        "x-visible-when": {"github_enabled": [true]}
+      },
+      "github_username": {
+        "type": "string",
+        "title": "GitHub 用户名（可选）",
+        "description": "用于忽略本人发出的评论，避免重复提醒；留空时会在首次同步自动识别。",
+        "x-placeholder": "留空自动识别",
+        "default": "",
+        "maxLength": 128,
+        "x-tier": "advanced",
+        "x-group": "GitHub",
+        "x-visible-when": {"github_enabled": [true]}
+      },
+      "ignored_bots": {
+        "type": "string",
+        "title": "忽略普通评论的机器人（逗号分隔）",
+        "description": "这些机器人发出的普通评论不会触发提醒，但代码行评审与 CI 失败仍会通知。",
+        "x-placeholder": "dependabot[bot], renovate[bot]",
+        "default": "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]",
+        "maxLength": 2048,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "poll_enabled": {
+        "type": "boolean",
+        "title": "启用后台自动检查",
+        "description": "开启后按固定间隔静默检查更新，没有新动态时不消耗模型额度。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "同步与提醒"
+      },
+      "poll_interval_sec": {
+        "type": "integer",
+        "title": "检查间隔（秒）",
+        "description": "后台每隔多少秒检查一次远端更新，默认 180 秒。",
+        "default": 180,
+        "minimum": 30,
+        "maximum": 3600,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "min_wakeup_interval_sec": {
+        "type": "integer",
+        "title": "同会话最小提醒间隔（秒）",
+        "description": "间隔内的新动态会自动合并，到时间后一次发送，避免频繁打断。",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 3600,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "max_delivery_attempts": {
+        "type": "integer",
+        "title": "失败后最多重试次数",
+        "description": "超过上限后停止自动重试，并转为待处理提醒，避免反复触发。",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 5,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "peer_presence_enabled": {
+        "type": "boolean",
+        "title": "启用外部任务看板状态（可选）",
+        "description": "可选接入第三方只读 HTTPS 任务看板，用于查看对方是否正在处理，减少重复提醒。",
+        "default": false,
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-collapsed": true
+      },
+      "peer_presence_url": {
+        "type": "string",
+        "title": "任务看板地址（HTTPS，不含口令）",
+        "description": "请仅填写 HTTPS 基础地址（勿将访问口令拼在 URL 中）。",
+        "x-placeholder": "https://tasks.example.com/board",
+        "default": "",
+        "maxLength": 512,
+        "x-widget": "url",
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-visible-when": {
+          "peer_presence_enabled": [
+            true
+          ]
+        }
+      },
+      "peer_presence_key": {
+        "type": "string",
+        "title": "任务看板访问令牌（可选）",
+        "description": "通过请求头鉴权，单独加密保存且不会出现在日志中。",
+        "x-placeholder": "可选，留空表示无需令牌",
+        "x-secret": true,
+        "maxLength": 256,
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-visible-when": {
+          "peer_presence_enabled": [
+            true
+          ]
+        }
+      }
+    }
+  },
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "mode": "status_panel",
+      "actions": [
+        {
+          "id": "sync_now",
+          "label": "立即同步",
+          "tier": "primary"
+        },
+        {
+          "id": "test_connection",
+          "label": "检测连接",
+          "tier": "secondary"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "watch_external",
+      "description": "将一个或多个 GitLab/GitHub Issue、PR 或 MR 链接绑定到指定会话持续跟进（首次绑定默认只记录当前位置，不重复推送历史评论）。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "uses_network": true,
+      "side_effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "description": "project:<id>、旧项目 ID 或 thread:<codex_thread_id>"
+          },
+          "intent": {
+            "type": "string",
+            "enum": ["own_pr", "delegate", "dependency", "mention_only"],
+            "description": "自己的 PR、委派、依赖或仅关注提及；留空按作者和对象类型推导。"
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "establish_baseline": {
+            "type": "boolean",
+            "description": "默认 true：首次绑定时仅记录当前最新位置，不推送历史评论。"
+          }
+        },
+        "required": [
+          "target_id",
+          "urls"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "unwatch_external",
+      "description": "取消指定外部 Issue/PR/MR 链接的跟踪绑定。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "uses_network": false,
+      "side_effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string"
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 20
+          }
+        },
+        "required": [
+          "target_id",
+          "urls"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_watches",
+      "description": "列出当前已绑定的外部 Issue/PR/MR 及其最新游标和待处理事件数。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "uses_network": false,
+      "side_effect": "none",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "description": "可选，仅筛选某个项目或会话的绑定"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "poll_external",
+      "description": "立即执行一次只读同步检查，写入新动态并按归属通知对应会话。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "uses_network": true,
+      "side_effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "description": "可选，仅返回该归属项目的待处理事件"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ack_events",
+      "description": "在会话处理完一批外部动态后将其标记为已处理，避免重复提醒。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "uses_network": false,
+      "side_effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "event_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          }
+        },
+        "required": [
+          "event_keys"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

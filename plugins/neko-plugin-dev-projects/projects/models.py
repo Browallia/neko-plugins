@@ -72,12 +72,23 @@ class Blocker(Body):
     created_at: str | None = None
 
 
+class Track(Body):
+    id: Name
+    title: Text
+    status: Literal["planned", "active", "blocked", "done"] = "active"
+    depends_on: list[Name] = []
+    refs: list[Text] = []
+    slot_ids: list[Name] = []
+    note: Prose | None = None
+
+
 class Patch(Body):
     title: Text | None = None
     intent: str | None = None
     invariants: list[str] | None = None
     contracts: list[Prose] | None = None
     criteria: list[Criterion] | None = None
+    tracks: list[Track] | None = None
     active_gate: Gate | None = None
     open_blockers: list[Blocker] | None = None
 
@@ -145,6 +156,14 @@ class Dispatch(Revision):
 
 class Integrate(Revision):
     verify_criteria: list[Text] = []
+
+
+class ExternalUrls(Body):
+    urls: list[Text] = Field(min_length=1, max_length=20)
+
+
+class WatchExternal(ExternalUrls):
+    intent: Literal["own_pr", "delegate", "dependency", "mention_only"] | None = None
 
 
 class Send(Body):

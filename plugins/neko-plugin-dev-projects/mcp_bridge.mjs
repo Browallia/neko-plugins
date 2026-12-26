@@ -39,6 +39,22 @@ route("state", "PATCH", room + "/state", {
 route("dispatch", "POST", room + "/slots", { ...revision, slots: array(object) },
   ["expected_revision", "slots"], "Dispatch slots with slot_id, task, criteria_ids and touches.");
 route("integrate", "POST", slot + "/integrate", { ...revision, verify_criteria: array(text) }, ["expected_revision"]);
+route(
+  "watch_external",
+  "POST",
+  room + "/watch-external",
+  { urls: array(text), intent: { enum: ["own_pr", "delegate", "dependency", "mention_only"] } },
+  ["urls"],
+  "Bind GitLab/GitHub Issue or MR/PR URLs to this project. Omit intent to infer it from the author and object type.",
+);
+route(
+  "unwatch_external",
+  "POST",
+  room + "/unwatch-external",
+  { urls: array(text) },
+  ["urls"],
+  "Ignore/unbind unrelated external GitLab/GitHub Issue or MR/PR URLs from this project.",
+);
 route("inspect", "GET", slot + "/diff", { path: text }, ["path"], "Inspect a slot file diff.");
 route("close", "PATCH", room + "/state", revision, ["expected_revision"], "Archive this project.");
 route("messages", "GET", room + "/messages", { cursor: integer, limit: integer });

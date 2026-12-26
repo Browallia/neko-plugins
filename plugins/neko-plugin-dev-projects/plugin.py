@@ -1,9 +1,12 @@
 import asyncio
+import contextvars
 import plistlib
 import re
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
 
@@ -66,6 +69,7 @@ class Companion(PluginBase):
         return api.router
 
     async def on_load(self):
+        host.loop = asyncio.get_running_loop()
         await asyncio.to_thread(host.initialize, self.ctx)
         session = runtime.lifespan()
         await session.__aenter__()
@@ -231,6 +235,92 @@ class Companion(PluginBase):
         ):
             return None
         return await asyncio.to_thread(project_digest, request)
+
+    async def on_forge_watches_updated(self, event, data):
+        pid = str(data.get("project_id") or "").strip().removeprefix("project:")
+        watches = data.get("watches")
+        if pid and isinstance(watches, list):
+            await asyncio.to_thread(
+                api.set_external_watches, pid, [w for w in watches if isinstance(w, dict)]
+            )
+
+    async def on_forge_batch(self, event, data):
+        target_id = str(data.get("target_id") or "").strip()
+        message = str(data.get("message") or "").strip()
+        event_keys = [
+            str(k) for k in (data.get("event_keys") or []) if isinstance(k, str) and k
+        ]
+        if not target_id or not message or not event_keys:
+            return
+        raw_attempt = data.get("attempt")
+        attempt = raw_attempt if isinstance(raw_attempt, int) and raw_attempt > 1 else 1
+        base_seed = f"forge:{target_id}:" + ",".join(sorted(event_keys))
+        base_request_id = str(uuid5(NAMESPACE_URL, base_seed))
+        request_id = str(
+            uuid5(NAMESPACE_URL, base_seed + (f":a{attempt}" if attempt > 1 else ""))
+        )
+        if target_id.startswith("thread:"):
+            thread_id = target_id.removeprefix("thread:")
+            if thread_id:
+                await runtime.start_thread_batch(thread_id, request_id, event_keys, message)
+            return
+        pid = target_id.removeprefix("project:")
+        if not pid or ":" in pid:
+            return
+        if attempt > 1:
+            prior_ids = [base_request_id] + [
+                str(uuid5(NAMESPACE_URL, base_seed + f":a{n}")) for n in range(2, attempt)
+            ]
+            try:
+                prior_status = await asyncio.to_thread(
+                    runtime.batch_message_status, pid, prior_ids
+                )
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    runtime.settle_batch_now(target_id, request_id, event_keys, "archived")
+                return
+            except sqlite3.Error:
+                return
+            if prior_status == "archived":
+                runtime.settle_batch_now(target_id, request_id, event_keys, "archived")
+                return
+            if prior_status == "done":
+                runtime.settle_batch_now(target_id, request_id, event_keys, "done")
+                return
+            if prior_status in ("queued", "running"):
+                return
+        # An existing worker may claim the message as soon as enqueue commits.
+        if not runtime.register_external_batch(pid, request_id, event_keys, target_id):
+            return
+        try:
+            body = models.Send(text=message, request_id=request_id, mode="queue")
+            result = await asyncio.to_thread(runtime.enqueue_message, pid, "", body)
+        except HTTPException as exc:
+            archived = exc.status_code == 404 or (
+                exc.status_code == 409 and "恢复项目" in str(exc.detail)
+            )
+            runtime.settle_project_batch(pid, request_id, "archived" if archived else "failed")
+            return
+        except (sqlite3.Error, ValueError):
+            runtime.settle_project_batch(pid, request_id, "failed")
+            return
+        if result.get("deduplicated"):
+            # A retry after a lost acknowledgement must not replay a finished turn.
+            status = result["message"]["status"]
+            if status in ("done", "failed"):
+                runtime.settle_project_batch(pid, request_id, status)
+        else:
+            # Start the project anchor turn in a fresh context so its async terminal
+            # delivery_settled / watch_requested events are independent root events.
+            loop = asyncio.get_running_loop()
+            loop.call_soon(
+                runtime.start,
+                pid,
+                "",
+                self.ctx.runtime.run_turn,
+                False,
+                context=contextvars.Context(),
+            )
 
 
 def project_digest(request: DigestRequest) -> DigestItem | None:

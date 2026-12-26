@@ -8,7 +8,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import briefs, codex_sync, desktop, git_workspace, host, models, runtime, store
+from . import (
+    briefs,
+    codex_sync,
+    desktop,
+    desktop_bridge,
+    git_workspace,
+    host,
+    models,
+    runtime,
+    store,
+)
 
 
 class ProjectRoute(APIRoute):
@@ -131,6 +141,61 @@ async def integrate(project_id: str, slot_id: str, body: models.Integrate):
     return result
 
 
+def set_external_watches(project_id: str, watches: list[dict]) -> None:
+    import json
+
+    payload = json.dumps(list(watches)[:50], ensure_ascii=False)
+    with store.database(True) as db:
+        exists = db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+        if not exists:
+            return
+        db.execute(
+            """INSERT INTO external_watches(project_id, watches_json, updated_at)
+               VALUES(?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET
+                 watches_json=excluded.watches_json,
+                 updated_at=excluded.updated_at""",
+            (project_id, payload, store.now()),
+        )
+
+
+@router.get("/{project_id}/external-watches")
+def external_watches(project_id: str):
+    import json
+
+    store.read(project_id)
+    with store.database() as db:
+        row = db.execute(
+            "SELECT watches_json FROM external_watches WHERE project_id=?",
+            (project_id,),
+        ).fetchone()
+    try:
+        items = json.loads(row["watches_json"]) if row else []
+    except ValueError:
+        items = []
+    return {"ok": True, "watches": items if isinstance(items, list) else []}
+
+
+@router.post("/{project_id}/watch-external")
+async def watch_external(project_id: str, body: models.WatchExternal):
+    await asyncio.to_thread(store.read, project_id)
+    scheduled = host.ctx.emit_domain_event(
+        "dev_projects.watch_requested",
+        {"target_id": "project:" + project_id, "mode": "explicit", **body.model_dump(exclude_none=True)},
+    )
+    return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
+
+
+@router.post("/{project_id}/unwatch-external")
+async def unwatch_external(project_id: str, body: models.ExternalUrls):
+    await asyncio.to_thread(store.read, project_id)
+    scheduled = host.ctx.emit_domain_event(
+        "dev_projects.unwatch_requested",
+        {"target_id": "project:" + project_id, "urls": list(body.urls)},
+    )
+    return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
+
+
 @router.get("/{project_id}/slots/{slot_id}/diff")
 def diff(project_id: str, slot_id: str, path: str):
     p = store.read(project_id)
@@ -147,6 +212,10 @@ def messages(
     return runtime.feed(project_id, cursor, limit)
 
 
+@router.get("/{project_id}/live")
+async def live_status(project_id: str):
+    project = await asyncio.to_thread(store.read, project_id)
+    return await desktop_bridge.fetch_live_status(project)
 async def send(project_id, slot_id, body):
     result = await asyncio.to_thread(runtime.enqueue_message, project_id, slot_id, body)
     if not result["deduplicated"]:

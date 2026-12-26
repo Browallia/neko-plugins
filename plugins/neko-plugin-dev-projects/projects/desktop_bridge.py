@@ -1,4 +1,4 @@
-"""Direct bridge to a live Codex Desktop Squad anchor session when active locally."""
+"""Deliver turns to native Codex threads and live Desktop Squad anchors."""
 
 import asyncio
 import json
@@ -105,6 +105,48 @@ def _map_activity(raw: dict) -> dict | None:
         "summary": summary,
         "status": status,
     }
+
+
+async def send_thread_turn(thread_id: str, message: str, cwd: str) -> str:
+    """A non-Squad thread has no Studio endpoint. Resume only this app-server ID."""
+    prompt = redact_secrets(message)
+    task = dict(
+        title="Forge",
+        prompt=prompt,
+        _followup_prompt=prompt,
+        main=True,
+        auxiliary=True,
+        task_mode="review",
+        workdir=cwd,
+        target_provider="codex",
+        target_model="default",
+        native_session_id=thread_id,
+        require_session=True,
+    )
+    cancel = asyncio.Event()
+
+    async def ignore(_):
+        pass
+
+    async def check_session(actual):
+        if actual != thread_id:
+            cancel.set()
+            raise ValueError("原生会话不匹配")
+
+    result = await host.ctx.runtime.run_turn(
+        task,
+        [{"role": "user", "content": prompt}],
+        ignore,
+        cancel,
+        on_session=check_session,
+        on_delta=ignore,
+        on_step=ignore,
+        control=None,
+    )
+    actual = result.meta.get("native_session_id") or result.meta.get("thread_id")
+    if result.error or not result.text or cancel.is_set() or (actual and actual != thread_id):
+        return "failed"
+    return "done"
 
 
 async def send_anchor_turn(
@@ -358,3 +400,52 @@ async def _send_anchor_turn(project, row, cancel_event, on_delta, on_step):
         idle_polls = idle_polls + 1 if observed and status in _DONE_STATES else 0
         if idle_polls >= 3:
             return RunnerResult(text=None, error="桌面主会话已结束但未返回文本回复。")
+
+
+async def fetch_live_status(project: dict) -> dict:
+    """Read live turn status for a Codex Desktop anchor session via host-managed ctx.http."""
+    tid = str(project.get("anchor_thread_id") or "").strip()
+    if project.get("anchor_provider") != "codex" or not tid or host.ctx.http is None:
+        return {"status": "idle", "thread_id": tid}
+    target = await asyncio.to_thread(studio_endpoint, project)
+    if target is None:
+        return {"status": "idle", "thread_id": tid}
+    base_url, token = target
+    pid = quote(str(project["id"]), safe="")
+    feed_url = f"{base_url}/squads/{pid}/anchor-feed"
+    try:
+        resp = await host.ctx.http.get(
+            feed_url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=2.5,
+            connect_timeout=1.0,
+            allow_loopback=True,
+            follow_redirects=False,
+        )
+        if resp.status_code >= 400:
+            return {"status": "idle", "thread_id": tid}
+        feed = resp.json()
+    except (PluginHttpError, ValueError):
+        return {"status": "idle", "thread_id": tid}
+    if not isinstance(feed, dict) or feed.get("threadId") != tid:
+        return {"status": "idle", "thread_id": tid}
+    status = str(feed.get("status") or "")
+    if status not in _ACTIVE_STATES:
+        return {"status": "idle", "thread_id": tid}
+    messages = [m for m in (feed.get("messages") or []) if isinstance(m, dict)]
+    last_assistant = next(
+        (m for m in reversed(messages) if m.get("role") == "assistant"), None
+    )
+    raw_acts = (last_assistant or {}).get("activities") or []
+    steps = [
+        mapped
+        for raw in (raw_acts if isinstance(raw_acts, list) else [])
+        if (mapped := _map_activity(raw)) is not None
+    ]
+    return {
+        "status": "running",
+        "thread_id": tid,
+        "step_count": len(steps),
+        "current_step": steps[-1] if steps else None,
+        "recent_steps": steps[-8:],
+    }

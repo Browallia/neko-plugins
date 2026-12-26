@@ -55,11 +55,23 @@
       "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "1.2.1",
-      "min_pa_version": "1.4.0",
+      "latest_version": "1.2.2",
+      "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-1.2.1.tar.gz",
-      "sha256": "e7bc9907515a1c85f0d9ec024b65cba0c199402fce6f926542003cf077e6aee2"
+      "download_url": "dist/neko-plugin-dev-projects-1.2.2.tar.gz",
+      "sha256": "6f4d7a00a55cfeb2127299a86a7698639263275307b1feccfd1acf3025f72920"
+    },
+    {
+      "id": "neko-plugin-forge-collab",
+      "name": "Git 协作与外部跟进",
+      "description": "自动跟进 GitLab 和 GitHub 的 Issue、PR/MR 评论、评审与 CI 状态，有新动态时通知对应会话处理。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "0.2.0",
+      "min_pa_version": "1.5.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-forge-collab-0.2.0.tar.gz",
+      "sha256": "0427d30970f31c39cbc4f8c0481284ee7df34de8ecaf673d513d0021c0e48aad"
     },
     {
       "id": "neko-plugin-tunnel",
