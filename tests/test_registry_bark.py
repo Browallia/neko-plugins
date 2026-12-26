@@ -30,11 +30,11 @@ FORGE_COLLAB = "neko-plugin-forge-collab"
 CONTRACT_VERSIONS = {
     APPLE: ("2.0", "1.4.0"),
     BARK: ("1.0", "1.3.0"),
-    DEV_PROJECTS: ("2.0", "1.4.0"),
+    DEV_PROJECTS: ("2.0", "1.5.0"),
     TUNNEL: ("1.0", "1.3.0"),
     CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
-    FORGE_COLLAB: ("2.0", "1.4.0"),
+    FORGE_COLLAB: ("2.0", "1.5.0"),
 }
 PLUGIN_IDS = set(CONTRACT_VERSIONS)
 
@@ -186,7 +186,7 @@ def test_health_registry_archive_installs_and_loads(root):
 def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
-    assert manifest["min_pa_version"] == "1.4.0"
+    assert manifest["min_pa_version"] == "1.5.0"
     assert manifest["version"] == "1.2.2" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}

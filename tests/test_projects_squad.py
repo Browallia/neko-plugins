@@ -194,6 +194,9 @@ def test_forge_project_settles_original_target_and_reacks_retry(
     # Retry with attempt=2 after a lost acknowledgement must re-ack without replaying the finished turn.
     retry_receipt = forge_batch(client, target, attempt=2)
     assert domain_events[-1] == ("dev_projects.delivery_settled", dict(**retry_receipt, status="done"))
+    # Retry with attempt=3 also inspects prior attempts and does not replay.
+    retry3_receipt = forge_batch(client, target, attempt=3)
+    assert domain_events[-1] == ("dev_projects.delivery_settled", dict(**retry3_receipt, status="done"))
     assert len(client.calls) == 1
     assert not module("runtime")._external_batches
 

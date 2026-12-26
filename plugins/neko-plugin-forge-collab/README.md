@@ -20,7 +20,7 @@
 2. `forge/sources.py`：`GitLabSource`、`GitHubSource` 与可选外部看板适配器 `AiOrgPresence`（只读、TTL 缓存、异常降级）。
 3. `forge/store.py`：在原 `forge_collab.sqlite3` 上增量升级。`forge_watches` 保存对象、意图和游标，`forge_branch_watches` 保存待升级分支，`forge_events` 是投递队列，`forge_meta` 保存收件箱水位、归档标记与按会话记录的 `woke_intents`。
 4. `forge/sensor.py`：按意图过滤，直接通知强制刷新并在缺失对应评论时保留收件箱提醒。按归属合并发送，同一意图首次附完整准则，后续只附一行。
-5. `plugin.py`：Neko 1.4.0 插件入口，发布 `forge_collab.batch_ready`，接收 `dev_projects.delivery_settled`（`done` 核销、`failed` 重试、`archived` 停用目标及其分支订阅）。未路由的批次回退到宿主 `attention`。
+5. `plugin.py`：Neko 1.5.0 插件入口，发布 `forge_collab.batch_ready` 与 `forge_collab.watches_updated`，接收 `dev_projects.delivery_settled`（`done` 核销、`failed` 重试、`archived` 停用目标及其分支订阅）。未路由的批次回退到宿主 `attention`。
 
 ## 可选外部状态看板（`PeerPresence`）
 

@@ -91,6 +91,7 @@ class ForgeCollabPlugin(PluginBase):
         super().__init__(ctx)
         self._card_events = {}
         self.sources: dict[SourceKey, ForgeSource] = {}
+        self._last_watch_digests: dict[str, str] = {}
 
     def _invalidate_digest(self) -> None:
         invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
@@ -162,10 +163,19 @@ class ForgeCollabPlugin(PluginBase):
                 if pid and ":" not in pid:
                     grouped.setdefault(pid, [])
         for pid, items in grouped.items():
-            self.ctx.emit_domain_event(
-                "forge_collab.watches_updated",
-                {"project_id": pid, "watches": items},
-            )
+            bounded = items[:50]
+            digest = json.dumps(bounded, ensure_ascii=False, sort_keys=True)
+            if self._last_watch_digests.get(pid) == digest:
+                continue
+            try:
+                sent = self.ctx.emit_domain_event(
+                    "forge_collab.watches_updated",
+                    {"project_id": pid, "watches": bounded},
+                )
+                if sent:
+                    self._last_watch_digests[pid] = digest
+            except Exception as exc:
+                logger.warning("同步外部跟进摘要失败：%s", safe_text(str(exc))[:140])
 
     def _secret(self, name: str) -> str:
         if self.ctx.secret_vault and self.ctx.secret_vault.has(name):
@@ -184,8 +194,9 @@ class ForgeCollabPlugin(PluginBase):
             base_url = str(cfg.get(prefix + "base_url") or defaults[kind])
             token = self._secret(prefix + "access_token")
             try:
+                is_custom_gh = kind == "github" and base_url.rstrip("/") != defaults["github"]
                 source = (
-                    GitHubSource(base_url, token, http=self.ctx.http)
+                    GitHubSource(base_url, token, http=self.ctx.http, allow_private=is_custom_gh)
                     if kind == "github"
                     else GitLabSource(base_url, token, http=self.ctx.http)
                 )
@@ -641,13 +652,13 @@ class ForgeCollabPlugin(PluginBase):
         }
 
     async def collect_digest(self, request: DigestRequest) -> DigestItem | None:
+        if request.scope not in ("daily", "weekly"):
+            return None
         counts = (
             await asyncio.to_thread(self.store.counts)
             if self.store
             else {"watches": 0, "pending": 0, "unassigned": 0}
         )
-        if request.scope not in ("daily", "weekly"):
-            return None
         return DigestItem(
             section_id="forge_collab",
             title="外部协作跟进",

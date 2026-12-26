@@ -141,17 +141,39 @@ async def integrate(project_id: str, slot_id: str, body: models.Integrate):
     return result
 
 
-_external_watches: dict[str, list[dict]] = {}
-
-
 def set_external_watches(project_id: str, watches: list[dict]) -> None:
-    _external_watches[project_id] = list(watches)
+    import json
+
+    payload = json.dumps(list(watches)[:50], ensure_ascii=False)
+    with store.database(True) as db:
+        exists = db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+        if not exists:
+            return
+        db.execute(
+            """INSERT INTO external_watches(project_id, watches_json, updated_at)
+               VALUES(?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET
+                 watches_json=excluded.watches_json,
+                 updated_at=excluded.updated_at""",
+            (project_id, payload, store.now()),
+        )
 
 
 @router.get("/{project_id}/external-watches")
 def external_watches(project_id: str):
+    import json
+
     store.read(project_id)
-    return {"ok": True, "watches": list(_external_watches.get(project_id, []))}
+    with store.database() as db:
+        row = db.execute(
+            "SELECT watches_json FROM external_watches WHERE project_id=?",
+            (project_id,),
+        ).fetchone()
+    try:
+        items = json.loads(row["watches_json"]) if row else []
+    except ValueError:
+        items = []
+    return {"ok": True, "watches": items if isinstance(items, list) else []}
 
 
 @router.post("/{project_id}/watch-external")

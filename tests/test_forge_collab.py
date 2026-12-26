@@ -33,6 +33,7 @@ from forge.types import (  # noqa: E402
     PeerStatus,
     WorkRef,
 )
+
 from neko_plugin_sdk import PluginHttpError  # noqa: E402
 
 
@@ -1158,3 +1159,64 @@ async def test_304_without_cached_payload_retries_without_etag():
     assert await src.probe_identity() == "alice"
     assert "If-None-Match" in seen_headers[0]
     assert "If-None-Match" not in seen_headers[1]
+
+
+@pytest.mark.anyio
+async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root, tmp_path):
+    """Real EventBus A->B->A guard must not drop attempt=2 delivery_settled receipt."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    host = await new_host(root)
+    try:
+        forge_plugin = await enable(host, FORGE)
+        dev_plugin = await enable(host, DEV_PROJECTS)
+        app = FastAPI()
+        app.include_router(dev_plugin.get_api_router(), prefix="/api/plugins/neko-plugin-dev-projects/api")
+        api_client = TestClient(app)
+        created = api_client.post(
+            "/api/plugins/neko-plugin-dev-projects/api/projects",
+            json={"title": "Chain Test", "repo_path": str(repo), "default_branch": "main"},
+        )
+        assert created.status_code in (200, 201)
+        pid = created.json()["summary"]["id"]
+        rev = created.json()["state"]["revision"]
+        # Archive the project so attempt=2 triggers the immediate archived settlement path
+        # inside dev-projects' EventBus hook (where _CAUSAL_CHAIN contains forge-collab).
+        assert api_client.patch(
+            f"/api/plugins/neko-plugin-dev-projects/api/projects/{pid}/state",
+            json={"expected_revision": rev, "archive": True},
+        ).status_code == 200
+
+        ref = WorkRef("gitlab", "gl.example.com", "a/b", "mr", 77)
+        forge_plugin.store.upsert_watch(ref, f"project:{pid}", intent="own_pr")
+        forge_plugin.store.enqueue_events(
+            [ForgeEvent("ev:chain:1", f"project:{pid}", ref, "comment_added", "new note", {})]
+        )
+        # Mark first attempt delivered, then simulate retry attempt=2 over real EventBus.
+        forge_plugin.store.mark_delivered(["ev:chain:1"])
+        assert forge_plugin.ctx.emit_domain_event(
+            "forge_collab.batch_ready",
+            {
+                "target_id": f"project:{pid}",
+                "event_keys": ["ev:chain:1"],
+                "attempt": 2,
+                "count": 1,
+                "message": "retry message",
+            },
+        ) is True
+
+        for _ in range(50):
+            if forge_plugin.store.has_meta(f"archived:project:{pid}"):
+                break
+            await asyncio.sleep(0.02)
+        assert forge_plugin.store.has_meta(f"archived:project:{pid}")
+        assert forge_plugin.store.pending_events(target_id=f"project:{pid}") == []
+    finally:
+        await host.close()

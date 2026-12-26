@@ -146,8 +146,8 @@ export function RoadmapSheet({ client, room, selectSlot, close }: RoadmapProps) 
   return <ProjectSheet title="交付路线图" close={close}>
     <div className="pr-rm-head">
       <small>
-        {tracks.length ? `${tracks.filter(t => t.status === "done").length}/${tracks.length} 条线完成` : "按实时外部 MR 自动汇总"}
-        {watches.length ? ` · 外部 MR 已合 ${mergedCount} / 在途 ${openWatches.length}` : ""}
+        {tracks.length ? `${tracks.filter(t => t.status === "done").length}/${tracks.length} 条线完成` : "按实时外部 PR/MR 自动汇总"}
+        {watches.length ? ` · 外部 PR/MR 已合 ${mergedCount} / 进行中 ${openWatches.length}` : ""}
       </small>
       <button type="button" onClick={() => reload(v => v + 1)} disabled={loading}>
         <RefreshCw size={13} aria-hidden />{loading ? "同步中…" : "刷新"}
@@ -216,7 +216,7 @@ export function RoadmapSheet({ client, room, selectSlot, close }: RoadmapProps) 
             </a>;
           })}
         </div>
-      </> : <p className="pr-muted">尚未配置路线图或绑定外部 MR。</p>}
+      </> : <p className="pr-muted">尚未配置路线图或绑定外部 PR/MR。</p>}
     </div>}
   </ProjectSheet>;
 }

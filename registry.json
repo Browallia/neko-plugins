@@ -56,10 +56,10 @@
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "1.2.2",
-      "min_pa_version": "1.4.0",
+      "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.2.2.tar.gz",
-      "sha256": "09d9842fe0473a89e939be5dfaf26d981fe2122f06a82fd5919a3bfe0d07e1c9"
+      "sha256": "6f4d7a00a55cfeb2127299a86a7698639263275307b1feccfd1acf3025f72920"
     },
     {
       "id": "neko-plugin-forge-collab",
@@ -68,10 +68,10 @@
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "0.2.0",
-      "min_pa_version": "1.4.0",
+      "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-forge-collab-0.2.0.tar.gz",
-      "sha256": "653632d0929c2ba4903f3670f39cf0e4a4c116d2272d6a7a7685cab88c0bd341"
+      "sha256": "0427d30970f31c39cbc4f8c0481284ee7df34de8ecaf673d513d0021c0e48aad"
     },
     {
       "id": "neko-plugin-tunnel",

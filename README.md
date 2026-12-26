@@ -26,8 +26,8 @@
 | 插件 | 版本 | 最低宿主 | 它是干嘛的 |
 | --- | --- | --- | --- |
 | [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `1.2.2` | `1.4.0` | 集中查看项目进度、交付路线图、协作成员与验收结果，同步 Codex 桌面端任务并接收外部 Git 协作动态 |
-| [**Git 协作与外部跟进**](plugins/neko-plugin-forge-collab/README.md) | `0.2.0` | `1.4.0` | 自动跟进 GitLab / GitHub 的 Issue、PR/MR 评论与 CI 状态，有新动态时提醒对应会话处理 |
+| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `1.2.2` | `1.5.0` | 集中查看项目进度、交付路线图、协作成员与验收结果，同步 Codex 桌面端任务并接收外部 Git 协作动态 |
+| [**Git 协作与外部跟进**](plugins/neko-plugin-forge-collab/README.md) | `0.2.0` | `1.5.0` | 自动跟进 GitLab / GitHub 的 Issue、PR/MR 评论与 CI 状态，有新动态时提醒对应会话处理 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
 | [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.1` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |

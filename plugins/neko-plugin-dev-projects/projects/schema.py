@@ -39,3 +39,8 @@ def ensure_schema(db):
         prompt TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL
     )""")
     db.execute("""CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS external_watches (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        watches_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+    )""")

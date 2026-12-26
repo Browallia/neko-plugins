@@ -54,6 +54,11 @@ def settle_project_batch(pid, request_id, status):
         _settle(target_id, request_id, keys, status)
 
 
+def settle_batch_now(target_id, request_id, event_keys, status):
+    """Emit a root-context delivery_settled receipt without needing prior registration."""
+    _settle(target_id, request_id, event_keys, status)
+
+
 async def start_thread_batch(thread_id, request_id, event_keys, message):
     target_id = "thread:" + thread_id
     try:
@@ -165,19 +170,28 @@ def enqueue(db, pid, sid, rid, text, mode, reply_to=None):
     ).fetchone()
 
 
-def batch_message_status(pid, base_request_id):
-    """Check existing anchor messages for a forge batch (base key or prior retry attempts)."""
+def batch_message_status(pid, request_ids):
+    """Check existing anchor messages across base_request_id and all prior retry attempts."""
     with store.database() as db:
         project = store.load(db, pid)
         if project["archived_at"]:
             return "archived"
-        row = db.execute(
-            """SELECT status FROM project_messages
-               WHERE project_id=? AND slot_id='' AND role='user' AND request_id=?
-               ORDER BY id DESC LIMIT 1""",
-            (pid, base_request_id),
-        ).fetchone()
-        return row["status"] if row else None
+        ids = [rid for rid in request_ids if isinstance(rid, str) and rid]
+        if not ids:
+            return None
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            f"""SELECT status FROM project_messages
+                WHERE project_id=? AND slot_id='' AND role='user' AND request_id IN ({placeholders})
+                ORDER BY id DESC""",
+            (pid, *ids),
+        ).fetchall()
+        statuses = [row["status"] for row in rows]
+        if "done" in statuses:
+            return "done"
+        if any(st in ("queued", "running") for st in statuses):
+            return "running"
+        return statuses[0] if statuses else None
 
 
 def enqueue_message(pid, sid, body):

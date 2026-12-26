@@ -240,7 +240,9 @@ class Companion(PluginBase):
         pid = str(data.get("project_id") or "").strip().removeprefix("project:")
         watches = data.get("watches")
         if pid and isinstance(watches, list):
-            api.set_external_watches(pid, [w for w in watches if isinstance(w, dict)])
+            await asyncio.to_thread(
+                api.set_external_watches, pid, [w for w in watches if isinstance(w, dict)]
+            )
 
     async def on_forge_batch(self, event, data):
         target_id = str(data.get("target_id") or "").strip()
@@ -266,45 +268,24 @@ class Companion(PluginBase):
         if not pid or ":" in pid:
             return
         if attempt > 1:
+            prior_ids = [base_request_id] + [
+                str(uuid5(NAMESPACE_URL, base_seed + f":a{n}")) for n in range(2, attempt)
+            ]
             try:
                 prior_status = await asyncio.to_thread(
-                    runtime.batch_message_status, pid, base_request_id
+                    runtime.batch_message_status, pid, prior_ids
                 )
             except HTTPException as exc:
                 if exc.status_code == 404:
-                    self.ctx.emit_domain_event(
-                        "dev_projects.delivery_settled",
-                        {
-                            "target_id": target_id,
-                            "request_id": request_id,
-                            "event_keys": event_keys,
-                            "status": "archived",
-                        },
-                    )
+                    runtime.settle_batch_now(target_id, request_id, event_keys, "archived")
                 return
             except sqlite3.Error:
                 return
             if prior_status == "archived":
-                self.ctx.emit_domain_event(
-                    "dev_projects.delivery_settled",
-                    {
-                        "target_id": target_id,
-                        "request_id": request_id,
-                        "event_keys": event_keys,
-                        "status": "archived",
-                    },
-                )
+                runtime.settle_batch_now(target_id, request_id, event_keys, "archived")
                 return
             if prior_status == "done":
-                self.ctx.emit_domain_event(
-                    "dev_projects.delivery_settled",
-                    {
-                        "target_id": target_id,
-                        "request_id": request_id,
-                        "event_keys": event_keys,
-                        "status": "done",
-                    },
-                )
+                runtime.settle_batch_now(target_id, request_id, event_keys, "done")
                 return
             if prior_status in ("queued", "running"):
                 return
