@@ -332,12 +332,7 @@ export function createProjectsClient(api: ProjectApi) {
     },
     async forgeWatches(id: string, signal?: AbortSignal): Promise<ForgeWatchItem[]> {
       try {
-        const response = await api(
-          "plugins/neko-plugin-forge-collab/api/forge/watches?" + new URLSearchParams({ target_id: id }),
-          { signal },
-        );
-        if (!response.ok) return [];
-        const data = await response.json();
+        const data = await request<{ watches?: ForgeWatchItem[] }>(room(id) + "/external-watches", { signal });
         return Array.isArray(data?.watches) ? data.watches : [];
       } catch {
         return [];

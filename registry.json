@@ -59,7 +59,7 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-1.2.2.tar.gz",
-      "sha256": "09d85b3e78b509ca435fdc6e3a949be24cc6c47c7acfd75dc30db9fc6b9f74fd"
+      "sha256": "09d9842fe0473a89e939be5dfaf26d981fe2122f06a82fd5919a3bfe0d07e1c9"
     },
     {
       "id": "neko-plugin-forge-collab",
@@ -71,7 +71,7 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-forge-collab-0.2.0.tar.gz",
-      "sha256": "3d22ba54d9130c84d2945330e479541aabf318e1332a09781e11754f5f0043a6"
+      "sha256": "653632d0929c2ba4903f3670f39cf0e4a4c116d2272d6a7a7685cab88c0bd341"
     },
     {
       "id": "neko-plugin-tunnel",

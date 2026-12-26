@@ -187,7 +187,15 @@ class PeerStatus:
     updated_at: str = ""
 
     def compact(self) -> str:
-        bits = [self.state]
+        state_labels = {
+            "running": "处理中",
+            "queued": "排队中",
+            "hold": "等待确认",
+            "idle": "空闲",
+            "done": "已完成",
+            "unknown": "状态未知",
+        }
+        bits = [state_labels.get(self.state, "状态未知")]
         if self.step:
             bits.append(self.step)
         if self.reason:

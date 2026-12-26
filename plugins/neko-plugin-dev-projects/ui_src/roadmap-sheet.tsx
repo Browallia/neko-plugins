@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, CheckCircle2, Circle, CircleAlert, ExternalLink, GitMerge, Loader2, RefreshCw } from "lucide-react";
 import type { ForgeWatchItem, ProjectRoomDetail, ProjectsClient, ProjectTrack, SlotView } from "./projects-client";
-import { ProjectSheet } from "./project-shared";
+import { ProjectSheet, slotStageLabel } from "./project-shared";
 
 type RoadmapProps = {
   client: ProjectsClient;
@@ -63,8 +63,8 @@ function watchTone(w?: ForgeWatchItem): { text: string; tone: "ok" | "active" | 
   if (w.last_state === "closed") return { text: "已关闭", tone: "muted" };
   if (w.last_unmergeable) return { text: "冲突", tone: "danger" };
   if (w.last_ci_status === "failed") return { text: "CI 失败", tone: "danger" };
-  if (w.last_ci_status === "success") return { text: "CI 绿", tone: "ok" };
-  if (w.last_ci_status === "running" || w.last_ci_status === "pending") return { text: "CI 中", tone: "active" };
+  if (w.last_ci_status === "success") return { text: "CI 通过", tone: "ok" };
+  if (w.last_ci_status === "running" || w.last_ci_status === "pending") return { text: "CI 运行中", tone: "active" };
   if (w.last_ci_status === "manual") return { text: "待触发", tone: "muted" };
   return { text: w.kind === "issue" ? "跟进中" : "进行中", tone: "muted" };
 }
@@ -194,7 +194,7 @@ export function RoadmapSheet({ client, room, selectSlot, close }: RoadmapProps) 
                 return <button key={sid} type="button" className="pr-rm-chip" data-tone={tone}
                   onClick={() => { close(); selectSlot(sid); }}>
                   <span>@{slot?.handle || sid}</span>
-                  {slot && <em>{slot.stage}</em>}
+                  {slot && <em>{slotStageLabel(slot.stage)}</em>}
                 </button>;
               })}
             </div>}
@@ -204,7 +204,7 @@ export function RoadmapSheet({ client, room, selectSlot, close }: RoadmapProps) 
       </section>)}
     </div> : <div className="pr-rm-empty">
       {openWatches.length ? <>
-        <p className="pr-muted">暂未配置分组路线，以下为当前在途外部 MR（主会话可通过 <code>patch.tracks</code> 编排依赖阶段）：</p>
+        <p className="pr-muted">暂未编排阶段路线，以下为当前进行中的外部 PR/MR（你可以直接让主会话帮你按依赖分阶段整理）：</p>
         <div className="pr-rm-chips">
           {openWatches.map(w => {
             const st = watchTone(w);

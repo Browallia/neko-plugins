@@ -128,8 +128,8 @@ function parseForgeRow(line: string): ForgeRow {
     const rawTag = tagMatch[1];
     const tagMap: Record<string, string> = {
       comment_added: "新评论",
-      mr_discovered: "新 MR",
-      mr_updated: "新提交",
+      mr_discovered: "新 PR/MR",
+      mr_updated: "待触发 CI",
       mr_attention: "需关注",
       mr_merged: "已合入",
       peer_hold: "对方等待",
@@ -155,8 +155,8 @@ function parseForgeCard(role: string, text: string): ForgeCardData | null {
     if (!s) continue;
     if (s.startsWith("- ")) {
       rows.push(parseForgeRow(s));
-    } else if (s.startsWith("旁路：") || s.startsWith("旁路状态：") || s.startsWith("[旁路在忙态]")) {
-      peer = s.replace(/^(?:旁路：|旁路状态：|\[旁路在忙态\]\s*)/, "").trim();
+    } else if (s.startsWith("对方状态：") || s.startsWith("旁路：") || s.startsWith("旁路状态：") || s.startsWith("[旁路在忙态]")) {
+      peer = s.replace(/^(?:对方状态：|旁路：|旁路状态：|\[旁路在忙态\]\s*)/, "").trim();
     }
   }
   const title = isNew
@@ -193,7 +193,7 @@ const MessageBody = memo(function MessageBody({ message, readOnly, onQuote }: {
           <span className="pr-forge-text">{row.text}</span>
           {row.url && <a className="pr-forge-link" href={row.url} target="_blank" rel="noreferrer">查看</a>}
         </div>)}
-        {forgeCard.peer && <div className="pr-forge-peer">旁路 · {forgeCard.peer}</div>}
+        {forgeCard.peer && <div className="pr-forge-peer">对方状态 · {forgeCard.peer}</div>}
       </div>
     </details>;
   }

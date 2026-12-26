@@ -30,6 +30,7 @@
     "runtime:invoke",
     "attention:publish",
     "events:subscribe:forge_collab.batch_ready",
+    "events:subscribe:forge_collab.watches_updated",
     "events:publish:dev_projects.delivery_settled",
     "events:publish:dev_projects.watch_requested",
     "events:publish:dev_projects.branch_watch_requested",
@@ -39,6 +40,10 @@
     {
       "event": "forge_collab.batch_ready",
       "handler": "on_forge_batch"
+    },
+    {
+      "event": "forge_collab.watches_updated",
+      "handler": "on_forge_watches_updated"
     }
   ],
   "docs": {

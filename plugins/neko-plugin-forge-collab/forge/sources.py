@@ -50,6 +50,17 @@ def _project_path(repo: str) -> str:
     )
 
 
+def _friendly_http_error(platform: str, status_code: int) -> str:
+    hints = {
+        401: "令牌无效或已过期，请检查只读令牌",
+        403: "权限不足或访问受限，请检查令牌权限",
+        404: "目标仓库、Issue 或 PR/MR 不存在，或无访问权限",
+        429: "请求过于频繁，请稍后重试",
+    }
+    detail = hints.get(status_code)
+    return f"{platform} HTTP {status_code}（{detail}）" if detail else f"{platform} HTTP {status_code}"
+
+
 class _ETagCache:
     """Bounded in-memory ETag -> JSON payload cache for conditional GETs."""
 
@@ -129,8 +140,17 @@ class GitLabSource:
             if cached is not None:
                 # A 304 need not repeat X-Next-Page. Keep it with the cached page.
                 return cached
+            headers.pop("If-None-Match", None)
+            resp = await self._http.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=15.0,
+                follow_redirects=False,
+                allow_private=self._allow_private,
+            )
         if resp.status_code >= 400:
-            raise PluginHttpError(f"GitLab API HTTP {resp.status_code}")
+            raise PluginHttpError(_friendly_http_error("GitLab", resp.status_code))
         data = resp.json()
         self._etag.put(cache_key, _header(resp.headers, "etag"), (data, resp.headers))
         return data, resp.headers
@@ -352,8 +372,17 @@ class GitHubSource:
             cached = self._etag.payload_for(cache_key)
             if cached is not None:
                 return cached, resp.headers
+            headers.pop("If-None-Match", None)
+            resp = await self._http.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=15.0,
+                follow_redirects=False,
+                allow_private=self._allow_private,
+            )
         if resp.status_code >= 400:
-            raise PluginHttpError(f"GitHub API HTTP {resp.status_code}")
+            raise PluginHttpError(_friendly_http_error("GitHub", resp.status_code))
         data = resp.json()
         self._etag.put(cache_key, _header(resp.headers, "etag"), data)
         return data, resp.headers

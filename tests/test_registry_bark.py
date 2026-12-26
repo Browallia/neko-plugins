@@ -198,6 +198,7 @@ def test_projects_manifest_contract():
         "attention:publish",
         "network:loopback",
         "events:subscribe:forge_collab.batch_ready",
+        "events:subscribe:forge_collab.watches_updated",
         "events:publish:dev_projects.delivery_settled",
         "events:publish:dev_projects.watch_requested",
         "events:publish:dev_projects.unwatch_requested",

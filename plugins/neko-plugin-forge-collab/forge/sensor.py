@@ -67,13 +67,31 @@ _REMINDER = {
 }
 _KIND_LABELS = {
     "comment_added": "新评论",
-    "mr_discovered": "新 MR",
+    "mr_discovered": "新 PR/MR",
     "mr_updated": "待触发 CI",
     "mr_attention": "需关注",
     "mr_merged": "已合入",
     "item_closed": "已关闭",
     "peer_hold": "对方等待",
     "inbox_item": "新通知",
+}
+_REVIEW_STATE_LABELS = {
+    "CHANGES_REQUESTED": "请求修改",
+    "APPROVED": "已批准",
+    "COMMENTED": "已评审",
+    "DISMISSED": "已撤销评审",
+}
+_ACTION_LABELS = {
+    "mentioned": "提及了你",
+    "directly_addressed": "直接提及了你",
+    "mention": "提及了你",
+    "review_requested": "请求你评审",
+    "assigned": "指派给你",
+    "assign": "指派给你",
+    "build_failed": "CI 失败",
+    "unmergeable": "存在合并冲突",
+    "comment": "有新评论",
+    "state_change": "状态已变更",
 }
 
 
@@ -140,7 +158,7 @@ def format_leader_batch(
             if loc := payload.get("location"):
                 text += f" ({loc})"
             if state := payload.get("review_state"):
-                text += f" {state}"
+                text += f"（{_REVIEW_STATE_LABELS.get(str(state).upper(), '已评审')}）"
             if excerpt := _clean_first_sentence(payload.get("excerpt") or ""):
                 text += f"：{excerpt}"
         label = f"[{_KIND_LABELS.get(kind, '动态')}]"
@@ -150,7 +168,7 @@ def format_leader_batch(
     scope = " / ".join(tags[:3]) + (" 等" if len(tags) > 3 else "")
     lines = [f"[Git 更新] {scope}（{len(events)} 条）", *rows]
     if peer_notes:
-        lines.append("旁路：" + "; ".join(f"{k}: {v.compact()}" for k, v in peer_notes.items()))
+        lines.append("对方状态：" + "; ".join(f"{k}: {v.compact()}" for k, v in peer_notes.items()))
     for intent in _batch_intents(events):
         guide = _REMINDER[intent] if intent in (woke_intents or ()) else "\n".join(_GUIDANCE[intent])
         lines.append(f"[{intent}] {guide}")
@@ -247,20 +265,21 @@ class ForgeSensor:
         self.usernames[key] = user
         return user
 
-    async def _reviews(self, source, ref, cursor: int) -> list[NoteItem]:
+    async def _reviews(self, source, ref, cursor: int) -> tuple[list[NoteItem], bool]:
         if ref.forge != "github" or ref.kind != "mr":
-            return []
+            return [], True
         try:
-            return await source.fetch_reviews_since(ref, cursor)
+            return await source.fetch_reviews_since(ref, cursor), True
         except PluginHttpError as exc:
             # PR reviews have their own permissions/cursor. Retry on the next
             # pass even if the item timestamp hasn't changed.
             logger.warning("GitHub reviews: %s", safe_text(str(exc))[:140])
-            return []
+            return [], False
 
     async def _baseline(self, source, ref):
         notes = await source.fetch_notes_since(ref, 0)
-        return notes + await self._reviews(source, ref, 0)
+        reviews, _ = await self._reviews(source, ref, 0)
+        return notes + reviews
 
     async def bind(
         self,
@@ -486,7 +505,7 @@ class ForgeSensor:
                     watch["target_id"] if watch else "",
                     entry.ref,
                     "mr_attention" if entry.action in _ATTENTION else "inbox_item",
-                    f"{entry.action} on {_tag(entry.ref)}: {safe_text(entry.title)[:100]}",
+                    f"{_tag(entry.ref)} {_ACTION_LABELS.get(entry.action, '有新通知')}：{safe_text(entry.title)[:100]}",
                     {
                         "inbox_id": entry.inbox_id,
                         "action": entry.action,
@@ -583,13 +602,15 @@ class ForgeSensor:
             and snap.unmergeable == bool(watch["last_unmergeable"])
         )
         # GitHub review submissions don't reliably advance the PR updated_at.
-        notes = (
-            [] if intent == "dependency" else await self._reviews(source, ref, watch["last_review_id"])
+        notes, reviews_complete = (
+            ([], True)
+            if intent == "dependency"
+            else await self._reviews(source, ref, watch["last_review_id"])
         )
-        if unchanged and not force_refresh and not notes:
+        if unchanged and not force_refresh and not notes and reviews_complete:
             return []
         events, children = [], []
-        complete = True
+        complete = reviews_complete
         if intent != "dependency":
             if intent == "mention_only" and not me:
                 # Cannot evaluate @self_username while identity probe is down; keep cursors untouched.
@@ -701,7 +722,7 @@ class ForgeSensor:
                     watch["target_id"],
                     ref,
                     "peer_hold",
-                    f"对方执行器在 {_tag(ref)} 处于 hold（{status.reason or '等待确认'}）",
+                    f"对方在 {_tag(ref)} 等待确认（{status.reason or '等待进一步反馈'}）",
                     {
                         "peer_state": status.state,
                         "reason": status.reason,

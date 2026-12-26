@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -62,8 +63,8 @@ def _human_event_line(ev: dict[str, Any]) -> str:
         tag = ""
     kind_label = {
         "comment_added": "新评论",
-        "mr_discovered": "新 MR",
-        "mr_updated": "新提交",
+        "mr_discovered": "新 PR/MR",
+        "mr_updated": "待触发 CI",
         "mr_attention": "需关注",
         "mr_merged": "已合入",
         "item_closed": "已关闭",
@@ -95,6 +96,76 @@ class ForgeCollabPlugin(PluginBase):
         invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
         if callable(invalidate):
             invalidate()
+
+    def _card_meta_key(self, item_key: str) -> str:
+        return f"card_events:{item_key}"
+
+    def _load_card_events(self, item_key: str) -> list[str]:
+        if item_key in self._card_events:
+            return list(self._card_events[item_key])
+        if self.store is None:
+            return []
+        raw = self.store.get_meta(self._card_meta_key(item_key), "")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        return [str(k) for k in parsed if isinstance(k, str) and k] if isinstance(parsed, list) else []
+
+    def _save_card_events(self, item_key: str, keys: list[str]) -> None:
+        self._card_events[item_key] = list(keys)
+        if self.store is not None:
+            self.store.set_meta(self._card_meta_key(item_key), json.dumps(keys))
+
+    def _pop_card_events(self, item_key: str) -> list[str]:
+        keys = self._load_card_events(item_key)
+        self._card_events.pop(item_key, None)
+        if self.store is not None:
+            self.store.set_meta(self._card_meta_key(item_key), "[]")
+        return keys
+
+    async def _publish_watch_summaries(self, target_ids: set[str] | None = None) -> None:
+        if self.store is None:
+            return
+        rows = await asyncio.to_thread(self.store.list_watches)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for w in rows:
+            tid = str(w.get("target_id") or "").strip()
+            if not tid:
+                continue
+            if target_ids is not None and tid not in target_ids and tid.removeprefix("project:") not in target_ids:
+                continue
+            pid = tid.removeprefix("project:")
+            if ":" in pid:
+                continue
+            grouped.setdefault(pid, []).append(
+                {
+                    "ref_key": w["ref_key"],
+                    "forge": w["forge"],
+                    "host": w["host"],
+                    "repo": w["repo"],
+                    "kind": w["kind"],
+                    "iid": w["iid"],
+                    "title": w.get("title") or "",
+                    "last_state": w.get("last_state") or "",
+                    "last_ci_status": w.get("last_ci_status") or "",
+                    "last_unmergeable": int(w.get("last_unmergeable") or 0),
+                    "parent_ref_key": w.get("parent_ref_key") or "",
+                    "updated_at": w.get("updated_at") or "",
+                }
+            )
+        if target_ids is not None:
+            for raw in target_ids:
+                pid = raw.removeprefix("project:")
+                if pid and ":" not in pid:
+                    grouped.setdefault(pid, [])
+        for pid, items in grouped.items():
+            self.ctx.emit_domain_event(
+                "forge_collab.watches_updated",
+                {"project_id": pid, "watches": items},
+            )
 
     def _secret(self, name: str) -> str:
         if self.ctx.secret_vault and self.ctx.secret_vault.has(name):
@@ -174,9 +245,9 @@ class ForgeCollabPlugin(PluginBase):
         if self.ctx.attention is None or not events:
             return
         keys = [str(e["event_key"]) for e in events]
-        if self._card_events.get(item_key) == keys:
+        if self._load_card_events(item_key) == keys:
             return
-        self._card_events[item_key] = keys
+        self._save_card_events(item_key, keys)
         lines = [_human_event_line(e) for e in events[:6]]
         if len(events) > 6:
             lines.append(f"- ……其余 {len(events) - 6} 条")
@@ -208,12 +279,12 @@ class ForgeCollabPlugin(PluginBase):
             "count": len(events),
             "message": message,
         }
-        self.ctx.publish_event("forge.batch_ready", payload)
         routed = self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
         if not routed:
+            short_target = target_id.removeprefix("project:").removeprefix("thread:")[:12]
             self._upsert_decision_card(
                 f"batch:{target_id}",
-                title=f"Git 外部动态 · {target_id}",
+                title=f"Git 新动态（会话 {short_target}）",
                 events=events,
                 options=[
                     {"id": "dismiss", "label": "已知悉并归档", "recommended": True},
@@ -280,6 +351,7 @@ class ForgeCollabPlugin(PluginBase):
                 removed = True
         if removed:
             self._invalidate_digest()
+            await self._publish_watch_summaries({target_id} if target_id else None)
 
     async def on_watch_requested(self, event: str, data: dict[str, Any]) -> None:
         """Bind explicit watch requests or newly self-created Issues mentioned by a project anchor."""
@@ -302,6 +374,7 @@ class ForgeCollabPlugin(PluginBase):
                     continue
             if bound_any:
                 self._invalidate_digest()
+                await self._publish_watch_summaries({target_id})
             return
         # Auto mode: only bind newly created Issues authored by self_username to avoid false positives.
         cutoff = datetime.now(UTC) - timedelta(minutes=30)
@@ -333,11 +406,12 @@ class ForgeCollabPlugin(PluginBase):
                     continue
             await self.sensor.bind(target_id, ref, intent=intent)
             self._invalidate_digest()
+            await self._publish_watch_summaries({target_id})
 
     async def _publish_unassigned(self, events: list[dict[str, Any]]) -> None:
         self._upsert_decision_card(
             "unassigned:inbox",
-            title="未归属 Git 通知",
+            title="未关联会话的 Git 通知",
             events=events,
             options=[
                 {"id": "dismiss", "label": "忽略并清空", "recommended": True},
@@ -348,10 +422,10 @@ class ForgeCollabPlugin(PluginBase):
     async def _publish_exhausted(self, events: list[dict[str, Any]]) -> None:
         self._upsert_decision_card(
             "exhausted:delivery",
-            title="项目会话投递未完成",
+            title="会话通知未能送达",
             events=events,
             options=[
-                {"id": "retry", "label": "重新投递一次", "recommended": True},
+                {"id": "retry", "label": "再试一次", "recommended": True},
                 {"id": "dismiss", "label": "忽略并归档"},
             ],
         )
@@ -361,9 +435,10 @@ class ForgeCollabPlugin(PluginBase):
     ):
         if self.store is None:
             return {"ok": False}
-        keys = self._card_events.pop(item_key, [])
+        keys = await asyncio.to_thread(self._pop_card_events, item_key)
         if option_id == "dismiss" and keys:
             await asyncio.to_thread(self.store.mark_done, keys)
+            self._invalidate_digest()
         elif option_id == "retry" and keys:
             await asyncio.to_thread(self.store.reset_for_retry, keys)
             if self.sensor is not None:
@@ -387,6 +462,7 @@ class ForgeCollabPlugin(PluginBase):
                 res = await self.sensor.poll_once()
                 if res.get("new_events"):
                     self._invalidate_digest()
+                await self._publish_watch_summaries()
                 backoff = min(600, base_interval * (2 ** min(self.sensor.consecutive_errors, 3)))
             else:
                 backoff = base_interval
@@ -402,6 +478,7 @@ class ForgeCollabPlugin(PluginBase):
             raise ValueError("数据目录禁止符号链接")
         self.store = await asyncio.to_thread(ForgeStore, root / "forge_collab.sqlite3")
         self.sensor = self._build_sensor()
+        await self._publish_watch_summaries()
         self._restart_poller()
 
     async def on_config_changed(self, old, new) -> None:
@@ -442,6 +519,7 @@ class ForgeCollabPlugin(PluginBase):
             res = await self.sensor.poll_once()
             if res.get("new_events"):
                 self._invalidate_digest()
+            await self._publish_watch_summaries()
             return res
 
         @router.post("/ack")
@@ -472,6 +550,7 @@ class ForgeCollabPlugin(PluginBase):
             bound.append(row)
         if bound:
             self._invalidate_digest()
+            await self._publish_watch_summaries({target_id})
         return {"ok": True, "bound": bound}
 
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -488,6 +567,7 @@ class ForgeCollabPlugin(PluginBase):
                         removed += 1
                 if removed:
                     self._invalidate_digest()
+                    await self._publish_watch_summaries({target_id})
                 return {"ok": True, "removed": removed}
             if name == "list_watches":
                 watches = await asyncio.to_thread(
@@ -499,6 +579,7 @@ class ForgeCollabPlugin(PluginBase):
                 result = await self.sensor.poll_once()
                 if result.get("new_events"):
                     self._invalidate_digest()
+                await self._publish_watch_summaries()
                 events = await asyncio.to_thread(
                     self.store.pending_events,
                     target_id=args.get("target_id"),
@@ -522,9 +603,10 @@ class ForgeCollabPlugin(PluginBase):
             return ActionResult(False, error=safe_text(str(res.get("error", "同步失败"))))
         if res.get("new_events"):
             self._invalidate_digest()
+        await self._publish_watch_summaries()
         return ActionResult(
             True,
-            f"同步完成：新增 {res['new_events']} 条动态，投递 {len(res['delivered_targets'])} 个项目",
+            f"同步完成：新增 {res['new_events']} 条动态，已通知 {len(res['delivered_targets'])} 个会话",
             data=res,
         )
 
@@ -553,8 +635,8 @@ class ForgeCollabPlugin(PluginBase):
         err = f" · 最近异常：{self.sensor.last_error}" if self.sensor and self.sensor.last_error else ""
         return {
             "summary": (
-                f"已跟进 {counts['watches']} 个对象 · 待处理 {counts['pending']} 条"
-                f"（未归属 {counts['unassigned']} 条）{safe_text(err)}"
+                f"跟进中 {counts['watches']} 个 Issue/PR · 待处理 {counts['pending']} 条"
+                f"（未关联会话 {counts['unassigned']} 条）{safe_text(err)}"
             )
         }
 

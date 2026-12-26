@@ -164,13 +164,14 @@ def domain_events(client, monkeypatch):
     return seen
 
 
-def forge_batch(client, target, message="follow up", keys=("b", "a")):
-    data = dict(target_id=target, message=message, event_keys=list(keys), count=len(keys))
+def forge_batch(client, target, message="follow up", keys=("b", "a"), attempt=1):
+    data = dict(target_id=target, message=message, event_keys=list(keys), count=len(keys), attempt=attempt)
     instance = manager.host().get(ID).instance
     client.portal.call(instance.on_forge_batch, "forge_collab.batch_ready", data)
+    suffix = f":a{attempt}" if attempt > 1 else ""
     return dict(
         target_id=target,
-        request_id=str(uuid5(NAMESPACE_URL, f"forge:{target}:" + ",".join(sorted(keys)))),
+        request_id=str(uuid5(NAMESPACE_URL, f"forge:{target}:" + ",".join(sorted(keys)) + suffix)),
         event_keys=list(keys),
     )
 
@@ -190,8 +191,35 @@ def test_forge_project_settles_original_target_and_reacks_retry(
     assert messages[0]["request_id"] == receipt["request_id"]
     forge_batch(client, target)
     assert domain_events == [expected, expected]
+    # Retry with attempt=2 after a lost acknowledgement must re-ack without replaying the finished turn.
+    retry_receipt = forge_batch(client, target, attempt=2)
+    assert domain_events[-1] == ("dev_projects.delivery_settled", dict(**retry_receipt, status="done"))
     assert len(client.calls) == 1
     assert not module("runtime")._external_batches
+
+
+def test_forge_project_archived_and_deleted_settle_archived(client, room, domain_events):
+    pid = room.rsplit("/", 1)[1]
+    rev = client.get(room).json()["state"]["revision"]
+    assert client.patch(room + "/state", json=dict(expected_revision=rev, archive=True)).status_code == 200
+    receipt = forge_batch(client, "project:" + pid, keys=("arch-1",))
+    assert domain_events[-1] == ("dev_projects.delivery_settled", dict(**receipt, status="archived"))
+    missing = forge_batch(client, "project:nonexistent-proj", keys=("del-1",))
+    assert domain_events[-1] == ("dev_projects.delivery_settled", dict(**missing, status="archived"))
+
+
+def test_external_watches_synced_via_domain_event_and_served_locally(client, room):
+    pid = room.rsplit("/", 1)[1]
+    instance = manager.host().get(ID).instance
+    sample = [{"ref_key": "github:github.com:o/r:mr:9", "forge": "github", "host": "github.com", "repo": "o/r", "kind": "mr", "iid": 9, "last_state": "opened", "last_ci_status": "success"}]
+    client.portal.call(
+        instance.on_forge_watches_updated,
+        "forge_collab.watches_updated",
+        {"project_id": pid, "watches": sample},
+    )
+    resp = client.get(room + "/external-watches")
+    assert resp.status_code == 200
+    assert resp.json()["watches"] == sample
 
 
 def test_forge_thread_resumes_only_native_session_and_settles_after_turn(
@@ -285,7 +313,7 @@ def test_watch_external_optional_intent_and_mcp_schema(client, room, domain_even
             body["intent"] = intent
         assert client.post(room + "/watch-external", json=body).is_success
         assert domain_events.pop() == (
-            "dev_projects.watch_requested", dict(target_id=pid, mode="explicit", **body)
+                "dev_projects.watch_requested", dict(target_id="project:" + pid, mode="explicit", **body)
         )
     for bad in ({"intent": "own_pr"}, {"urls": urls, "intent": "other"}):
         assert client.post(room + "/watch-external", json=bad).status_code == 422

@@ -141,12 +141,25 @@ async def integrate(project_id: str, slot_id: str, body: models.Integrate):
     return result
 
 
+_external_watches: dict[str, list[dict]] = {}
+
+
+def set_external_watches(project_id: str, watches: list[dict]) -> None:
+    _external_watches[project_id] = list(watches)
+
+
+@router.get("/{project_id}/external-watches")
+def external_watches(project_id: str):
+    store.read(project_id)
+    return {"ok": True, "watches": list(_external_watches.get(project_id, []))}
+
+
 @router.post("/{project_id}/watch-external")
 async def watch_external(project_id: str, body: models.WatchExternal):
     await asyncio.to_thread(store.read, project_id)
     scheduled = host.ctx.emit_domain_event(
         "dev_projects.watch_requested",
-        {"target_id": project_id, "mode": "explicit", **body.model_dump(exclude_none=True)},
+        {"target_id": "project:" + project_id, "mode": "explicit", **body.model_dump(exclude_none=True)},
     )
     return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
 
@@ -156,7 +169,7 @@ async def unwatch_external(project_id: str, body: models.ExternalUrls):
     await asyncio.to_thread(store.read, project_id)
     scheduled = host.ctx.emit_domain_event(
         "dev_projects.unwatch_requested",
-        {"target_id": project_id, "urls": list(body.urls)},
+        {"target_id": "project:" + project_id, "urls": list(body.urls)},
     )
     return {"ok": True, "project_id": project_id, "urls": list(body.urls), "scheduled": scheduled}
 

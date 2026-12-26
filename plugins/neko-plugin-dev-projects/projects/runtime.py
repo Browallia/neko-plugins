@@ -165,6 +165,21 @@ def enqueue(db, pid, sid, rid, text, mode, reply_to=None):
     ).fetchone()
 
 
+def batch_message_status(pid, base_request_id):
+    """Check existing anchor messages for a forge batch (base key or prior retry attempts)."""
+    with store.database() as db:
+        project = store.load(db, pid)
+        if project["archived_at"]:
+            return "archived"
+        row = db.execute(
+            """SELECT status FROM project_messages
+               WHERE project_id=? AND slot_id='' AND role='user' AND request_id=?
+               ORDER BY id DESC LIMIT 1""",
+            (pid, base_request_id),
+        ).fetchone()
+        return row["status"] if row else None
+
+
 def enqueue_message(pid, sid, body):
     with store.database(True) as db:
         project = store.load(db, pid)
@@ -553,7 +568,7 @@ class Conversation:
                 if urls:
                     host.ctx.emit_domain_event(
                         "dev_projects.watch_requested",
-                        {"target_id": self.pid, "urls": urls[:10], "mode": "auto"},
+                        {"target_id": "project:" + self.pid, "urls": urls[:10], "mode": "auto"},
                     )
         for sid in waiting:
             if not self.cancel.is_set():

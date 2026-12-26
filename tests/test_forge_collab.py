@@ -26,12 +26,14 @@ from forge.sensor import DEFAULT_BOTS, ForgeSensor  # noqa: E402
 from forge.sources import AiOrgPresence, GitHubSource, GitLabSource  # noqa: E402
 from forge.store import ForgeStore  # noqa: E402
 from forge.types import (  # noqa: E402
+    ForgeEvent,
     InboxEntry,
     ItemSnapshot,
     NoteItem,
     PeerStatus,
     WorkRef,
 )
+from neko_plugin_sdk import PluginHttpError  # noqa: E402
 
 
 class FakeResponse:
@@ -1100,3 +1102,59 @@ async def test_digest_cache_invalidated_on_watch_poll_and_ack(root):
         assert len(calls) == 4
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+async def test_decision_card_events_survive_plugin_restart(root):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, FORGE)
+        ref = WorkRef("gitlab", "gl.example.com", "a/b", "issue", 99)
+        plugin.store.enqueue_events([ForgeEvent("ev:restart:1", "", ref, "inbox_item", "notice", {})])
+        pending = plugin.store.pending_events()
+        await plugin._publish_unassigned(pending)
+        # Simulate restart by clearing in-memory _card_events cache.
+        plugin._card_events.clear()
+        res = await plugin.resolve_attention_decision(
+            "unassigned:inbox", option_id="dismiss", resolution_text="", mode="option", expected_revision=1
+        )
+        assert res["ok"] is True
+        assert plugin.store.pending_events() == []
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_github_reviews_error_keeps_watch_unpruned_for_retry(tmp_path):
+    store = ForgeStore(tmp_path / "db")
+    src = FakeSource()
+    src.forge, src.host, src.identity = "github", "github.com", "alice"
+    ref = WorkRef("github", "github.com", "o/r", "mr", 12)
+    src.items[ref.key] = ItemSnapshot(ref, "pr", "opened", "2026-01-01T00:00:00Z", author="alice")
+
+    async def fail_reviews(*_a, **_kw):
+        raise PluginHttpError("GitHub HTTP 500")
+
+    src.fetch_reviews_since = fail_reviews
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("project:p1", ref, intent="own_pr")
+    await sensor.poll_once()
+    # Because _reviews failed, last_updated_at must be cleared so next poll retries.
+    assert store.find_watch(ref.key)["last_updated_at"] == ""
+
+
+@pytest.mark.anyio
+async def test_304_without_cached_payload_retries_without_etag():
+    seen_headers = []
+
+    def handler(url, kwargs):
+        seen_headers.append(dict(kwargs.get("headers") or {}))
+        if len(seen_headers) == 1:
+            return FakeResponse(304, None)
+        return FakeResponse(200, {"username": "alice"})
+
+    src = GitLabSource("https://gl.example.com", "tok", http=FakeHttpPort(handler))
+    src._etag._store["https://gl.example.com/api/v4/user"] = ("W/\"e1\"", None)
+    assert await src.probe_identity() == "alice"
+    assert "If-None-Match" in seen_headers[0]
+    assert "If-None-Match" not in seen_headers[1]
