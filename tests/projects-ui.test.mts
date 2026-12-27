@@ -175,7 +175,7 @@ test("list surfaces blockers and stale data; work shows only recorded evidence a
   assert.match(ui.host.textContent, /需要关注.*受阻：需要测试账号.*可能已过时.*验收 1\/2.*当前项目.*普通项目.*已归档/s);
   assert.doesNotMatch(ui.host.textContent, /小队|门禁|槽位|Squad|Slot|战情室|Codex/);
   await ui.click("注册流程");
-  assert.match(ui.host.textContent, /优化注册体验.*受阻.*需要测试账号.*已核对需求.*补齐测试.*注册表单.*输入校验.*#12/s);
+  assert.match(ui.host.textContent, /待你决定.*需要测试账号.*已核对需求.*注册表单.*输入校验.*#12.*补齐测试.*项目目标.*优化注册体验/s);
   assert.match(ui.host.textContent, /暂时无法读取任务/);
   assert.doesNotMatch(ui.host.textContent, /还没有安排任务/);
   assert.equal(ui.host.querySelector(".pr-tracks a")?.getAttribute("rel"), "noopener noreferrer");
@@ -228,6 +228,7 @@ test("without task renderer, only text; Ask Neko stages a bounded, traceable dra
   assert.match(ui.host.textContent, /#5 · 流程走查 · 已完成/);
   assert.doesNotMatch(ui.host.textContent, /不展示任务指令|private/);
   assert.equal(composed.length, 0);
+  await ui.click("更多项目操作");
   await ui.click("问 Neko");
   const { quote, mode } = composed[0];
   assert.equal(mode, "preserve");
@@ -253,11 +254,14 @@ test("pause, resume and confirmed archive patch only the displayed revision and 
     return Response.json(path === detail ? item : { items: [] });
   });
   await ui.type("保留草稿");
+  await ui.click("更多项目操作");
   await ui.click("暂停");
   assert.match(ui.host.textContent, /恢复后可继续/);
   assert.equal(ui.host.querySelector(".pr-compose"), null);
+  await ui.click("更多项目操作");
   await ui.click("恢复");
   assert.equal(ui.host.querySelector("textarea")!.value, "保留草稿");
+  await ui.click("更多项目操作");
   await ui.click("归档");
   assert.equal(writes.length, 2);
   await ui.click("确认归档");
@@ -359,11 +363,13 @@ test("a failed refresh flags the existing snapshot and blocks changes until a su
   });
   offline = true;
   await ui.publish();
+  await ui.click("更多项目操作");
   assert.equal(ui.button("暂停").disabled, true);
   assert.match(ui.host.textContent, /可能已过时.*暂时无法读取/);
   offline = false;
   current = project({ status: "paused", revision: 4 });
   await ui.click("刷新项目");
+  await ui.click("更多项目操作");
   assert.equal(ui.button("恢复").disabled, false);
   current = project({ revision: 3 });
   await ui.publish();
@@ -471,6 +477,7 @@ test("optional work directories can be reordered and removed without modifying t
     }
     return Response.json(current);
   });
+  await ui.click("更多项目操作");
   await ui.click("工作目录");
   await ui.click("设为默认");
   await ui.click("移除目录 2");
@@ -478,6 +485,7 @@ test("optional work directories can be reordered and removed without modifying t
   await ui.type("/web", 'dialog input[aria-label="工作目录 2"]');
   await ui.click("保存目录");
   assert.deepEqual(writes, [{ expected_revision: 3, workdirs: ["/sdk", "/web"] }]);
+  await ui.click("更多项目操作");
   await ui.click("工作目录");
   await ui.click("移除目录 2");
   await ui.click("移除目录 1");
@@ -573,4 +581,34 @@ test("document headings, long handoffs and monitor health stay separate", async 
   await ui.type("## 里程碑", ".pr-editor");
   await ui.click("预览");
   assert.match(ui.host.textContent, /里程碑/);
+});
+
+
+test("overview uses existing sources and tasks, exposes exceptions and never infers monitoring from text", async t => {
+  const checked = new Date().toISOString();
+  const item = project({
+    summary: "等待反馈。已交付两份材料。", tracks: [
+      { title: "设计稿 · 入口", note: "已交付", refs: ["https://example.org/design"], task_ids: [] },
+      { title: "说明文档", note: "整理中", refs: ["https://user:pass@example.org/private"], task_ids: [5] },
+    ], tasks: [{ id: 5, status: "waiting_auth" }],
+  });
+  const ui = await mount(t, async path => Response.json(path === detail ? item : { items: [] }));
+  const overview = ui.host.querySelector(".pr-overview")!;
+  assert.equal(overview.querySelector("h4")?.textContent, "等待反馈。");
+  assert.equal(overview.querySelector(".pr-badge"), null);
+  assert.equal(overview.querySelector(".pr-linked > a")?.getAttribute("href"), "https://example.org/design");
+  assert.equal(overview.querySelectorAll(".pr-linked").length, 1);
+  assert.match(overview.querySelectorAll(".pr-track-line")[1].textContent, /等待授权/);
+  item.monitoring = { automatic: true, total: 1, items: [
+    { ref_key: "github:github.com:a/b:mr:1", title: "核对", checked_at: checked, last_state: "opened" },
+  ] };
+  await ui.publish();
+  assert.equal(overview.querySelector(".pr-badge")?.textContent, "自动跟进中");
+  item.monitoring.items[0].check_failed = true;
+  await ui.publish();
+  assert.equal(overview.querySelector(".pr-badge"), null);
+  assert.ok(overview.querySelector(".pr-other[open]"));
+  item.blocker = "确认发布范围";
+  await ui.publish();
+  assert.equal(overview.querySelector(".pr-badge")?.textContent, "待你决定");
 });

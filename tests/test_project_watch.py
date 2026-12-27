@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 
 import pytest
 from conftest import DEV_PROJECTS, enable, new_host
@@ -172,5 +173,37 @@ async def test_room_history_and_progress_do_not_revise_project(root, monkeypatch
         room = module.api.room(pid)
         assert room["revision"] == 1 and room["monitoring"]["total"] == 80
         assert "monitoring" not in module.api.detail(pid)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_announcement_is_transient_and_does_not_replace_the_current_summary(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        runtime, store, models = module.runtime, module.store, module.models
+        monkeypatch.setattr(runtime, "start", lambda pid: None)
+        pid = (await runtime.create(models.Create(goal="产品上线"), "neko"))["id"]
+        await runtime.close()
+        with pytest.raises(ValueError, match="请指定提醒类型"):
+            models.Update(expected_revision=1, announcement_text="访谈完成")
+        store.update(pid, models.Update(expected_revision=1, summary="正在核对上线清单", announce="milestone",
+                                       announcement_text="访谈完成\n[纪要](https://example.org/report)"))
+        assert store.read(pid)["summary"] == "正在核对上线清单"
+        assert "announcement_text" not in store.read(pid)
+        store.update(pid, models.Update(expected_revision=2, title="新的项目名"))
+        runtime.flush_announcements()
+        with storage.database() as db:
+            item = db.execute("SELECT * FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()
+            assert item["title"] == "访谈完成" and item["summary"] == "[纪要](https://example.org/report)"
+            assert json.loads(item["payload_json"])["facts"] == dict(source_label="产品上线", status_label="暂无需你处理")
+        with store.database(True) as db:
+            db.execute("INSERT INTO project_announcements VALUES(?,?,?,?)", (pid, 4, "ready_for_review", "旧提醒"))
+        runtime.flush_announcements()
+        with storage.database() as db:
+            item = db.execute("SELECT * FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()
+            assert item["summary"] == "旧提醒" and item["title"] == "可以验收"
     finally:
         await host.close()

@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from neko_plugin_sdk import redact_secret_fields, redact_secrets
 
-from . import host
+from . import cards, host
 from .host import database
 
 
@@ -482,9 +482,9 @@ def update(pid, body, *, owner=False, decision=None):
                 raise HTTPException(422, "请更新进展摘要，待确认的问题单独提交")
             if status == "paused":
                 raise HTTPException(409, "请先恢复项目")
-            text = f'{content["title"][:80]} · {content["summary"][:1200]}'
-            for path in sorted(content["workdirs"], key=len, reverse=True):
-                text = text.replace(path, "项目目录")
+            # Snapshot display text in the existing outbox so a retry after a rename
+            # publishes the same message. Never persist it in the project document.
+            text = encode(cards.announcement(content, body.announcement_text))
             db.execute("INSERT INTO project_announcements VALUES(?,?,?,?)",
                        (pid, row["revision"] + 1, body.announce, text))
         if body.action == "archive":

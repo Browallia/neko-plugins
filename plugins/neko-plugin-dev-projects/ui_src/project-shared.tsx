@@ -110,10 +110,12 @@ export function progress({ criteria }: Project) {
   return criteria.length ? `验收 ${criteria.filter(c => c.verified).length}/${criteria.length}` : "";
 }
 
-export function Timestamp({ value }: { value: string }) {
+export function Timestamp({ value, compact }: { value: string; compact?: boolean }) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return null;
   return <time dateTime={value} title={date.toLocaleString("zh-CN")}>
-    {date.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+    {compact && date.toDateString() === new Date().toDateString()
+      ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+      : date.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
   </time>;
 }

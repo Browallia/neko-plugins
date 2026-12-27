@@ -360,7 +360,7 @@ def test_project_card_is_compact_and_preserves_host_link(root):
                 pid,
                 module.models.Update(
                     expected_revision=1,
-                    summary="核对中\n" + str(root) + " " + SECRET,
+                    summary="核对中\n[纪要](https://example.org/" + "x" * 150 + ") `v2` " + str(root) + " " + SECRET,
                     next_step="检查清单" * 30 + "末尾内容",
                     document="完整文档",
                     blocker="内部决策材料",
@@ -384,6 +384,7 @@ def test_project_card_is_compact_and_preserves_host_link(root):
                 assert private not in text
             items = card["spec"]["blocks"][0]["items"]
             assert all(len(i["text"]) <= 100 for i in items)
+            assert "纪要 v2" in text and "example.org" not in text
             assert "核对中" in text and "检查清单" in text and "进行中" in text
 
             package = manager.get(DEV_PROJECTS)

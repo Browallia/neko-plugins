@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowLeft, FolderOpen, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
-import { PROJECT_PLUGIN_ID, ProjectRequestError, type Project, type ProjectChange, type ProjectsClient } from "./projects-client";
+import { Archive, ArrowLeft, Ellipsis, FolderOpen, MessagesSquare, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
+import { DialogClose, ModalDialog, SheetHandle } from "@neko/host-ui";
+import { PROJECT_PLUGIN_ID, ProjectRequestError, type Project, type ProjectChange, type ProjectMessage, type ProjectsClient } from "./projects-client";
 import { errorText, Notice, progress, Status, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
 import { DirectoryDialog } from "./project-directories";
 import { ProjectChat } from "./project-chat";
@@ -73,6 +74,7 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
     project.blocker && "有事项需要你确认",
   ].filter(Boolean);
   if (!paused && project.status !== "idle" && project.watch_status) parts.push(project.watch_status);
+  if (project.status === "archived") parts.push("项目已归档");
   if (!parts.length && !project.watch_status && project.status === "idle") parts.push("本轮已结束，等待新消息");
   if (!parts.length) return null;
   return <div className="pr-activity" role="status">
@@ -82,8 +84,10 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
 }
 
 export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
+  const [actions, setActions] = useState(false);
   const [sources, setSources] = useState<string>();
   const [directories, setDirectories] = useState(false);
+  const [recent, setRecent] = useState<ProjectMessage[]>([]);
   const [chat, setChat] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -140,29 +144,9 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         <button className="pr-icon" onClick={back} aria-label="返回项目列表"><ArrowLeft aria-hidden /></button>
         <h2 title={project?.title}>{project?.title || project?.goal || "项目"}</h2>
         {project && <Status project={project} />}
-        <button className="pr-icon" onClick={() => { setError(""); refresh(); }} aria-label="刷新项目">
-          <RefreshCw aria-hidden />
-        </button>
+        {project && <button className="pr-icon" aria-label="更多项目操作" aria-haspopup="dialog"
+          onClick={() => setActions(true)}><Ellipsis aria-hidden /></button>}
       </div>
-      {project && <div className="pr-actions">
-        {!archived && <button disabled={busy || !!readError} onClick={() => { setError(""); setDirectories(true); }}>
-          <FolderOpen aria-hidden />工作目录{project.workdirs?.length ? " · " + project.workdirs.length : ""}
-        </button>}
-        <button disabled={busy || !!readError} onClick={() => { setError(""); setSources(""); }}>
-          Codex 会话{project.codex_sessions?.length ? " · " + project.codex_sessions.length : ""}
-        </button>
-        {bridge?.chat && <button disabled={!!readError} title="带项目引用回主聊，不会自动发送" onClick={askNeko}>
-          <Sparkles aria-hidden />问 Neko
-        </button>}
-        {!archived && <>
-          <button disabled={busy || !!readError} onClick={() => update({ action: paused ? "resume" : "pause" })}>
-            {paused ? <><Play aria-hidden />恢复</> : <><Pause aria-hidden />暂停</>}
-          </button>
-          <button disabled={busy || !!readError} onClick={() => setConfirmArchive(project.revision)}>
-            <Archive aria-hidden />归档
-          </button>
-        </>}
-      </div>}
       {project && confirmArchive === project.revision && !archived && <div className="pr-confirm">
         归档后，项目将仅供查阅。
         <button onClick={() => setConfirmArchive(undefined)}>取消</button>
@@ -174,6 +158,33 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
       {!project && !readError && <p role="status">正在读取项目…</p>}
     </header>
     {project && <>
+      {actions && <ModalDialog sheet className="pr-sheet pr-action-sheet" aria-label="项目操作" onDismiss={() => setActions(false)}>
+        <header data-sheet-header><SheetHandle /><h2>项目操作</h2><DialogClose /></header>
+        <div className="pr-options">
+          <strong>{project.title || project.goal}</strong>
+          <button onClick={() => { setActions(false); setError(""); refresh(); }}>
+            <RefreshCw aria-hidden />刷新项目
+          </button>
+          {bridge?.chat && <button disabled={!!readError} title="带项目引用回主会话，不会自动发送"
+            onClick={() => { setActions(false); void askNeko(); }}>
+            <Sparkles aria-hidden />问 Neko
+          </button>}
+          {!archived && <button disabled={busy || !!readError} onClick={() => {
+            setActions(false); setError(""); setDirectories(true);
+          }}><FolderOpen aria-hidden />工作目录{project.workdirs?.length ? " · " + project.workdirs.length : ""}</button>}
+          <button disabled={busy || !!readError} onClick={() => { setActions(false); setError(""); setSources(""); }}>
+            <MessagesSquare aria-hidden />Codex 会话{project.codex_sessions?.length ? " · " + project.codex_sessions.length : ""}
+          </button>
+          {!archived && <>
+            <button disabled={busy || !!readError} className="pr-separate" onClick={() => {
+              setActions(false); void update({ action: paused ? "resume" : "pause" });
+            }}>{paused ? <><Play aria-hidden />恢复</> : <><Pause aria-hidden />暂停</>}</button>
+            <button disabled={busy || !!readError} onClick={() => { setActions(false); setConfirmArchive(project.revision); }}>
+              <Archive aria-hidden />归档
+            </button>
+          </>}
+        </div>
+      </ModalDialog>}
       {sources !== undefined && <CodexDialog initial={sources} client={client} project={project} busy={busy || !!readError} error={error}
         update={update} close={() => setSources(undefined)} />}
       {directories && !archived && <DirectoryDialog project={project} busy={busy || !!readError} error={error}
@@ -183,8 +194,8 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         <button aria-pressed={chat} onClick={() => setChat(true)}><MessageCircle aria-hidden />项目会话</button>
       </div>
       <div className="pr-panes">
-        <ProjectWork project={project} bridge={bridge} busy={busy || !!readError} update={update} />
-        <ProjectChat project={project} bridge={bridge} client={client} version={version} refresh={refresh}
+        <ProjectWork recent={recent} project={project} bridge={bridge} busy={busy || !!readError} update={update} />
+        <ProjectChat onRecent={setRecent} project={project} bridge={bridge} client={client} version={version} refresh={refresh}
           subscribe={subscribeEvents} selected={chat} linkSession={setSources} />
       </div>
     </>}

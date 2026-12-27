@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Archive, ChevronRight, FolderOpen, Plus, RefreshCw } from "lucide-react";
-import { DialogClose, ModalDialog, SheetHandle } from "@neko/host-ui";
+import { DialogClose, Markdown, ModalDialog, SheetHandle } from "@neko/host-ui";
 import { createProjectsClient, parseProjectHash, projectHash, type Project, type ProjectApi, type ProjectsClient } from "./projects-client";
 import { Notice, progress, Status, Timestamp, useRefresh, useSnapshot, useSubmission, type ProjectEvents } from "./project-shared";
 import { Directories } from "./project-directories";
@@ -37,10 +37,10 @@ function ProjectList({ client, subscribeEvents, open }: ListProps) {
   function rows(items: Project[]) {
     return <div className="pr-list">{items.map(p => <button key={p.id} className="pr-row" onClick={() => open(p.id)}>
       <span className="pr-row-main">
-        <span className="pr-line"><strong>{p.title || p.goal}</strong><Status project={p} /></span>
-        {p.summary || p.goal !== p.title ? <span className="pr-excerpt">{p.summary || p.goal}</span> : null}
-        {p.blocker ? <span className="pr-warn pr-excerpt">受阻：{p.blocker}</span>
-          : p.next_step && <span className="pr-excerpt">下一步：{p.next_step}</span>}
+        <span className="pr-line"><strong><Markdown compact="label" text={p.title || p.goal} /></strong><Status project={p} /></span>
+        {p.summary || p.goal !== p.title ? <span className="pr-excerpt"><Markdown compact="label" text={p.summary || p.goal} /></span> : null}
+        {p.blocker ? <span className="pr-warn pr-excerpt">受阻：<Markdown compact="label" text={p.blocker} /></span>
+          : p.next_step && <span className="pr-excerpt">下一步：<Markdown compact="label" text={p.next_step} /></span>}
         <span className="pr-meta">
           {p.stale && <span className="pr-warn">进展可能已过时</span>}
           {!!p.criteria.length && <span>{progress(p)}</span>}

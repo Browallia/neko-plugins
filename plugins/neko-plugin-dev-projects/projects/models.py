@@ -59,15 +59,22 @@ class Update(Body):
     goal: Text | None = None
     summary: str | None = None
     announce: Literal["milestone", "coordination", "ready_for_review"] | None = None
+    announcement_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
     next_step: str | None = None
     blocker: str | None = None
     document: str | None = None
     tracks: list[Track] | None = None
     criteria: list[Criterion] | None = None
 
+    @model_validator(mode="after")
+    def check_announcement(self):
+        if self.announcement_text and not self.announce:
+            raise ValueError("请指定提醒类型")
+        return self
+
     def changes(self):
         return self.model_dump(
-            exclude={"expected_revision", "action", "announce"}, exclude_none=True
+            exclude={"expected_revision", "action", "announce", "announcement_text"}, exclude_none=True
         )
 
 

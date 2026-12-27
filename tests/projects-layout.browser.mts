@@ -48,7 +48,7 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   page.on("pageerror", (error: Error) => errors.push(error.message));
   const project: Project = {
     id: "alpha", title: "核对发布说明", goal: "核对发布说明中的所有链接", revision: 1, status: "waiting",
-    summary: "已检查文档", blocker: "需要确认上线时间", next_step: "发布前复核", updated_at: "2026-09-01T10:00:00Z",
+    summary: "已检查 [文档](https://example.org/docs) `v2`", blocker: "需要确认上线时间", next_step: "发布前复核" + "。后续安排".repeat(30), updated_at: "2026-09-01T10:00:00Z",
     tasks: [{ id: 5, title: "记录结果", status: "done" }], document: "## 范围\n" + "a".repeat(500),
     monitoring: { automatic: false, total: 1, items: [{ ref_key: "gitlab:gitlab.example.com:mix/backend:mr:485",
       title: "切换依赖", last_state: "opened", last_ci_status: "failed", checked_at: "2026-09-01T09:00:00Z" }] },
@@ -79,7 +79,17 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js"))!.text });
   await page.getByText(project.title, { exact: true }).click();
   await page.getByText("请提供发布时间。").waitFor();
-  await page.getByText("CI 失败").waitFor();
+  await page.locator(".pr-track-line").getByText("CI 失败").waitFor();
+  await page.locator(".pr-track-line").click();
+  await page.locator(".pr-git").getByText("CI 失败").waitFor();
+  const overview = page.locator(".pr-overview");
+  assert.equal(await overview.getByRole("link", { name: "文档" }).getAttribute("href"), "https://example.org/docs");
+  assert.equal(await overview.locator("code").first().textContent(), "v2");
+  assert.equal(await overview.locator(".pr-tracks a").last().textContent(), "example.org");
+  await overview.getByText("最近动态").click();
+  await overview.getByText("请提供发布时间。").waitFor();
+  assert.equal(await overview.getByText("internal").count(), 0);
+  await overview.getByText("最近动态").click();
   await page.getByText("请检查失败的测试").waitFor();
   const overflow = () => page.evaluate(() => [...document.querySelectorAll(
     ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
@@ -103,6 +113,14 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.setViewportSize({ width: 320, height: 620 });
   assert.notEqual(await background(), light);
   assert.ok(await page.locator(".pr-chat").isHidden());
+  assert.deepEqual(await overflow(), []);
+  await overview.getByRole("button", { name: "查看完整下一步" }).click();
+  assert.deepEqual(await overflow(), []);
+  await overview.getByRole("button", { name: "收起下一步" }).click();
+  assert.equal(await page.locator(".pr-head .pr-line button:visible").count(), 2);
+  assert.ok((await page.locator(".pr-head .pr-line").boundingBox())!.height <= 48);
+  await page.getByRole("button", { name: "更多项目操作" }).click();
+  await page.getByRole("dialog", { name: "项目操作" }).waitFor();
   assert.deepEqual(await overflow(), []);
   await page.getByRole("button", { name: "Codex 会话" }).click();
   await page.getByLabel("本机 Codex 会话 ID").fill("01a22222-1122-7788-8888-012345678abc");

@@ -14,6 +14,7 @@ type ChatProps = {
   refresh: () => void;
   selected: boolean;
   subscribe: ProjectEvents;
+  onRecent: (rows: ProjectMessage[]) => void;
   linkSession: (sid: string) => void;
 };
 
@@ -54,7 +55,7 @@ const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
   </article>;
 });
 
-export function ProjectChat({ client, project, bridge, version, refresh, selected, subscribe, linkSession }: ChatProps) {
+export function ProjectChat({ client, project, bridge, version, refresh, selected, subscribe, linkSession, onRecent }: ChatProps) {
   const { id, status } = project;
   type Page = { items: ProjectMessage[]; has_more?: boolean };
   const latest = useRef<Page | undefined>(undefined);
@@ -76,6 +77,11 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
     return next;
   }, value => !before && (status === "running" || value?.items.some(pending)) ? 3000 : 15000);
   const messages = page?.items;
+  useEffect(() => {
+    if (page && !before && page === latest.current) {
+      onRecent(page.items.filter(m => m.role === "assistant" && m.status === "done" && m.text.trim()).slice(-3).reverse());
+    }
+  }, [page, before, onRecent]);
   function navigate(cursor?: number) {
     follow.current = true;
     setBefore(cursor);

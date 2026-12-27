@@ -1,5 +1,8 @@
 """A bounded projection for persisted chat cards, not a copy of the project."""
 
+import json
+import re
+
 from neko_plugin_sdk import redact_secrets
 
 VIEW_ID = "project_progress"
@@ -13,13 +16,51 @@ STATUS = {
 }
 
 
+def _public(project, text):
+    for path in sorted(project.get("workdirs", []), key=len, reverse=True):
+        text = text.replace(path, "项目目录")
+    return redact_secrets(text)
+
+
+def _plain(text, limit):
+    # Declarative alerts are plain text. Keep link labels before clipping to the
+    # character budget, or a long destination can crowd out the entire message.
+    text = re.sub(r"\[([^\[\]\n]+)\]\(https?://[^)\s]+\)", r"\1", text, flags=re.I)
+    text = re.sub(r"\x60([^\x60\n]+)\x60", r"\1", text)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def announcement(project, message):
+    headline, _, detail = (message or "").partition("\n")
+    if len(headline) > 64 or "://" in headline:
+        headline, detail = "", message
+    title = _public(project, headline.strip())
+    summary = _public(project, (detail if message else project["summary"]).strip())
+    return dict(source_label=_plain(_public(project, project["title"]), 80), title=title,
+                summary=summary if len(summary) <= 500 else _plain(summary, 500))
+
+
+def read_announcement(event):
+    try:
+        card = json.loads(event["summary"])
+    except ValueError:
+        card = None
+    if not isinstance(card, dict) or not all(isinstance(card.get(k), str) for k in ("source_label", "title", "summary")):
+        # Old pending deliveries contain a single plain summary.
+        card = dict(source_label="", title="", summary=event["summary"][:500])
+    fallback, status = {
+        "milestone": ("阶段成果", "暂无需你处理"),
+        "coordination": ("需要协调", "需要你协调"),
+        "ready_for_review": ("可以验收", "等待验收"),
+    }[event["kind"]]
+    return dict(title=card["title"] or fallback, summary=card["summary"],
+                facts=dict(source_label=card["source_label"], status_label=status))
+
+
 def progress(project):
     def excerpt(field, limit):
-        text = redact_secrets(project[field])
-        for path in sorted(project.get("workdirs", []), key=len, reverse=True):
-            text = text.replace(path, "项目目录")
-        text = " ".join(text.split())
-        return text if len(text) <= limit else text[: limit - 1] + "…"
+        return _plain(_public(project, project[field]), limit)
 
     pid = project["id"]
     label, tone = STATUS[project["status"]]

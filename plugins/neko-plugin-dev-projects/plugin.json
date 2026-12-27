@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目",
   "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
-  "version": "2.0.4",
+  "version": "2.0.6",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -432,7 +432,8 @@
             "type": "string"
           },
           "summary": {
-            "type": "string"
+            "type": "string",
+            "description": "首句概括共同进展，必要时补充影响。工作线只补充差异与依据，省略重复状态。"
           },
           "announce": {
             "type": "string",
@@ -443,8 +444,14 @@
             ],
             "description": "仅随新摘要同步重要阶段成果、需要跨项目协调或可交付验收。普通更新省略。"
           },
+          "announcement_text": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "仅随 announce 发送。首行用简短标题说明本次变化，可换行补充影响和 [来源](链接)。省略时沿用进展摘要。"
+          },
           "next_step": {
-            "type": "string"
+            "type": "string",
+            "description": "只写最近一个动作和触发条件。"
           },
           "blocker": {
             "type": "string"

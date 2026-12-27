@@ -188,7 +188,7 @@ def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
     assert manifest["min_pa_version"] == "1.6.0"
-    assert manifest["version"] == "2.0.4" and manifest["schema_version"] == "2.0"
+    assert manifest["version"] == "2.0.6" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"

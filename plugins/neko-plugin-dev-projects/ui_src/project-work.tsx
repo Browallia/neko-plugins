@@ -1,37 +1,78 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Circle, CircleCheck, FileText, GitBranch, ListChecks, Pencil, Target, Workflow } from "lucide-react";
+import { ChevronRight, Circle, CircleCheck, FileText, ListChecks, Pencil, Target, Workflow } from "lucide-react";
 import { Markdown } from "@neko/host-ui";
-import type { Project, ProjectChange } from "./projects-client";
+import type { Project, ProjectChange, ProjectMessage } from "./projects-client";
 import { progress, taskLabels, Timestamp } from "./project-shared";
-import { Tracks } from "./project-git";
+import { Tracks, monitoringInfo } from "./project-git";
 import type { HostBridge } from "./workbench-bridge";
 
 type WorkProps = {
   project: Project;
   bridge?: HostBridge;
+  recent?: ProjectMessage[];
   busy: boolean;
   update: (change: ProjectChange) => Promise<boolean>;
 };
 
-export function ProjectWork({ project, bridge, busy, update }: WorkProps) {
+function Brief({ label, text }: { label: "进展" | "下一步"; text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > (label === "下一步" ? 72 : 100) || text.split("\n").length > 2;
+  // Preserve Markdown links. Only split a short plain opening sentence or line.
+  const lead = label === "进展" && !long && text.match(/^([^\n。！？]{1,34})(?:[。！？]|\n|$)/);
+  const headline = lead && !/[\[\]\x60*_]/.test(lead[1]) ? lead[0].trim() : "";
+  const rest = text.slice(headline.length).trim();
+  return <div className="pr-brief">
+    {headline && <h4>{headline}</h4>}
+    {rest && <p className={long && !open ? "pr-preview" : undefined}>
+      {label === "下一步" && <strong>{label}</strong>}
+      <Markdown compact={long && !open ? "label" : "links"} text={rest} />
+    </p>}
+    {long && <button aria-expanded={open} onClick={() => setOpen(!open)}>
+      {open ? "收起" : "查看完整"}{label}
+    </button>}
+  </div>;
+}
+
+function OverviewMore({ project, recent, checked }: {
+  project: Project; recent: ProjectMessage[]; checked?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const group = "overview-" + project.id;
+  return <div className="pr-more">
+    {project.summary && project.goal && project.goal !== project.summary && <details name={group}>
+      <summary>项目目标<ChevronRight aria-hidden /></summary>
+      <div><Markdown compact="links" text={project.goal} /></div>
+    </details>}
+    {!!recent.length && <details name={group} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>最近动态<ChevronRight aria-hidden /></summary>
+      {open && <div>{recent.map(message => <div key={message.id} className="pr-recent">
+        <Timestamp value={message.created_at} />
+        <Markdown compact="links" text={message.text.trim().split("\n")[0].replace(/^#{1,6}\s+/, "")} />
+      </div>)}</div>}
+    </details>}
+    <small>{checked ? "上次检查" : "更新于"} <Timestamp value={checked || project.updated_at} compact /></small>
+  </div>;
+}
+
+export function ProjectWork({ project, bridge, busy, update, recent = [] }: WorkProps) {
+  const { checked, automatic } = monitoringInfo(project.monitoring);
+  const inactive = project.status === "paused" || project.status === "archived";
+  const decision = !inactive && !!project.blocker;
   return <section className="pr-work" aria-label="项目进展">
     <div className="pr-section pr-overview">
       <div className="pr-line">
-        <h3><Target aria-hidden />目标</h3><Timestamp value={project.updated_at} />
+        <h3><Target aria-hidden />交付进展</h3>
+        {decision ? <span className="pr-badge pr-warn">待你决定</span>
+          : automatic && !project.stale && ["idle", "running"].includes(project.status)
+            ? <span className="pr-badge">自动跟进中</span> : null}
       </div>
-      {project.goal.length > 160 ? <>
-        <p>{project.goal.split(/(?<=[。！？])|\n/)[0].slice(0, 150)}…</p>
-        <details><summary>查看完整目标</summary><Markdown text={project.goal} /></details>
-      </> : <p>{project.goal}</p>}
       {project.stale && <p className="pr-warn">进展可能已过时，请向负责人核实。</p>}
-      {project.blocker && <p className="pr-blocker"><strong>受阻</strong>{project.blocker}</p>}
-      {project.summary && <p><strong>进展</strong>{project.summary}</p>}
-      {project.next_step && <p><strong>下一步</strong>{project.next_step}</p>}
-    </div>
-    {(!!project.tracks.length || !!project.monitoring?.items.length) && <section className="pr-section">
-      <h3><GitBranch aria-hidden />工作主线</h3>
+      {project.blocker && <p className="pr-blocker"><Markdown compact="links" text={project.blocker} /></p>}
+      <Brief label="进展" text={project.summary || project.goal} />
       <Tracks project={project} />
-    </section>}
+      {project.next_step && <Brief label="下一步" text={project.next_step} />}
+      <OverviewMore project={project} recent={recent} checked={checked} />
+    </div>
     {(project.stale || !!project.tasks.length) && <section className="pr-section">
       <h3><Workflow aria-hidden />任务 {!project.stale && <small>{project.tasks.length}</small>}</h3>
       {project.tasks.length
@@ -43,7 +84,7 @@ export function ProjectWork({ project, bridge, busy, update }: WorkProps) {
       {project.criteria.map((criterion, index) => <div key={index} className="pr-criterion">
         {criterion.verified ? <CircleCheck aria-label="已验收" /> : <Circle aria-label="待验收" />}
         <div>
-          <strong>{criterion.text}</strong>
+          <strong><Markdown text={criterion.text} compact="links" /></strong>
           {criterion.evidence
             ? <div className="pr-ref">证据：<Markdown text={criterion.evidence} /></div>
             : <small>暂无证据</small>}
