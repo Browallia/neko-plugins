@@ -109,3 +109,89 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
             await host.close()
 
     asyncio.run(run())
+
+
+def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from backend.runtime import subtask_workspaces
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    parent = root.resolve() / "MixCode"
+    repos = [parent / "web", root.resolve() / "sdk"]
+    bases = {}
+    for repo in repos:
+        repo.mkdir(parents=True)
+
+        def git(*args, repo=repo):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgSign=false", *args], cwd=repo, text=True,
+            ).strip()
+
+        git("init", "-b", "main")
+        (repo / "app").write_text(repo.name)
+        git("add", "app")
+        git("commit", "-m", "initial")
+        git("branch", "develop")
+        bases[repo] = git("rev-parse", "develop")
+        (repo / "app").write_text("main only")
+        git("commit", "-am", "advance main")
+        (repo / "app").write_text("local edits")
+    tasks = [*repos, repos[0]]  # Two concurrent writes to web, one to sdk.
+    results = []
+    finished = asyncio.Event()
+
+    async def model(task, messages, progress, cancel, **kwargs):
+        lead = task["_lead"]
+        try:
+            for i, repo in enumerate(tasks):
+                results.append(await lead.invoke("inspect_project", {
+                    "workdir": str(parent if i == 0 else repo),
+                }, f"inspect-{i}"))
+                results.append(await lead.invoke("dispatch_subtask", {
+                    "prompt": "开发", "task_kind": "code", "workdir": str(repo),
+                    "base_ref": "develop", "target_provider": "ollama",
+                }, f"dev-{i}"))
+        finally:
+            finished.set()
+        return RunnerResult("已派发")
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+
+    async def run():
+        prior = manager.host()
+        host = await new_host(root)
+        manager.set_host(host)
+        try:
+            plugin = await enable(host, DEV_PROJECTS)
+            created = await plugin.invoke_tool("create_project", {
+                "goal": "跨仓开发", "workdirs": [str(parent), str(repos[1])],
+            })
+            assert created["ok"], created
+            await asyncio.wait_for(finished.wait(), timeout=10)
+            assert len(results) == 2 * len(tasks) and all(r["ok"] for r in results), results
+            trees = set()
+            for i, repo in enumerate(tasks):
+                info = results[i * 2]["data"]["repositories"][0]
+                assert info["workdir"] == str(repo) and info["dirty"] and info["branch"] == "main"
+                if i:
+                    assert "develop" in info["branches"]
+                tid = results[i * 2 + 1]["data"]["subtask_id"]
+                row = subtasks.claim()
+                assert row["id"] == tid
+                binding = subtask_workspaces.activate(row, lambda *a: None)
+                tree = Path(row["workdir"])
+                assert tree != repo and (tree / "app").read_text() == repo.name
+                assert binding["base_sha"] == bases[repo] != info["head"]
+                (tree / "app").write_text(f"task {tid}")
+                assert (repo / "app").read_text() == "local edits"
+                trees.add(tree)
+            assert len(trees) == len(tasks)
+        finally:
+            manager.set_host(prior)
+            await host.close()
+
+    asyncio.run(run())

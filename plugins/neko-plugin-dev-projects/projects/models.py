@@ -22,8 +22,8 @@ class Create(Body):
     goal: Text
     request_id: RequestId = Field(default_factory=lambda: str(uuid4()))
     title: Text | None = None
-    repo_path: Text | None = None
-    default_branch: Text | None = None
+    document: str = ""
+    workdirs: list[Text] = Field(default_factory=list, max_length=16)
 
 
 class Send(Body):
@@ -51,6 +51,8 @@ class Criterion(Body):
 
 
 class Update(Body):
+    codex_sessions: list[RequestId] | None = Field(None, max_length=12)
+    workdirs: list[Text] | None = Field(None, max_length=16)
     expected_revision: int = Field(ge=1)
     action: Action | None = None
     title: Text | None = None

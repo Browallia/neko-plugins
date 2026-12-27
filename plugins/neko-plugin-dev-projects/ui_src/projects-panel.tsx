@@ -3,6 +3,7 @@ import { Archive, ChevronRight, FolderOpen, Plus, RefreshCw } from "lucide-react
 import { DialogClose, ModalDialog, SheetHandle } from "@neko/host-ui";
 import { createProjectsClient, parseProjectHash, projectHash, type Project, type ProjectApi, type ProjectsClient } from "./projects-client";
 import { Notice, progress, Status, Timestamp, useRefresh, useSnapshot, useSubmission, type ProjectEvents } from "./project-shared";
+import { Directories } from "./project-directories";
 import { ProjectRoom } from "./project-room";
 import type { HostBridge } from "./workbench-bridge";
 import "./projects.css";
@@ -83,6 +84,8 @@ function ProjectList({ client, subscribeEvents, open }: ListProps) {
 }
 
 function CreateProject({ client, open, close }: Pick<ListProps, "client" | "open"> & { close: () => void }) {
+  const [paths, setPaths] = useState<string[]>([]);
+  const [background, setBackground] = useState("");
   const [goal, setGoal] = useState("");
   const { busy, error, submit } = useSubmission();
   return <ModalDialog className="pr-sheet" sheet aria-label="新建项目" onDismiss={close}>
@@ -90,8 +93,9 @@ function CreateProject({ client, open, close }: Pick<ListProps, "client" | "open
     <form onSubmit={event => {
       event.preventDefault();
       const form = event.currentTarget;
-      void submit(goal.trim(), async requestId => {
-        const project = await client.create(goal.trim(), requestId);
+      if (!goal.trim()) return;
+      void submit(JSON.stringify([goal.trim(), paths, background.trim()]), async requestId => {
+        const project = await client.create(goal.trim(), requestId, paths, background.trim());
         if (form.isConnected) open(project.id);
       });
     }}>
@@ -99,6 +103,14 @@ function CreateProject({ client, open, close }: Pick<ListProps, "client" | "open
         <textarea name="goal" required rows={3} value={goal} disabled={busy} onChange={e => setGoal(e.target.value)}
           placeholder="例如，梳理新用户注册流程，找出最容易放弃的三步。" />
       </label>
+      <details className="pr-background">
+        <summary>补充背景或约束（可选）</summary>
+        <label>保存到项目文档
+          <textarea value={background} rows={5} disabled={busy} onChange={e => setBackground(e.target.value)}
+            placeholder="已有决定、权限范围、参考链接… 支持 Markdown" />
+        </label>
+      </details>
+      <Directories paths={paths} change={setPaths} disabled={busy} />
       {error && <Notice text={error} />}
       <button className="pr-primary" disabled={busy || !goal.trim()}>{busy ? "创建中…" : "创建项目"}</button>
     </form>

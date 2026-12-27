@@ -16,13 +16,15 @@ STATUS = {
 def progress(project):
     def excerpt(field, limit):
         text = redact_secrets(project[field])
-        if project.get("repo_path"):
-            text = text.replace(project["repo_path"], "项目目录")
+        for path in sorted(project.get("workdirs", []), key=len, reverse=True):
+            text = text.replace(path, "项目目录")
         text = " ".join(text.split())
         return text if len(text) <= limit else text[: limit - 1] + "…"
 
     pid = project["id"]
     label, tone = STATUS[project["status"]]
+    if project["status"] == "idle" and project.get("watch_status"):
+        label = project["watch_status"]
     items = [{"title": "状态", "text": label, "tone": tone}]
     for field, title in (("summary", "进展"), ("next_step", "下一步")):
         if text := excerpt(field, 100):

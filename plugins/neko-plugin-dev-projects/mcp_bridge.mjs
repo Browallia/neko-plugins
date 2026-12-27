@@ -31,6 +31,7 @@ function toolOutput(name, data) {
   if (name === "send_project_message" || name === "manage_project_watch") return data;
   if (name === "list_projects") return { items: data.items.map(summary) };
   if (name !== "inspect_project") return summary(data);
+  if (data.repositories || data.codex_session_id) return data;
   const tasks = data.tasks.slice(0, 20).map(({ id, title, status, delivery_status, attempt }) =>
     ({ id, title, status, delivery_status, attempt }));
   return { ...data, tasks, task_count: data.stale ? undefined : data.tasks.length };

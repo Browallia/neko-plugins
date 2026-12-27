@@ -361,7 +361,7 @@ async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(root, tmp_path
         forge_plugin = await enable(host, FORGE)
         dp_pkg = sys.modules[dev_plugin.__class__.__module__]
         created = dp_pkg.store.create(
-            dp_pkg.models.Create(goal="Demo Project", repo_path=str(repo), default_branch="main"), "user"
+            dp_pkg.models.Create(goal="Demo Project", workdirs=[str(repo)]), "user"
         )
         pid = created["id"]
         # Complete the initial input before starting the event being tested.
@@ -1198,7 +1198,7 @@ async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root
         api_client = TestClient(app)
         created = api_client.post(
             "/api/plugins/neko-plugin-dev-projects/api/projects",
-            json={"goal": "Chain Test", "repo_path": str(repo), "default_branch": "main"},
+            json={"goal": "Chain Test", "workdirs": [str(repo)]},
         )
         assert created.status_code in (200, 201)
         pid = created.json()["id"]

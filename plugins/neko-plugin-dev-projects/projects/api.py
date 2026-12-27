@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import desktop, forge, host, models, runtime, store
+from . import codex_history, desktop, forge, host, models, runtime, store, workdirs
 
 
 class ProjectRoute(APIRoute):
@@ -29,7 +29,7 @@ router = APIRouter(prefix="/projects", route_class=ProjectRoute)
 
 @router.get("")
 def projects(include_archived: bool = True):
-    return {"items": [store.list_item(p) for p in store.projects(include_archived)]}
+    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)]}
 
 
 @router.post("", status_code=201)
@@ -74,15 +74,36 @@ def detail(project_id: str):
     return store.detail(store.read(project_id))
 
 
+def linked_history(pid, sid, before=None):
+    sid = codex_history.identifier(sid)
+    if sid not in store.read(pid)["codex_sessions"]:
+        raise HTTPException(403, "请先在项目中关联这条 Codex 会话")
+    result = codex_history.read(sid, before)
+    if sid not in store.read(pid)["codex_sessions"]:
+        raise HTTPException(403, "这条会话已解除关联")
+    return result
+
+
 @router.get("/{project_id}")
-def room(project_id: str):
+def room(project_id: str, workdir: str | None = None, codex_session_id: str | None = None,
+         before: int | None = None):
+    if codex_session_id is not None:
+        return linked_history(project_id, codex_session_id, before)
+    if workdir is not None:
+        return workdirs.inspect(project_id, workdir)
     # Live observations are UI-only. They never revise the document or wake the owner.
     with host.database() as db:
         row = store.load(db, project_id)
         queued = db.execute("""SELECT COUNT(*) FROM project_messages
             WHERE project_id=? AND status='queued'""", (project_id,)).fetchone()[0]
-        active = runtime.activity(project_id)
-    return dict(store.detail(store.snapshot(row)), monitoring=forge.projection(row),
+        active = runtime.activity(project_id) if row["status"] == "running" else None
+        if active and not db.execute(
+            "SELECT 1 FROM project_messages WHERE project_id=? AND id=? AND status='running'",
+            (project_id, active["message_id"]),
+        ).fetchone():
+            active = None
+    monitor = forge.projection(row)
+    return dict(store.detail(store.snapshot(row)), monitoring=monitor, watch_status=store.watch_status(monitor),
                 queued=queued, active=active)
 
 
@@ -94,6 +115,12 @@ async def update(project_id: str, body: models.Update):
 @router.get("/{project_id}/messages")
 def messages(project_id: str, before: int | None = None, after: int = 0):
     return store.message_page(project_id, before, after)
+
+
+@router.post("/{project_id}/messages/{message_id}/stop")
+async def stop(project_id: str, message_id: int):
+    # Cancellation and worker activation run on the same event loop.
+    return runtime.stop_reply(project_id, message_id)
 
 
 @router.post("/{project_id}/messages")
@@ -144,6 +171,22 @@ def authorize(caller, name, pid):
 async def command(name, args):
     pid = args.pop("project_id", None)
     owner = authorize(host.ctx.runtime.caller_owner(), name, pid)
+    if name == "read_codex_session":
+        sid = args.pop("codex_session_id")
+        before = args.pop("before", None)
+        revision = args.pop("expected_revision", None)
+        if args or (pid is None) != (revision is None) or (pid is not None and before is not None):
+            raise HTTPException(422, "只读时仅提供会话 ID 和可选的分页位置，关联时请同时提供项目和版本")
+        result = await asyncio.to_thread(codex_history.read, sid, before)
+        if pid is not None:
+            project = await asyncio.to_thread(store.read, pid)
+            links = project["codex_sessions"]
+            if result["codex_session_id"] not in links:
+                project = await runtime.update(pid, models.Update(
+                    expected_revision=revision, codex_sessions=[*links, result["codex_session_id"]]
+                ))
+            result.update(project_id=pid, revision=project["revision"], linked=True)
+        return result
     if name == "follow_project":
         return await asyncio.to_thread(store.follow, pid, **args)
     if name == "create_project" and pid is None:
@@ -164,6 +207,10 @@ async def command(name, args):
         if not result["scheduled"]:
             raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
         return {"scheduled": True}
+    if name == "inspect_project" and "codex_session_id" in args and set(args) <= {"codex_session_id", "before"}:
+        return await asyncio.to_thread(linked_history, pid, args["codex_session_id"], args.get("before"))
+    if name == "inspect_project" and set(args) == {"workdir"}:
+        return await asyncio.to_thread(workdirs.inspect, pid, args["workdir"])
     if name == "inspect_project" and not args:
         project = await asyncio.to_thread(detail, pid)
         tasks = project["tasks"]
@@ -183,6 +230,7 @@ async def command(name, args):
 
         tracking = await asyncio.to_thread(watch_summary)
         project["watch_count"] = tracking["total"]
+        project["watch_status"] = store.watch_status(tracking)
         if tracking["total"] and tracking.get("automatic") is False:
             project["notice"] = "Git 后台检查已关闭，需要手动检查动态。"
         project["watches"] = tracking["items"][:10]
@@ -192,6 +240,6 @@ async def command(name, args):
         return await runtime.send(pid, body.request_id, "neko", body.text)
     if name == "control_project" and set(args) == {"expected_revision", "action"}:
         return await runtime.update(pid, models.Update(**args))
-    if name == "update_project" and "action" not in args:
+    if name == "update_project" and not {"action", "codex_sessions"}.intersection(args):
         return await runtime.update(pid, models.Update(**args), owner=owner)
     raise ValueError

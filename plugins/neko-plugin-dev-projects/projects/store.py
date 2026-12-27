@@ -36,6 +36,23 @@ def local_directory(value):
     raise HTTPException(422, "请选择可用的本机目录")
 
 
+def directories(values):
+    roots = [local_directory(value) for value in values]
+    if any(Path(d).parent == Path(d) or ".git" in Path(d).parts for d in roots):
+        raise HTTPException(422, "请选择具体的项目目录")
+    return list(dict.fromkeys(roots))
+
+
+def project_content(row):
+    content = json.loads(row["content"])
+    # Existing v2 documents have a single checkout. Keep any explicit base as
+    # guidance for that checkout, never apply it to another repository.
+    content.setdefault("codex_sessions", [])
+    old = content.pop("repo_path", None)
+    content.setdefault("workdirs", [old] if old else [])
+    return content
+
+
 def load(db, pid):
     row = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
     if not row:
@@ -45,7 +62,7 @@ def load(db, pid):
 
 def snapshot(row):
     return dict(
-        json.loads(row["content"]),
+        project_content(row),
         id=row["id"],
         status=row["status"],
         revision=row["revision"],
@@ -86,10 +103,34 @@ def read(pid):
         return snapshot(load(db, pid))
 
 
-def projects(include_archived=True):
+def watch_status(data):
+    """Computed on read, independent of owner activity and document revisions."""
+    watches = data if isinstance(data, list) else data.get("items", [])
+    open_items = [w for w in watches if w.get("last_state") not in ("closed", "merged")]
+    if not open_items:
+        return None
+    info = {} if isinstance(data, list) else data
+    if info.get("automatic") is False:
+        return "Git 自动检查已关闭"
+    if any(w.get("enabled") is False or w.get("check_failed") for w in open_items):
+        return "Git 检查异常"
+    if not info.get("automatic") or len(watches) < info.get("total", 0):
+        return "Git 检查待核实"
+    try:
+        now_utc = datetime.now(UTC)
+        latest = min(datetime.fromisoformat(w["checked_at"]) for w in open_items)
+        if (now_utc - latest).total_seconds() > 2 * (info.get("interval") or 180):
+            return "Git 检查已延迟"
+    except (KeyError, ValueError, TypeError):
+        return "Git 检查待核实"
+    return f"正在关注 {len(open_items)} 条 Git 动态"
+
+
+def projects(include_archived=True, *, with_watches=False):
     with database() as db:
         return [
-            snapshot(row)
+            dict(snapshot(row), watch_status=watch_status(json.loads(row["watches"])))
+            if with_watches else snapshot(row)
             for row in db.execute(
                 "SELECT * FROM projects WHERE ? OR status!='archived' ORDER BY updated_at DESC",
                 (include_archived,),
@@ -166,6 +207,7 @@ def summary(project):
             "blocker",
             "updated_at",
             "stale",
+            "watch_status",
         )
         if key in project
     }
@@ -176,15 +218,19 @@ def summary(project):
 
 def message_page(pid, before=None, after=0):
     with database() as db:
-        load(db, pid)
+        project = load(db, pid)
         rows = db.execute(
-            """SELECT id,role,text,status,created_at,forge FROM project_messages
+            """SELECT id,role,text,status,created_at,forge,
+                   request_id=? AND role!='assistant' AS initial
+                   FROM project_messages
                WHERE project_id=? AND id>? AND id<? ORDER BY id DESC LIMIT 41""",
-            (pid, after, before if before is not None else 2**63 - 1),
+            (project["create_id"], pid, after, before if before is not None else 2**63 - 1),
         ).fetchall()
     items = []
     for row in reversed(rows[:40]):
         item = dict(row)
+        if item.pop("initial"):
+            item["initial"] = True
         receipt = item.pop("forge")
         if receipt and (changes := json.loads(receipt).get("changes")):
             # Never expose routing instructions, retry keys or raw event payloads.
@@ -242,8 +288,7 @@ def create_once(body, source):
             if prior["fingerprint"] != fingerprint:
                 raise HTTPException(409, "请求编号已用于其他项目")
             return snapshot(prior), False
-        if body.repo_path:
-            fields["repo_path"] = local_directory(body.repo_path)
+        fields["workdirs"] = directories(body.workdirs)
         content = redact_secret_fields(
             dict(
                 fields,
@@ -251,7 +296,7 @@ def create_once(body, source):
                 summary="",
                 next_step="",
                 blocker="",
-                document="",
+                codex_sessions=[],
                 tracks=[],
                 criteria=[],
             )
@@ -381,7 +426,20 @@ def active(db, pid):
 
 
 def update(pid, body, *, owner=False, decision=None):
+    if body.codex_sessions is not None:
+        if owner:
+            raise HTTPException(403, "请用户在项目中关联原会话")
+        from . import codex_history
+        existing = read(pid)["codex_sessions"]
+        for sid in set(body.codex_sessions) - set(existing):
+            codex_history.read(sid)
+    if body.workdirs is not None and owner:
+        raise HTTPException(403, "项目负责人不能更改可用的工作目录")
     changes = redact_secret_fields(body.changes())
+    if body.codex_sessions is not None:
+        changes["codex_sessions"] = list(dict.fromkeys(body.codex_sessions))
+    if body.workdirs is not None:
+        changes["workdirs"] = directories(body.workdirs)
     if not changes and not body.action:
         raise HTTPException(422, "请填写要修改的内容")
     # Never acquire a host DB lock while holding the plugin DB writer.
@@ -397,7 +455,14 @@ def update(pid, body, *, owner=False, decision=None):
             raise HTTPException(409, "项目已更新，请刷新后再修改")
         if status == "archived" or (owner and (status == "paused" or body.action)):
             raise HTTPException(409, "项目当前不可修改")
-        content = json.loads(row["content"])
+        content = project_content(row)
+        if "workdirs" in changes:
+            if db.execute(
+                "SELECT 1 FROM project_messages WHERE project_id=? AND status='running'", (pid,)
+            ).fetchone():
+                raise HTTPException(409, "负责人正在处理消息，请等本轮结束后再更改目录")
+            if content["workdirs"][:1] != changes["workdirs"][:1]:
+                content.pop("default_branch", None)
         if decision:
             if not content["blocker"] or status == "paused":
                 raise HTTPException(409, "待确认事项已变化")
@@ -418,7 +483,7 @@ def update(pid, body, *, owner=False, decision=None):
             if status == "paused":
                 raise HTTPException(409, "请先恢复项目")
             text = f'{content["title"][:80]} · {content["summary"][:1200]}'
-            if path := content.get("repo_path"):
+            for path in sorted(content["workdirs"], key=len, reverse=True):
                 text = text.replace(path, "项目目录")
             db.execute("INSERT INTO project_announcements VALUES(?,?,?,?)",
                        (pid, row["revision"] + 1, body.announce, text))
@@ -475,8 +540,9 @@ def claim(pid):
             return None
         history = db.execute(
             """SELECT source,role,text AS content FROM project_messages
-               WHERE project_id=? AND status='done' ORDER BY id DESC LIMIT 16""",
-            (pid,),
+               WHERE project_id=? AND status='done' AND (request_id!=? OR role='assistant')
+               ORDER BY id DESC LIMIT 16""",
+            (pid, row["create_id"]),
         ).fetchall()
         return dict(row), dict(msg), [dict(r) for r in reversed(history)]
 

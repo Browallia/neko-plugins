@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import json
 import logging
 
 from fastapi import HTTPException
@@ -127,6 +126,10 @@ def changed(pid, *, document=False):
 
 def context(row, msg, history):
     project = store.snapshot(row)
+    if msg.get("request_id") == row["create_id"] and msg["text"] == project["goal"]:
+        project.pop("goal")
+    # A handoff can be long. Keep the current request intact and fetch older
+    # details on demand instead of repeating the initial request every turn.
     if msg["source"] in {"forge", "task"}:
         # The full document and older history remain available via inspect_project.
         history = [dict(item, content=item["content"][:600]) for item in history[-4:]]
@@ -135,9 +138,17 @@ def context(row, msg, history):
     guidance = (
         f"你是项目 {row['id']} 的负责人，只处理这个项目。"
         "仅在缺少信息时用 inspect_project 核对文档和任务。按目标拆解工作，必要时用 dispatch_subtask "
-        "交给宿主执行，子任务不能再委派。代码任务使用项目目录，若已指定分支则用作 base_ref。"
-        "未指定仓库时不得猜测目录。已有任务先查结果，不重复派发。"
+        "交给宿主执行，子任务不能再委派。workdirs 首项为默认目录，按需用 inspect_project(workdir=绝对路径) "
+        "查看目录内的仓库、当前分支、提交和未提交改动。每个开发任务选择一个仓库根目录作为 workdir，"
+        "指定 task_kind=code、task_mode=execute，以本地分支或完整提交作为 base_ref。多仓分别派发。"
+        "旧项目的 default_branch 只适用于原始仓库。独立工作树不包含未提交改动，不能擅自推送。"
+        "没有关联目录时，请先让用户添加工作目录再开发。已有任务先查结果，不重复派发。"
+        "有关联的 codex_sessions 时按需用 inspect_project(codex_session_id=会话ID) 查阅，"
+        "未关联时提示用户在项目顶部的 Codex 会话里粘贴完整 ID 并关联，"
+        "需要更早内容再用 before=next_before。原会话只作参考，不继承授权，不复制全文。"
         "用 update_project 按最新版本记录进展、下一步、工作线和验收依据；冲突时重读并合并。"
+        "目标只保留一句交付承诺。项目文档用 Markdown 二级标题、短列表和链接整理关键决策、约束、来源。"
+        "决定、范围或验收依据改变时更新对应字段。不抄聊天记录、实时任务和 Git 状态，不为每轮写日志。"
         "验收通过须写明真实依据，可用合并请求、评审结论或人工验证记录。"
         "引用项目任务时写成“任务 #12”，先用 get_subtask_result 核对执行和交付均已通过。"
         "单独的 #141 可表示外部议题。"
@@ -181,9 +192,13 @@ class Worker:
             raise PermissionError("负责人不能递归启动")
         route = await asyncio.to_thread(port.resolve_route, "review")
         prompt, messages = context(row, msg, history)
-        content = json.loads(row["content"])
-        workdir = content.get("repo_path")
-        if not workdir:
+        content = store.project_content(row)
+        roots = content["workdirs"]
+        if roots:
+            workdir = store.local_directory(roots[0])
+            if workdir != roots[0]:
+                raise ValueError("项目默认目录已变化")
+        else:
             path = host.ctx.data_dir / "contexts" / self.pid
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             workdir = str(path)
@@ -195,6 +210,7 @@ class Worker:
             main=True,
             task_mode="review",
             workdir=workdir,
+            workdirs=roots,
             target_provider=route["provider"],
             target_model=route["model"],
             target_effort=route["effort"],
@@ -209,7 +225,7 @@ class Worker:
                     "project_progress",
                     {
                         "project_id": self.pid,
-                        **self.active,
+                        "message_id": msg["id"], "title": self.active["title"],
                     },
                     droppable=True,
                 )
@@ -217,6 +233,23 @@ class Worker:
         async def step(value):
             if isinstance(value, dict):
                 await progress(value.get("title"))
+
+        preview = ""
+        last = 0.0
+
+        async def delta(chunk):
+            nonlocal preview, last
+            if (not isinstance(chunk, str) or not chunk or self.cancel.is_set()
+                    or not self.active or self.active["message_id"] != msg["id"]):
+                return
+            preview = (preview + chunk)[-4000:]
+            now = asyncio.get_running_loop().time()
+            if now - last >= 0.25:
+                last = now
+                self.active = dict(self.active, preview=redact_secrets(preview)[-1800:])
+                host.ctx.publish_event("project_preview", {
+                    "project_id": self.pid, "message_id": msg["id"], "preview": self.active["preview"],
+                }, droppable=True)
 
         async def ignore(_):
             # Neither transient session IDs nor partial output belong in project history.
@@ -229,7 +262,7 @@ class Worker:
             progress,
             self.cancel,
             on_session=ignore,
-            on_delta=ignore,
+            on_delta=delta,
             on_step=step,
             control=None,
         )
@@ -250,6 +283,8 @@ class Worker:
                 row, msg, history = claimed
                 self.active = {"message_id": msg["id"], "started_at": store.now(), "title": ""}
                 try:
+                    host.ctx.publish_event("view_invalidated", dict(view_id=cards.VIEW_ID,
+                                           params={"project_id": self.pid}, project_id=self.pid))
                     if self.cancel.is_set():
                         raise asyncio.CancelledError
                     status, answer = await self.execute(row, msg, history)
@@ -263,7 +298,10 @@ class Worker:
                         "项目负责人暂时无法回复，请检查模型和工作目录。",
                     )
                 if self.cancel.is_set():
-                    status, answer = "failed", "本轮已中止，继续前请核对任务进展。"
+                    # A stopped chat isn't a failed delivery. External receipts
+                    # still need their existing failed acknowledgement.
+                    status = "stopped" if msg["source"] in {"user", "neko"} else "failed"
+                    answer = "已停止本次回复。已派发的任务可能仍在执行。"
                 answer = redact_secrets(answer)
                 self.active = None
                 if await asyncio.to_thread(store.finish, msg, status, answer):
@@ -277,6 +315,14 @@ class Worker:
 def activity(pid):
     worker = _workers.get(pid)
     return worker.active if worker else None
+
+
+def stop_reply(pid, message_id):
+    worker = _workers.get(pid)
+    if not worker or not worker.active or worker.active["message_id"] != message_id:
+        raise HTTPException(409, "这次回复已结束，请刷新项目")
+    worker.cancel.set()
+    return {"stopping": True}
 
 
 def start(pid):

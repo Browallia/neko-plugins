@@ -1,9 +1,9 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, MessageCircle } from "lucide-react";
-import { Markdown } from "@neko/host-ui";
-import { readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
+import { useCallback, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MessageCircle } from "lucide-react";
+import { CatThinking, Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
+import { PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
 import { GitChanges } from "./project-git";
-import { Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
+import { type ProjectEvents, Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
 import type { HostBridge } from "./workbench-bridge";
 
 type ChatProps = {
@@ -13,26 +13,48 @@ type ChatProps = {
   version: number;
   refresh: () => void;
   selected: boolean;
+  subscribe: ProjectEvents;
+  linkSession: (sid: string) => void;
 };
 
 const author = { user: "我", assistant: "项目负责人", system: "项目动态" };
 const messageStates = new Map([
-  ["queued", "排队中"], ["running", "处理中"], ["failed", "处理失败"], ["archived", "已归档"],
+  ["queued", "排队中"], ["running", "处理中"], ["failed", "处理失败"], ["stopped", "已停止"], ["archived", "已归档"],
 ]);
 
-const ChatMessage = memo(function ChatMessage({ message }: { message: ProjectMessage }) {
+type Quote = { quoted_role: "assistant" | "user"; quoted_text: string; reply_to: number };
+const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
+  message: ProjectMessage; quote?: (value: Quote) => void; retry?: (value: string) => void;
+}) {
+  const [copied, setCopied] = useState("");
   const { role, status, text, changes } = message;
   const git = !!changes?.length;
+  if (message.initial && text.length > 160) return <details className="pr-message pr-original">
+    <summary>创建时的完整要求 · {messageStates.get(status) || "已接收"}</summary>
+    <p>{text}</p>
+  </details>;
   return <article className="pr-message" data-role={role}>
     <div className="pr-meta">
       {git ? "Git 协作动态" : author[role]}<Timestamp value={message.created_at} />
       <span className={status === "failed" ? "pr-warn" : undefined}>{git && status === "done" ? "本轮处理结束" : messageStates.get(status)}</span>
     </div>
-    {git ? <GitChanges changes={changes} /> : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
+    {git ? <GitChanges changes={changes} /> : status === "failed" && role === "assistant"
+      ? <details className="pr-warn"><summary>这次回复未完成 · 查看原因</summary><p>{text}</p></details>
+      : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
+    {!git && role !== "system" && <div className="pr-msg-tools">
+      <button type="button" onClick={async () => {
+        try { await navigator.clipboard.writeText(text); setCopied("已复制"); }
+        catch { setCopied("请手动复制"); }
+      }}>{copied || "复制"}</button>
+      {quote && status === "done" && <QuoteButton onQuote={quote}
+        quote={{ quoted_role: role, quoted_text: text.slice(0, 500), reply_to: Number(message.id) }} />}
+      {retry && role === "user" && (status === "failed" || status === "stopped") &&
+        <button type="button" onClick={() => retry(text)}>重新编辑</button>}
+    </div>}
   </article>;
 });
 
-export function ProjectChat({ client, project, bridge, version, refresh, selected }: ChatProps) {
+export function ProjectChat({ client, project, bridge, version, refresh, selected, subscribe, linkSession }: ChatProps) {
   const { id, status } = project;
   type Page = { items: ProjectMessage[]; has_more?: boolean };
   const latest = useRef<Page | undefined>(undefined);
@@ -59,7 +81,34 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
     setBefore(cursor);
     setNavigation(n => n + 1);
   }
+  const [quoted, setQuoted] = useState<Quote>();
+  const [stopping, setStopping] = useState<number>();
+  const [failedStop, setFailedStop] = useState<number>();
+  const [stream, setStream] = useState<{ id: number; text: string }>();
+  const current = status === "running" && !before ? project.active : null;
+  useEffect(() => subscribe(event => {
+    if (event.type === "offline" || event.type === "sync" || event.type === "server_restarting") {
+      setStream(undefined);
+    } else if (current && event.type === "plugin_event" && event.plugin_id === PROJECT_PLUGIN_ID &&
+      event.event === "project_preview" && event.payload.project_id === id &&
+      event.payload.message_id === current.message_id && typeof event.payload.preview === "string") {
+      setStream({ id: current.message_id, text: event.payload.preview });
+    }
+  }), [subscribe, id, current?.message_id]);
+  async function stop() {
+    if (!current || stopping === current.message_id) return;
+    setStopping(current.message_id);
+    setFailedStop(undefined);
+    try {
+      await client.stop(id, current.message_id);
+    } catch {
+      setStopping(undefined);
+      setFailedStop(current.message_id);
+    } finally { refresh(); }
+  }
+  const preview = current && (stream?.id === current.message_id ? stream.text : current.preview);
   const [draft, setDraft] = useState("");
+  const candidate = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.exec(draft)?.[0].toLowerCase();
   const [saved, setSaved] = useState(true);
   const edits = useRef(0);
   const storage = bridge?.storage;
@@ -69,6 +118,10 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
   const follow = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
 
+  const quote = useCallback((value: Quote) => {
+    setQuoted(value);
+    input.current?.focus();
+  }, []);
   useEffect(() => {
     let active = true;
     readProjectDraft(id, storage).then(value => {
@@ -92,16 +145,20 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
   useLayoutEffect(() => {
     const node = log.current;
     if (node && follow.current) node.scrollTop = node.scrollHeight;
-  }, [messages, selected]);
+  }, [messages, selected, preview]);
 
   function submit() {
-    if (locked) return;
-    const text = draft.trim();
+    if (locked || !draft.trim() || send.busy) return;
+    const text = quoted
+      ? "> " + (quoted.quoted_role === "user" ? "我" : "项目负责人") + "（引用）\n> " +
+        quoted.quoted_text.replace(/\n/g, "\n> ") + "\n\n" + draft.trim()
+      : draft.trim();
     void send.submit(text, async requestId => {
       await client.send(id, text, requestId);
       if (!log.current) return;
       if (before) navigate();
       follow.current = true;
+      setQuoted(undefined);
       edit("");
       refresh();
       input.current?.focus();
@@ -120,28 +177,35 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       </div>}
       {!messages && !error && <p role="status">正在读取会话…</p>}
       {messages?.length === 0 && <p className="pr-empty">{locked ? "暂无消息" : "可以在这里给项目负责人补充要求。"}</p>}
-      {messages?.map(message => <ChatMessage key={message.id} message={message} />)}
+      {messages?.map(message => <ChatMessage key={message.id} message={message}
+        quote={locked || send.busy ? undefined : quote}
+        retry={locked || send.busy || draft ? undefined : edit} />)}
+      {current && <article className="pr-message pr-live" aria-live="off">
+        <CatThinking key={current.message_id} since={current.started_at} liveStatus={current.title}
+          stop={stop} stopping={stopping === current.message_id} />
+        {preview && <p>{preview}</p>}
+      </article>}
     </div>
     <div className="pr-bottom">
       {error && <Notice text={error} retry={refresh} />}
+      {current && failedStop === current.message_id && <Notice text="无法停止这次回复，请核对最新进展。" />}
       {send.error && <Notice text={send.error} />}
       {!saved && <small role="alert">未能保存草稿，离开前请复制需要的内容。</small>}
       {locked ? <p className="pr-muted">{status === "paused"
         ? "项目已暂停，恢复后可继续会话。已开始的任务可能仍在运行。" : "项目已归档，仅供查阅。"}</p>
-        : <form className="pr-compose" onSubmit={event => { event.preventDefault(); submit(); }}>
-          <textarea ref={input} aria-label="项目消息" placeholder="给项目负责人留言…" rows={2}
-            value={draft} readOnly={send.busy} onChange={event => edit(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing &&
-                window.matchMedia("(pointer: fine)").matches) {
-                event.preventDefault();
-                submit();
-              }
-            }} />
-          <button className="pr-primary" aria-label="发送" disabled={send.busy || !draft.trim()}>
-            {send.busy ? "发送中…" : <ArrowUp aria-hidden />}
-          </button>
-        </form>}
+        : !ChatInput || !SendButton ? <Notice text="请先更新 Neko，再使用新版项目会话。" /> : <>
+          {candidate && /codex|gpt|会话/i.test(draft) && !project.codex_sessions?.includes(candidate) &&
+            <button type="button" disabled={send.busy} onClick={() => linkSession(candidate)}>
+              关联此 Codex 会话 · {candidate.slice(0, 8)}…
+            </button>}
+          {quoted && <div className="pr-quoted"><QuoteBlock value={quoted} />
+            <button disabled={send.busy} onClick={() => setQuoted(undefined)}>取消引用</button></div>}
+          <div className="pr-compose">
+            <ChatInput input={input} aria-label="项目消息" placeholder="给项目负责人发消息…"
+              draft={draft} submit={submit} readOnly={send.busy} onChange={e => edit(e.target.value)} />
+            <SendButton className="pr-primary" disabled={send.busy || !draft.trim()} onClick={submit} />
+          </div>
+        </>}
     </div>
   </section>;
 }

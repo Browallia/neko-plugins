@@ -51,10 +51,13 @@ const { act, createElement, useRef, useState } = React;
 const jsxRuntime = await import("react/jsx-runtime");
 const { initialView, useAppHistory } = await import(hostSource("hooks/use-plugin-history.ts"));
 const { createScopedPluginApi, createPluginStorage } = await import(hostSource("plugin-views/host-bridge.ts"));
+const { CatThinking } = await import(hostSource("components/cat-thinking.tsx"));
+const { ChatInput, SendButton } = await import(hostSource("components/chat-entry.tsx"));
+const { QuoteBlock, QuoteButton } = await import(hostSource("components/chat-blocks.tsx"));
 const { Markdown } = await import(hostSource("components/markdown.tsx"));
 const { DialogClose, ModalDialog, SheetHandle } = await import(hostSource("components/modal-dialog.tsx"));
 const { createWorkbench } = await import("../plugins/neko-plugin-dev-projects/ui/workbench.js");
-const ProjectsPanel = createWorkbench({ React, jsxRuntime, ui: { Markdown, ModalDialog, DialogClose, SheetHandle } });
+const ProjectsPanel = createWorkbench({ React, jsxRuntime, ui: { CatThinking, ChatInput, SendButton, QuoteBlock, QuoteButton, Markdown, ModalDialog, DialogClose, SheetHandle } });
 loader.deregister();
 
 const routes = [{ route_hash: "#projects" }];
@@ -145,7 +148,7 @@ test("new project has one goal field, retries with the same UUID, and opens its 
     return Response.json(path === detail ? project() : { items: [] });
   }, "#projects");
   await ui.click("新建项目");
-  assert.equal(ui.host.querySelectorAll("dialog input, dialog textarea, dialog select").length, 1);
+  assert.equal(ui.host.querySelectorAll("dialog input, dialog textarea[name=goal], dialog select").length, 1);
   assert.equal(ui.button("创建项目").disabled, true);
   await ui.type("  优化注册体验  ", 'dialog textarea[name="goal"]');
   await ui.click("创建项目");
@@ -217,7 +220,7 @@ test("without task renderer, only text; Ask Neko stages a bounded, traceable dra
   const composed: ComposeRequest[] = [];
   const calls: string[] = [];
   const item = project({ tasks: [{ id: 5, title: "流程走查", status: "done", prompt: "不展示任务指令" }],
-    blocker: "需要账号\n\u0007", summary: "进度".repeat(300), repo_path: "/private/work" });
+    blocker: "需要账号\n\u0007", summary: "进度".repeat(300), workdirs: ["/private/work"] });
   const ui = await mount(t, async (path, options) => {
     calls.push(`${options?.method} ${path}`);
     return Response.json(path === detail ? item : { items: [] });
@@ -454,4 +457,120 @@ test("older messages are requested on demand and incremental reads preserve rece
   await ui.click("返回最新消息");
   assert.match(ui.host.textContent, /记录 51.*记录 52/s);
   assert.equal(calls.length, 3);
+});
+
+test("optional work directories can be reordered and removed without modifying the conversation", async t => {
+  const writes: Record<string, unknown>[] = [];
+  let current = project({ workdirs: ["/app", "/sdk"] });
+  const ui = await mount(t, async (path, init) => {
+    if (path === messages) return Response.json({ items: [] });
+    if (init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body));
+      writes.push(body);
+      current = { ...current, revision: current.revision + 1, workdirs: body.workdirs };
+    }
+    return Response.json(current);
+  });
+  await ui.click("工作目录");
+  await ui.click("设为默认");
+  await ui.click("移除目录 2");
+  await ui.click("添加工作目录");
+  await ui.type("/web", 'dialog input[aria-label="工作目录 2"]');
+  await ui.click("保存目录");
+  assert.deepEqual(writes, [{ expected_revision: 3, workdirs: ["/sdk", "/web"] }]);
+  await ui.click("工作目录");
+  await ui.click("移除目录 2");
+  await ui.click("移除目录 1");
+  await ui.click("保存目录");
+  assert.deepEqual(writes[1], { expected_revision: 4, workdirs: [] });
+});
+
+test("changing a directory after failed creation gives the new request a fresh id", async t => {
+  const writes: {request_id: string; workdirs: string[]}[] = [];
+  const ui = await mount(t, async (_path, init) => {
+    if (init?.method !== "POST") return Response.json({ items: [] });
+    writes.push(JSON.parse(String(init.body)));
+    return Response.json({detail: "目录不可用"}, {status: 422});
+  }, "#projects");
+  await ui.click("新建项目");
+  await ui.type("新工作", 'dialog textarea[name="goal"]');
+  await ui.click("添加工作目录");
+  await ui.type("/old", "dialog input");
+  await ui.click("创建项目");
+  await ui.type("/new", "dialog input");
+  await ui.click("创建项目");
+  assert.deepEqual(writes[1].workdirs, ["/new"]);
+  assert.notEqual(writes[0].request_id, writes[1].request_id);
+});
+
+test("Codex links are explicit, show text only and disappear on removal", async t => {
+  const sid = "01a22222-1122-7788-8888-012345678abc";
+  let item = project();
+  const ui = await mount(t, async (path, init) => {
+    if (path === messages) return Response.json({ items: [] });
+    if (path === detail + "?codex_session_id=" + sid)
+      return Response.json({ messages: [{ role: "assistant", text: "参考材料 <script>abc</script>" }] });
+    assert.equal(path, detail);
+    if (init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.expected_revision, item.revision);
+      item = { ...item, revision: item.revision + 1, codex_sessions: body.codex_sessions };
+    }
+    return Response.json(item);
+  });
+  await ui.type("查阅 Codex 会话 " + sid);
+  await ui.click("关联此 Codex 会话");
+  assert.equal(ui.host.querySelector("dialog input")!.value, sid);
+  assert.equal(item.codex_sessions, undefined);
+  await ui.click("关联会话");
+  assert.deepEqual(item.codex_sessions, [sid]);
+  assert.match(ui.host.textContent, /参考材料/);
+  assert.equal(ui.host.querySelector("script"), null);
+  await ui.click("解除关联");
+  assert.deepEqual(item.codex_sessions, []);
+  assert.doesNotMatch(ui.host.textContent, /参考材料/);
+});
+
+test("live replies are per-turn, quoting preserves the draft and never sends on click", async t => {
+  let item = project({ status: "running", active: { message_id: 2, started_at: now, title: "读取" } });
+  const sent: string[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (path === detail) return Response.json(item);
+    if (init?.method === "POST") sent.push(JSON.parse(String(init.body)).text);
+    return Response.json({ items: [{ id: 1, role: "assistant", text: "已有结果", status: "done", created_at: now }] });
+  });
+  const preview = (id: number) => ui.publish({ type: "plugin_event", plugin_id: PROJECT_PLUGIN_ID,
+    event: "project_preview", droppable: true, payload: { project_id: "alpha", message_id: id, preview: "核实中" } });
+  await preview(1);
+  assert.doesNotMatch(ui.host.textContent, /核实中/);
+  await preview(2);
+  assert.match(ui.host.textContent, /核实中/);
+  item = project({ status: "failed" });
+  await ui.publish();
+  await preview(2);
+  assert.doesNotMatch(ui.host.textContent, /核实中|负责人正在处理/);
+  assert.match(ui.host.textContent, /本轮处理失败/);
+  await ui.type("继续");
+  await ui.click("引用助手回复");
+  assert.equal(sent.length, 0);
+  await ui.click("发送");
+  assert.match(sent[0], /已有结果[\s\S]*继续/);
+});
+
+test("document headings, long handoffs and monitor health stay separate", async t => {
+  const item = project({ goal: "第一句。".repeat(55), document: "设计约定\n不自动合并\n\n来源\n参考资料链接",
+    watch_status: "正在关注 1 条 Git 动态",
+    monitoring: { total: 1, automatic: true, items: [{ ref_key: "github:github.com:a/b:pr:1",
+      title: "变更", last_state: "open", checked_at: new Date().toISOString() }] } });
+  const ui = await mount(t, async path => Response.json(path === detail ? item : { items: [
+    { id: 1, initial: true, text: item.goal, role: "user", status: "done", created_at: now },
+  ] }));
+  assert.equal(ui.host.querySelectorAll(".pr-document .md-h").length, 2);
+  assert.equal(ui.host.querySelectorAll("details.pr-original").length, 1);
+  assert.match(ui.host.textContent, /正在关注 1 条/);
+  await ui.click("编辑文档");
+  assert.equal(ui.host.querySelector(".pr-editor")!.value, item.document);
+  await ui.type("## 里程碑", ".pr-editor");
+  await ui.click("预览");
+  assert.match(ui.host.textContent, /里程碑/);
 });

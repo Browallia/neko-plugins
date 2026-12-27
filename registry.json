@@ -55,11 +55,11 @@
       "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "2.0.2",
+      "latest_version": "2.0.3",
       "min_pa_version": "1.6.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-2.0.2.tar.gz",
-      "sha256": "884b30e369ae7f84798ce55e1bbe5fc79784d8ccc75caaa2f5a13a4da7d7788c"
+      "download_url": "dist/neko-plugin-dev-projects-2.0.3.tar.gz",
+      "sha256": "ec4bb10406cd2342b646c2294a0f9d7e92827c36902bffedeff6fdd7b567c1dd"
     },
     {
       "id": "neko-plugin-forge-collab",

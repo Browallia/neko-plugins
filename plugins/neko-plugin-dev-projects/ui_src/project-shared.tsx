@@ -93,7 +93,7 @@ export function Notice({ text, retry }: { text: string; retry?: () => void }) {
 }
 
 const statuses = {
-  idle: "空闲", running: "进行中", paused: "已暂停", waiting: "等待中", archived: "已归档", failed: "执行失败",
+  idle: "本轮结束", running: "进行中", paused: "已暂停", waiting: "等待中", archived: "已归档", failed: "执行失败",
 };
 export const taskLabels = new Map([
   ["queued", "排队中"], ["running", "进行中"], ["waiting_approval", "待确认"], ["paused_budget", "已暂停"],
@@ -101,7 +101,9 @@ export const taskLabels = new Map([
   ["partial", "部分完成"], ["waiting_auth", "等待授权"],
 ]);
 export function Status({ project }: { project: Project }) {
-  return <span className="pr-status" data-status={project.status}>{statuses[project.status]}</span>;
+  return <span className="pr-status" data-status={project.status}>
+    {project.status === "idle" && project.watch_status ? project.watch_status : statuses[project.status]}
+  </span>;
 }
 
 export function progress({ criteria }: Project) {

@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowLeft, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
+import { Archive, ArrowLeft, FolderOpen, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
 import { PROJECT_PLUGIN_ID, ProjectRequestError, type Project, type ProjectChange, type ProjectsClient } from "./projects-client";
 import { errorText, Notice, progress, Status, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
+import { DirectoryDialog } from "./project-directories";
 import { ProjectChat } from "./project-chat";
+import { CodexDialog } from "./project-sources";
 import { ProjectWork } from "./project-work";
 import type { HostBridge } from "./workbench-bridge";
 
@@ -70,7 +72,8 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
     project.stale && "任务状态暂不可用",
     project.blocker && "有事项需要你确认",
   ].filter(Boolean);
-  if (!parts.length && project.status === "idle") parts.push("当前没有执行中的任务");
+  if (!paused && project.status !== "idle" && project.watch_status) parts.push(project.watch_status);
+  if (!parts.length && !project.watch_status && project.status === "idle") parts.push("本轮已结束，等待新消息");
   if (!parts.length) return null;
   return <div className="pr-activity" role="status">
     <strong>{parts.join(" · ")}</strong>
@@ -79,6 +82,8 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
 }
 
 export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
+  const [sources, setSources] = useState<string>();
+  const [directories, setDirectories] = useState(false);
   const [chat, setChat] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -140,6 +145,12 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         </button>
       </div>
       {project && <div className="pr-actions">
+        {!archived && <button disabled={busy || !!readError} onClick={() => { setError(""); setDirectories(true); }}>
+          <FolderOpen aria-hidden />工作目录{project.workdirs?.length ? " · " + project.workdirs.length : ""}
+        </button>}
+        <button disabled={busy || !!readError} onClick={() => { setError(""); setSources(""); }}>
+          Codex 会话{project.codex_sessions?.length ? " · " + project.codex_sessions.length : ""}
+        </button>
         {bridge?.chat && <button disabled={!!readError} title="带项目引用回主聊，不会自动发送" onClick={askNeko}>
           <Sparkles aria-hidden />问 Neko
         </button>}
@@ -163,6 +174,10 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
       {!project && !readError && <p role="status">正在读取项目…</p>}
     </header>
     {project && <>
+      {sources !== undefined && <CodexDialog initial={sources} client={client} project={project} busy={busy || !!readError} error={error}
+        update={update} close={() => setSources(undefined)} />}
+      {directories && !archived && <DirectoryDialog project={project} busy={busy || !!readError} error={error}
+        update={update} close={() => setDirectories(false)} />}
       <div className="pr-switch" role="group" aria-label="查看项目">
         <button aria-pressed={!chat} onClick={() => setChat(false)}><PanelsTopLeft aria-hidden />项目进展</button>
         <button aria-pressed={chat} onClick={() => setChat(true)}><MessageCircle aria-hidden />项目会话</button>
@@ -170,7 +185,7 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
       <div className="pr-panes">
         <ProjectWork project={project} bridge={bridge} busy={busy || !!readError} update={update} />
         <ProjectChat project={project} bridge={bridge} client={client} version={version} refresh={refresh}
-          selected={chat} />
+          subscribe={subscribeEvents} selected={chat} linkSession={setSources} />
       </div>
     </>}
   </div>;

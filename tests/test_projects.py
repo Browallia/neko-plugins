@@ -46,7 +46,7 @@ def test_goal_only_atomic_creation_and_isolation(project, tmp_path):
     assert items == [items[0]] * 12
     item = items[0]
     assert item["revision"] == 1 and item["title"] == body.goal
-    assert item["status"] == "running" and not item["repo_path"]
+    assert item["status"] == "running" and not item["workdirs"]
     assert set(item) == {
         "id",
         "title",
@@ -60,8 +60,8 @@ def test_goal_only_atomic_creation_and_isolation(project, tmp_path):
         "tracks",
         "criteria",
         "updated_at",
-        "repo_path",
-        "default_branch",
+        "workdirs",
+        "codex_sessions",
     }
     other = store.create(project.models.Create(goal="另一个项目"), "neko")
     assert other["id"] != item["id"]
@@ -351,7 +351,7 @@ def test_project_card_is_compact_and_preserves_host_link(root):
             module = importlib.import_module(plugin.__module__)
             item = module.store.create(
                 module.models.Create(
-                    goal="内部目标", title="发布检查", repo_path=str(root)
+                    goal="内部目标", title="发布检查", workdirs=[str(root)]
                 ),
                 "user",
             )
@@ -472,6 +472,7 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
         "update_project",
         "manage_project_watch",
         "follow_project",
+        "read_codex_session",
     }
     assert tools["create_project"]["required"] == ["goal"]
     assert "action" not in tools["update_project"]["properties"]
@@ -502,5 +503,246 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
     listing, rejected = [json.loads(line)["result"] for line in output.splitlines()]
     # A desktop MCP call cannot authorize a PA continuation.
     tools.pop("follow_project")
+    tools.pop("read_codex_session")
     assert {t["name"]: t["inputSchema"] for t in listing["tools"]} == tools
     assert rejected["isError"]
+
+
+def test_workdirs_change_only_by_user_and_preserve_existing_projects(project, tmp_path):
+    store, models = project.store, project.models
+    root = tmp_path.resolve()
+    extra = root / "sdk"
+    extra.mkdir()
+    body = models.Create(goal="跨仓跟进", workdirs=[str(root), str(root), str(extra)])
+    item = store.create(body, "user")
+    pid = item["id"]
+    assert item["workdirs"] == [str(root), str(extra)]
+    change = models.Update(expected_revision=1, workdirs=[str(extra)])
+    with pytest.raises(HTTPException) as denied:
+        store.update(pid, change, owner=True)
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException):
+        store.update(pid, models.Update(expected_revision=1, workdirs=["relative"]))
+    _, msg, _ = store.claim(pid)
+    with pytest.raises(HTTPException) as busy:
+        store.update(pid, change)
+    assert busy.value.status_code == 409
+    store.finish(msg, "done", "完成")
+    with store.database(True) as db:
+        row = json.loads(store.load(db, pid)["content"])
+        row.pop("workdirs")
+        row.update(repo_path=str(root), default_branch="test")
+        db.execute("UPDATE projects SET content=? WHERE id=?", (store.encode(row), pid))
+    assert store.read(pid)["workdirs"] == [str(root)]
+    updated, _ = store.update(pid, change)
+    assert updated["workdirs"] == [str(extra)] and not updated.get("default_branch")
+    assert store.update(pid, models.Update(expected_revision=updated["revision"], workdirs=[]))[0]["workdirs"] == []
+
+
+def test_workdir_inspection_is_scoped_and_on_demand(project, tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    parent, other = root / "app", root / "app-copy"
+    nested = parent / "packages"
+    nested.mkdir(parents=True)
+    other.mkdir()
+    (parent / "shortcut").symlink_to(other, target_is_directory=True)
+    item = project.store.create(project.models.Create(goal="核对", workdirs=[str(parent)]), "user")
+    pid = item["id"]
+    inspect = project.api.workdirs.inspect
+    assert inspect(pid, str(parent))["folders"] == ["packages"]
+    for bad in (other, parent / "shortcut", parent / ".." / "app-copy", "relative"):
+        with pytest.raises(HTTPException) as rejected:
+            inspect(pid, str(bad))
+        assert rejected.value.status_code == 403
+    monkeypatch.setenv("GIT_DIR", str(other))
+    assert inspect(pid, str(nested))["repositories"] == []
+
+
+def codex_fixture(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sid, other = rid(), rid()
+    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads(id,archived,history_mode,rollout_path)")
+        db.executemany("INSERT INTO threads VALUES (?,0,'paginated','')", [(sid,), (other,)])
+    with sqlite3.connect(tmp_path / "thread_history_1.sqlite") as db:
+        db.execute("CREATE TABLE thread_items(thread_id,rollout_ordinal,item_type,item_json)")
+        for i in range(15):
+            data = dict(type="userMessage", content=[dict(type="text", text=f"question {i}")])
+            db.execute("INSERT INTO thread_items VALUES (?,?,?,?)", (sid, i, data["type"], json.dumps(data)))
+        for i, data in enumerate([
+            dict(type="agentMessage", phase="commentary", text="interim private"),
+            dict(type="reasoning", text="hidden"),
+            dict(type="commandExecution", text="secret output"),
+            dict(type="agentMessage", phase="final_answer", text="answer " + SECRET),
+        ], 15):
+            db.execute("INSERT INTO thread_items VALUES (?,?,?,?)", (sid, i, data["type"], json.dumps(data)))
+    return sid, other
+
+
+def test_codex_reference_scope_paging_and_revocation(project, tmp_path, monkeypatch):
+    sid, other = codex_fixture(tmp_path, monkeypatch)
+    snapshot = {p: p.read_bytes() for p in tmp_path.glob("*.sqlite") if not p.name.startswith("projects")}
+    store = project.store
+    body = project.models.Create(goal="继续交付", document="## 要求\n只读")
+    item = store.create(body, "user")
+    pid = item["id"]
+    initial = store.message_page(pid)["items"][0]
+    assert initial["initial"] and initial["text"] == body.goal and item["document"] == body.document
+    change = project.models.Update(expected_revision=1, codex_sessions=[sid])
+    with pytest.raises(HTTPException) as denied:
+        store.update(pid, change, owner=True)
+    assert denied.value.status_code == 403
+    store.update(pid, change)
+    another = store.create(project.models.Create(goal="独立"), "user")
+    for ident, ref in [(pid, other), (another["id"], sid), (pid, "../outside")]:
+        with pytest.raises(HTTPException):
+            project.api.linked_history(ident, ref)
+    recent = project.api.linked_history(pid, sid)
+    assert len(recent["messages"]) == 10
+    assert recent["messages"][-1]["role"] == "assistant"
+    assert not any(t in str(recent) for t in ("hidden", "interim", "secret output", SECRET))
+    old = project.api.linked_history(pid, sid, recent["next_before"])
+    assert [m["text"] for m in old["messages"] + recent["messages"][:-1]] == [
+        f"question {i}" for i in range(15)
+    ]
+    assert "question" not in str(store.read(pid))
+    store.update(pid, project.models.Update(expected_revision=2, codex_sessions=[]))
+    with pytest.raises(HTTPException):
+        project.api.linked_history(pid, sid)
+    assert all(p.read_bytes() == data for p, data in snapshot.items())
+
+
+def test_codex_legacy_history_checks_identity_and_paginates(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sid = rid()
+    folder = tmp_path.resolve() / "sessions"
+    folder.mkdir()
+    path = folder / f"rollout-{sid}.jsonl"
+    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads(id,archived,rollout_path)")
+        db.execute("INSERT INTO threads VALUES (?,0,?)", (sid, str(path)))
+    rows = [dict(type="session_meta", payload=dict(id=sid))]
+    rows += [dict(type="event_msg", payload=dict(type="user_message", message=str(i))) for i in range(18)]
+    rows.insert(12, dict(type="response_item", payload={"text": "x" * 70000}))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    read = project.api.codex_history.read
+    latest = read(sid)
+    earlier = read(sid, latest["next_before"])
+    assert [m["text"] for m in earlier["messages"] + latest["messages"]] == list(map(str, range(18)))
+    path.write_text(path.read_text().replace(sid, rid()))
+    with pytest.raises(HTTPException):
+        read(sid)
+
+
+def test_main_link_and_project_read_use_real_host_tools(root, monkeypatch):
+    from backend.core import config
+    from backend.plugins import manager
+    from backend.runtime import runners
+    from neko_plugin_sdk import RunnerResult
+
+    sid, other = codex_fixture(root, monkeypatch)
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    started, finish = asyncio.Event(), asyncio.Event()
+    outcomes = []
+
+    async def model(task, messages, progress, cancel, **kwargs):
+        lead = task["_lead"]
+        await kwargs["on_delta"]("正在核对")
+        started.set()
+        await finish.wait()
+        for ref in (sid, other):
+            outcomes.append(await lead.invoke("inspect_project", {"codex_session_id": ref}, ref))
+        return RunnerResult("收到")
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+
+    async def run():
+        previous = manager.host()
+        host = await new_host(root)
+        manager.set_host(host)
+        try:
+            plugin = await enable(host, DEV_PROJECTS)
+            result = await plugin.invoke_tool("read_codex_session", {"codex_session_id": sid})
+            assert result["ok"] and result["messages"], result
+            item = await plugin.invoke_tool("create_project", {"goal": "参考历史"})
+            await asyncio.wait_for(started.wait(), 5)
+            pid = item["id"]
+            module = importlib.import_module(plugin.__class__.__module__)
+            assert module.api.room(pid)["active"]["preview"] == "正在核对"
+            linked = await plugin.invoke_tool("read_codex_session", {
+                "codex_session_id": sid, "project_id": pid, "expected_revision": item["revision"],
+            })
+            assert linked["ok"] and linked["linked"], linked
+            finish.set()
+            async with asyncio.timeout(6):
+                while module.api.room(pid)["status"] == "running":
+                    await asyncio.sleep(.02)
+            assert module.api.room(pid)["active"] is None
+            assert "正在核对" not in str(module.store.messages(pid))
+            assert outcomes[0]["ok"] and outcomes[0]["data"]["messages"], outcomes
+            assert not outcomes[1]["ok"]
+        finally:
+            finish.set()
+            manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(run())
+
+
+def test_watch_health_is_live_and_not_part_of_the_document(project):
+    store, models, forge = project.store, project.models, project.forge
+    pid = store.create(models.Create(goal="检查反馈"), "user")["id"]
+    item = {"last_state": "open", "checked_at": store.now()}
+    forge.set_watches(pid, [item], info={"automatic": True})
+    assert store.projects(with_watches=True)[0]["watch_status"] == "正在关注 1 条 Git 动态"
+    assert "watch_status" not in store.read(pid) and store.read(pid)["revision"] == 1
+    assert store.watch_status({"items": [item], "automatic": False}) == "Git 自动检查已关闭"
+    item.update(checked_at="2020-01-01T00:00:00Z")
+    assert store.watch_status({"items": [item], "automatic": True}) == "Git 检查已延迟"
+    item.update(check_failed=True)
+    assert store.watch_status({"items": [item]}) == "Git 检查异常"
+
+
+def test_stop_is_scoped_to_active_message(root, monkeypatch):
+    from backend.core import config
+    from backend.plugins import manager
+    from backend.runtime import runners
+    from neko_plugin_sdk import RunnerResult
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    ready = asyncio.Event()
+
+    async def model(task, messages, progress, cancel, **kwargs):
+        ready.set()
+        await cancel.wait()
+        return RunnerResult("不应出现")
+
+    async def run():
+        previous = manager.host()
+        host = await new_host(root)
+        manager.set_host(host)
+        try:
+            plugin = await enable(host, DEV_PROJECTS)
+            module = importlib.import_module(plugin.__class__.__module__)
+            project = await plugin.invoke_tool("create_project", {"goal": "整理材料"})
+            pid = project["id"]
+            await asyncio.wait_for(ready.wait(), 4)
+            mid = module.api.room(pid)["active"]["message_id"]
+            for target, ident in [("other", mid), (pid, mid + 1)]:
+                with pytest.raises(HTTPException) as old:
+                    await module.api.stop(target, ident)
+                assert old.value.status_code == 409
+            assert (await module.api.stop(pid, mid))["stopping"]
+            async with asyncio.timeout(4):
+                while module.api.room(pid)["status"] == "running":
+                    await asyncio.sleep(.02)
+            assert module.api.room(pid)["status"] == "idle"
+            assert module.store.messages(pid)[-1]["status"] == "stopped"
+        finally:
+            manager.set_host(previous)
+            await host.close()
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+    asyncio.run(run())

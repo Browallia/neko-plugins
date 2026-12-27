@@ -85,6 +85,16 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
   )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
   const background = () => page.locator(".pr-root").evaluate(node => getComputedStyle(node).backgroundColor);
+  await page.getByRole("button", { name: "引用助手回复" }).click();
+  const input = page.getByLabel("项目消息");
+  await input.fill("核实反馈");
+  await input.press("Shift+Enter");
+  assert.ok((await input.inputValue()).includes("\n"));
+  await page.getByRole("button", { name: "取消引用" }).click();
+  await page.getByRole("button", { name: "编辑文档" }).click();
+  await page.getByRole("button", { name: "预览", exact: true }).click();
+  await page.locator(".pr-document .md-h").waitFor();
+  await page.getByRole("button", { name: "取消编辑" }).click();
   const light = await background();
   assert.deepEqual(await overflow(), []);
   assert.ok(await page.locator(".pr-work").isVisible());
@@ -94,6 +104,10 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   assert.notEqual(await background(), light);
   assert.ok(await page.locator(".pr-chat").isHidden());
   assert.deepEqual(await overflow(), []);
+  await page.getByRole("button", { name: "Codex 会话" }).click();
+  await page.getByLabel("本机 Codex 会话 ID").fill("01a22222-1122-7788-8888-012345678abc");
+  assert.deepEqual(await overflow(), []);
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "项目会话" }).click();
   await page.getByLabel("项目消息").fill("明天下午");
   assert.deepEqual(await overflow(), []);
@@ -108,6 +122,13 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.getByRole("button", { name: "返回项目列表" }).click();
   await page.getByRole("button", { name: "新建项目" }).click();
   await page.getByLabel("项目目标").fill("核对链接");
+  assert.deepEqual(await overflow(), []);
+  await page.getByRole("button", { name: /添加工作目录/ }).click();
+  await page.getByLabel("工作目录 1", { exact: true }).fill("/Users/me/Projects/MixCode");
+  await page.getByRole("button", { name: /添加工作目录/ }).click();
+  await page.getByLabel("工作目录 2", { exact: true }).fill("/Users/me/Projects/sdk");
+  await page.getByRole("button", { name: "设为默认" }).click();
+  assert.equal(await page.getByLabel("工作目录 1", { exact: true }).inputValue(), "/Users/me/Projects/sdk");
   assert.deepEqual(await overflow(), []);
   assert.deepEqual(errors, []);
 });

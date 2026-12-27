@@ -268,3 +268,53 @@ dialog.pr-sheet > header { justify-content: space-between; margin: 0; }
 .pr-change p { white-space: pre-wrap; margin-bottom: 8px; color: var(--text-primary); }
 .pr-history { justify-content: center; padding-bottom: 12px; }
 .pr-history button { min-height: 36px; color: var(--accent-primary); }
+
+.pr-directories { display: grid; gap: 10px; min-width: 0; }
+.pr-directories > button { justify-self: start; }
+.pr-directory { display: flex; align-items: center; gap: 6px; }
+.pr-directory > input {
+  min-width: 0;
+  flex: 1;
+  font-size: 16px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+}
+.pr-directory > small { padding-inline: 8px; color: var(--accent-primary); }
+.pr-directories button { min-height: 40px; }
+.pr-sheet small { color: var(--text-secondary); line-height: 1.55; }
+
+.pr-root summary, .pr-background summary { cursor: pointer; color: var(--accent-primary); font-weight: 550; }
+.pr-root details[open] > summary, .pr-background[open] summary { margin-bottom: 10px; }
+.pr-overview details { margin-top: 8px; }
+.pr-document .md { font-size: 14px; line-height: 1.8; }
+.pr-document .md .md-h {
+  margin: 1.5em 0 .55em;
+  font-weight: 650;
+  font-size: 15px;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+.pr-document .md .md-h:first-child { margin-top: 0; }
+.pr-document .md .md-h1, .pr-document .md .md-h2 { font-size: 16px; }
+.pr-document .md p + p { margin-top: .8em; }
+.pr-document .md li + li { margin-top: .35em; }
+.pr-document [aria-pressed="true"] { color: var(--accent-primary); font-weight: 650; }
+.pr-document .pr-editor { display: block; width: 100%; line-height: 1.65; }
+.pr-document .md-table-wrap { overflow-x: auto; }
+.pr-msg-tools, .pr-quoted { display: flex; align-items: center; gap: 6px; }
+.pr-msg-tools { font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
+.pr-msg-tools button { min-height: 30px; }
+.pr-message[data-role="user"] .pr-msg-tools { justify-content: flex-end; }
+.pr-quoted .quote { flex: 1; min-width: 0; max-height: 6em; overflow: auto; }
+.pr-live p, .pr-original p, .pr-history-page p { white-space: pre-wrap; }
+.pr-compose .composer-input { min-width: 0; flex: 1; position: relative; }
+.pr-compose .composer-input textarea { width: 100%; max-height: 24dvh; resize: none; }
+.pr-compose .composer-input .composer-measure { max-height: none; }
+.pr-source, .pr-history-page article { border-top: 1px solid var(--border-subtle); padding: 12px 0; overflow-wrap: anywhere; }
+.pr-source code { font-size: 13px; }
+.pr-source, .pr-sheet form > *, .pr-sheet label, .pr-sheet input { min-width: 0; }
+.pr-sheet input[type="text"] { width: 100%; }
+.pr-history-page { line-height: 1.65; font-size: 14px; }

@@ -15,8 +15,9 @@ export type Watch = {
   check_failed?: boolean;
 };
 export type Project = {
-  active?: { message_id: number; started_at: string; title: string } | null;
+  active?: { message_id: number; started_at: string; title: string; preview?: string } | null;
   queued?: number;
+  watch_status?: string | null;
   monitoring?: { automatic?: boolean; interval?: number; items: Watch[]; total: number };
   id: string;
   title: string;
@@ -31,11 +32,12 @@ export type Project = {
   criteria: { text: string; evidence: string; verified: boolean }[];
   tasks: unknown[];
   updated_at: string;
-  repo_path?: string | null;
-  default_branch?: string | null;
+  workdirs?: string[];
+  codex_sessions?: string[];
   stale?: boolean;
 };
 export type ProjectMessage = {
+  initial?: boolean;
   changes?: { ref: string; kind?: string; text: string }[];
   id: number | string;
   role: "user" | "assistant" | "system";
@@ -43,7 +45,7 @@ export type ProjectMessage = {
   status: string;
   created_at: string;
 };
-export type ProjectChange = { action: "pause" | "resume" | "archive" } | { document: string };
+export type ProjectChange = { action: "pause" | "resume" | "archive" } | { document: string } | { workdirs: string[] } | { codex_sessions: string[] };
 
 export class ProjectRequestError extends Error {
   status: number;
@@ -94,12 +96,18 @@ export function createProjectsClient(api: ProjectApi) {
   }
   return {
     list: (signal: AbortSignal) => request<{ items: Project[] }>("", { signal }),
-    create: (goal: string, request_id: string) => write<Project>("", { goal, request_id }),
+    create: (goal: string, request_id: string, workdirs: string[] = [], document = "") =>
+      write<Project>("", { goal, request_id, ...(document ? { document } : {}), ...(workdirs.length ? { workdirs } : {}) }),
+    history: (id: string, session: string, signal: AbortSignal, before?: number) =>
+      request<{ messages: { role: string; text: string; truncated: boolean }[]; next_before?: number }>(
+        pathFor(id) + "?codex_session_id=" + encodeURIComponent(session) + (before ? "&before=" + before : ""), { signal }),
     detail: (id: string, signal: AbortSignal) => request<Project>(pathFor(id), { signal }),
     update(id: string, expected_revision: number, change: ProjectChange) {
       if (!Number.isSafeInteger(expected_revision) || expected_revision < 1) throw Error("无法读取项目版本，请刷新。");
       return write<Project>(pathFor(id), { expected_revision, ...change }, "PATCH");
     },
+    stop: (id: string, messageId: number) =>
+      write<{ stopping: boolean }>(pathFor(id) + "/messages/" + messageId + "/stop", {}),
     messages(id: string, signal: AbortSignal, before?: number, after?: number) {
       const query = before ? "?before=" + before : after ? "?after=" + after : "";
       return request<{ items: ProjectMessage[]; has_more?: boolean }>(pathFor(id) + "/messages" + query, { signal });
