@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Plugin checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PA_HOST: ${{ github.workspace }}/.ci-host
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The PR merge commit and its base parent are sufficient for the archive diff.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out the Neko host used by the integration tests
+        uses: actions/checkout@v6
+        with:
+          repository: Browallia/neko-agent
+          ref: 1d06fd08e507a11ce8de4f58de2e8fd6576fc241
+          path: .ci-host
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            .ci-host/frontend/package-lock.json
+
+      - name: Check plugin registry and archives
+        run: python scripts/build_registry.py --check
+
+      - name: Check plugin development redlines
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python scripts/check_pr_redlines.py --base-ref "$PR_BASE_SHA"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r "$PA_HOST/requirements.txt" ruff pytest
+
+      - name: Lint Python
+        run: ruff check plugins scripts tests
+
+      - name: Run Python integration tests
+        run: |
+          export PERSONAL_AGENT_HOME="$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")"
+          pytest -q
+
+      - name: Install Node dependencies
+        run: |
+          npm ci
+          npm ci --prefix "$PA_HOST/frontend"
+
+      - name: Check the generated workbench bundle
+        run: |
+          npm run build:ui
+          git diff --exit-code -- plugins/neko-plugin-dev-projects/ui
+
+      - name: Run Node tests
+        run: npm run test:ui

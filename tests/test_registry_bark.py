@@ -55,9 +55,14 @@ def test_official_config_declares_chinese_labels(plugin_id):
             labels = options["x-enum-labels"]
             assert set(labels) == set(options["enum"]), location
             assert all(re.search(r"[\u4e00-\u9fff]", label) for label in labels.values()), location
+
+
+@pytest.mark.parametrize("path", sorted((REPO / "plugins").glob("*/plugin.json")))
+def test_plugin_tools_use_secondary_exposure_and_fit_full_name(path):
+    manifest = load_manifest(path.parent)
     for tool in manifest.get("tools", []):
         assert tool["exposure"] == "secondary"
-        assert len(f"plugin__{plugin_id}__{tool['name']}") <= 64
+        assert len(f"plugin__{manifest['id']}__{tool['name']}") <= 64
 
 
 def test_projects_registry_archive_installs_and_loads(root):
@@ -158,6 +163,27 @@ def test_archive_builder_keeps_published_versions_immutable(tmp_path, monkeypatc
     assert not (tmp_path / "registry.json").exists()
 
 
+def test_archive_check_rejects_latest_archive_symlink(tmp_path, monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location(
+        "build_registry", REPO / "scripts/build_registry.py"
+    )
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    archive = tmp_path / "archive.tar.gz"
+    archive.write_bytes(b"latest")
+    (dist / archive.name).symlink_to(archive)
+    (tmp_path / "registry.json").write_text("registry")
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(builder, "DIST", dist)
+    monkeypatch.setattr(builder, "_collect_outputs", lambda: (
+        {archive.name: b"latest"}, "registry",
+    ))
+    assert builder.check() == 1
+    assert "dist/archive.tar.gz" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("plugin_id", [APPLE, DEV_PROJECTS])
 def test_latest_pilot_requires_host_1_4(plugin_id, monkeypatch):
     monkeypatch.setattr(plugin_manifest, "HOST_VERSION", "1.3.0")
@@ -192,10 +218,6 @@ def test_projects_manifest_contract():
     assert next(slot for slot in manifest["ui_slots"] if slot["slot"] == "workspace.nav")["isolation"] == "trusted_esm"
     assert set(manifest["permissions"]) == {"storage:own", "runtime:invoke", "attention:publish", "network:loopback"}
     assert manifest["runtime"]["timeout_sec"] == 60
-    assert all(
-        tool["exposure"] == "secondary" and len(f"plugin__{DEV_PROJECTS}__{tool['name']}") <= 64
-        for tool in manifest["tools"]
-    )
     assert manifest["tools"]
     fields = manifest["config_schema"]["properties"]
     assert {name for name, field in fields.items() if field.get("x-tier") == "primary"} == {
@@ -319,9 +341,22 @@ def test_bark_retries_only_connection_failures_on_self_hosted_servers(root, monk
     asyncio.run(scenario())
 
 
-def test_bark_event_prefixes_groups_and_attention_dedup(root, monkeypatch):
+@pytest.fixture
+def bark_delivery_root(root):
+    # Give Bark's own deduplication the same inputs at any time of day.
+    storage.set_settings(
+        {
+            "delivery_quiet_enabled": "false",
+            "delivery_dedup_hours": "0",
+            "delivery_daily_preset": "relaxed",
+        }
+    )
+    return root
+
+
+def test_bark_event_prefixes_groups_and_attention_dedup(bark_delivery_root, monkeypatch):
     async def scenario():
-        host = await new_host(root)
+        host = await new_host(bark_delivery_root)
         try:
             bark = await enable(host, BARK)
             await host.configure(
@@ -420,9 +455,11 @@ def test_bark_event_prefixes_groups_and_attention_dedup(root, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root, monkeypatch):
+def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(
+    bark_delivery_root, monkeypatch
+):
     async def scenario():
-        host = await new_host(root)
+        host = await new_host(bark_delivery_root)
         try:
             bark = await enable(host, BARK)
             await host.configure(
