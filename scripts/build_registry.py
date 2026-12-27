@@ -98,7 +98,7 @@ def check() -> int:
     mismatches: list[str] = []
     for filename, archive in archives.items():
         target = DIST / filename
-        if not target.is_file() or target.read_bytes() != archive:
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != archive:
             mismatches.append(f"dist/{filename}")
     registry_path = ROOT / "registry.json"
     if not registry_path.is_file() or registry_path.read_text() != registry_text:
