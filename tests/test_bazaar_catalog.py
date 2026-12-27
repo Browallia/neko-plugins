@@ -110,9 +110,48 @@ def test_catalog_locales_use_manifest_permissions_and_published_release(catalog)
         catalog.permission_summaries(["unknown:permission"], "en")
 
 
-def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch):
-    def asset(name, count):
-        return {"name": name, "download_count": count, "state": "uploaded"}
+@pytest.mark.parametrize("docs_page", [None, "docs/index.md"])
+def test_catalog_docs_null(catalog, monkeypatch, docs_page):
+    plugin_id = "neko-plugin-apple-health"
+    load = catalog._load
+
+    def load_with_null_docs(path):
+        data = load(path)
+        if path == REPO / "plugins" / plugin_id / "plugin.json":
+            data["docs"] = None
+        if path == REPO / "scripts/catalog_metadata.json" and docs_page is not None:
+            data["plugins"][plugin_id]["docs_page"] = docs_page
+        return data
+
+    monkeypatch.setattr(catalog, "_load", load_with_null_docs)
+    entry = next(entry for entry in catalog.collect_plugins() if entry["id"] == plugin_id)
+    page = docs_page or "README.md"
+    expected_url = f"{catalog.SOURCE}/blob/main/plugins/{plugin_id}/{page}"
+    assert entry["docs_url"] == expected_url
+    assert all(fields["docs_url"] == expected_url for fields in entry["i18n"].values())
+
+
+@pytest.mark.parametrize("page", ["../../README.md", "notes.txt"])
+def test_doc_url_rejects_outside_package_and_non_markdown(
+    catalog, monkeypatch, tmp_path, page
+):
+    monkeypatch.setattr(catalog, "ROOT", tmp_path)
+    package = tmp_path / "plugins/example"
+    package.mkdir(parents=True)
+    (tmp_path / "README.md").write_text("Outside the plugin")
+    (package / "notes.txt").write_text("Not Markdown")
+    with pytest.raises(ValueError, match="无效的文档链接"):
+        catalog._doc_url(package, page)
+
+
+def test_permission_summaries_reject_empty_scope(catalog):
+    with pytest.raises(ValueError, match="缺少双语权限说明：events:subscribe:"):
+        catalog.permission_summaries(["events:subscribe:"], "en")
+
+
+def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch, capsys):
+    def asset(name, count, state="uploaded"):
+        return {"name": name, "download_count": count, "state": state}
 
     apple = "neko-plugin-apple-health"
     bark = "neko-plugin-bark"
@@ -125,6 +164,7 @@ def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch):
         "releases/20/assets?per_page=100&page=1": [
             asset(f"{apple}-0.7.3.tar.gz", 9),
             asset(f"{apple}-9.9.9.tar.gz", 1000),
+            asset(f"{apple}-0.7.3.tar.gz", 120, state="starter"),
         ],
     }
 
@@ -133,7 +173,7 @@ def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch):
         assert request.get_header("Authorization") == "Bearer test-token"
         key = request.full_url.removeprefix("https://api.github.com/repos/owner/repo/")
         if key not in pages:
-            raise URLError("unavailable")
+            raise URLError("unavailable: test-token")
         return io.BytesIO(json.dumps(pages[key]).encode())
 
     monkeypatch.setattr(catalog, "urlopen", mock_request)
@@ -142,10 +182,24 @@ def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch):
         apple: 20,
         bark: 0,
     }
+    assert capsys.readouterr().err == ""
     del pages["releases/20/assets?per_page=100&page=1"]
     assert catalog.release_downloads("owner/repo", "test-token", plugins) == {}
+    warning = capsys.readouterr().err
+    assert "warning: GitHub Releases API query failed (URLError)" in warning
+    assert "setting downloads to null" in warning
+    assert "test-token" not in warning
     pages["releases?per_page=100&page=1"] = []
     assert catalog.release_downloads("owner/repo", "test-token", plugins) == {}
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("repo", ["owner/.", "owner/.."])
+def test_catalog_cli_rejects_github_repo_dot_segments(catalog, capsys, repo):
+    with pytest.raises(SystemExit) as error:
+        catalog.main(["--github-repo", repo, "--check"])
+    assert error.value.code == 2
+    assert "--github-repo must be OWNER/REPO" in capsys.readouterr().err
 
 
 def test_catalog_cli_offline_check_detects_drift(catalog, monkeypatch, tmp_path):
@@ -175,13 +229,17 @@ def test_catalog_cli_offline_check_detects_drift(catalog, monkeypatch, tmp_path)
     assert catalog.main(["--check"]) == 0
     assert seen == [(catalog.REPO, "test-token"), ("owner/repo", "test-token")]
     assert path.read_text() == snapshot
-    for field, value in (
-        ("summary", "stale"),
-        ("downloads", True),
-        ("downloads", -1),
-        ("downloads", 2),
+    for locale, field, value in (
+        (None, "summary", "stale"),
+        (None, "downloads", True),
+        (None, "downloads", -1),
+        (None, "downloads", 2),
+        ("en", "summary", "stale"),
+        ("en", "downloads", 2),
     ):
         data = json.loads(snapshot)
-        data["plugins"][0][field] = value
+        entry = data["plugins"][0]
+        fields = entry if locale is None else entry["i18n"][locale]
+        fields[field] = value
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         assert catalog.main(["--check"]) == 1

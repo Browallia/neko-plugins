@@ -142,7 +142,12 @@ def collect_plugins() -> list[dict]:
 
         copy = metadata["plugins"][plugin_id]
         category = copy["category"]
-        page = copy.get("docs_page", manifest.get("docs", {}).get("entry", "README.md"))
+        docs = manifest.get("docs")
+        page = (
+            copy.get("docs_page")
+            or (docs.get("entry") if isinstance(docs, dict) else None)
+            or "README.md"
+        )
         shared = {
             "category": category,
             "docs_url": _doc_url(path.parent, page),
@@ -237,8 +242,14 @@ def release_downloads(
                 if not _valid_count(count):
                     raise ValueError("Invalid GitHub asset download count")
                 totals[plugin_id] = totals.get(plugin_id, 0) + count
-    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+    except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
         # A partial traversal is not a valid aggregate, including on rate limits.
+        # Don't log exception details: they may contain request or response data.
+        print(
+            f"catalog: warning: GitHub Releases API query failed ({type(error).__name__}); "
+            "setting downloads to null",
+            file=sys.stderr,
+        )
         return {}
     return totals
 
@@ -266,7 +277,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN")
     repo = args.github_repo or (REPO if token else None)
-    if repo and not re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", repo):
+    if repo and (
+        not re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", repo)
+        or repo.split("/", 1)[1] in {".", ".."}
+    ):
         parser.error("--github-repo must be OWNER/REPO")
     path = ROOT / "catalog.json"
     try:
