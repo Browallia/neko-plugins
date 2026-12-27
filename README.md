@@ -26,8 +26,8 @@
 | 插件 | 版本 | 最低宿主 | 它是干嘛的 |
 | --- | --- | --- | --- |
 | [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
-| [**研发项目与桌面伴侣**](plugins/neko-plugin-dev-projects/README.md) | `2.0.1` | `1.6.0`（需含项目负责人和事件接续接口） | 从 Neko 主会话创建和跟进多个项目，进入项目查看任务、交付主线与验收依据 |
-| [**Git 协作与外部跟进**](plugins/neko-plugin-forge-collab/README.md) | `0.3.1` | `1.6.0`（需含事件接续接口） | 在主会话关注下一次动态或合入，也可由项目负责人持续跟进评审和 CI |
+| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.0.2` | `1.6.0`（需含事件接续接口） | 让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。 |
+| [**Git 协作**](plugins/neko-plugin-forge-collab/README.md) | `0.3.2` | `1.6.0`（需含事件接续接口） | 跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
 | [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.1` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |

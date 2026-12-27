@@ -236,3 +236,35 @@ dialog.pr-sheet > header { justify-content: space-between; margin: 0; }
   dialog.pr-sheet[open] { width: 100%; margin: auto 0 0; border-radius: var(--radius-xl) var(--radius-xl) 0 0; }
   dialog.pr-sheet > header { height: 60px; padding-bottom: 6px; }
 }
+
+.pr-activity, .pr-facts, .pr-history {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 13px;
+}
+.pr-activity {
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--text-secondary);
+  padding-block: 4px;
+}
+.pr-activity strong { font-weight: 550; color: var(--accent-primary); }
+.pr-activity span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pr-facts { margin-block: 6px; color: var(--text-secondary); }
+.pr-facts > span {
+  padding: 3px 7px;
+  background: var(--bg-subtle, var(--bg-canvas));
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.pr-facts a { color: var(--accent-primary); text-decoration: underline; text-underline-offset: 3px; }
+.pr-git { padding-block: 4px; }
+.pr-git .pr-meta { margin-top: 3px; }
+.pr-other { margin-top: 10px; font-size: 13px; }
+.pr-other summary { cursor: pointer; color: var(--accent-primary); padding-block: 6px; }
+.pr-git + .pr-git, .pr-change + .pr-change { border-top: 1px solid var(--border-subtle); }
+.pr-change p { white-space: pre-wrap; margin-bottom: 8px; color: var(--text-primary); }
+.pr-history { justify-content: center; padding-bottom: 12px; }
+.pr-history button { min-height: 36px; color: var(--accent-primary); }

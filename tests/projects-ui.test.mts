@@ -384,3 +384,74 @@ test("aborts superseded loads and never rolls back the displayed project on late
   assert.match(ui.host.textContent, /更新后/);
   assert.doesNotMatch(ui.host.textContent, /旧标题/);
 });
+
+test("MixCode tracks only display verified matches, never infer acceptance from Git", async t => {
+  const watch = { ref_key: "gitlab:git.example:mix/backend:mr:485", title: "切换依赖", last_state: "opened",
+    last_ci_status: "failed", checked_at: now, check_failed: true };
+  const item = project({
+    tracks: [{ title: "换包", note: "等待上游合入", task_ids: [5], refs: ["backend!485"] },
+      { title: "核对", note: "", task_ids: [], refs: ["[查看](https://git.example/mix/backend/-/merge_requests/485)"] }],
+    tasks: [{ id: 5, status: "done", delivery_status: "partial" }],
+    criteria: [{ text: "发布验收", verified: false, evidence: "" }],
+    monitoring: { total: 2, automatic: false, items: [watch, { ...watch, ref_key: "gitlab:git.example:other/backend:mr:485" }] },
+  });
+  const ui = await mount(t, async path => Response.json(path === detail ? item : { items: [] }));
+  const tracks = ui.host.querySelectorAll(".pr-tracks > li");
+  assert.match(tracks[0].textContent, /等待上游合入.*#5 部分完成.*backend!485/s);
+  assert.equal(tracks[0].querySelector(".pr-git"), null);
+  assert.match(tracks[1].textContent, /CI 失败.*检查失败/s);
+  assert.match(ui.host.textContent, /后台检查已关闭/);
+  Object.assign(watch, { last_ci_status: "success", last_state: "merged", check_failed: false });
+  await ui.publish();
+  assert.match(tracks[1].textContent, /已合入.*CI 通过/s);
+  assert.doesNotMatch(tracks[1].textContent, /检查失败/);
+  assert.equal(ui.host.querySelectorAll('[aria-label="待验收"]').length, 1);
+});
+
+test("project progress is scoped to the active turn and Git cards use only structured input", async t => {
+  const item = project({ status: "running", active: { message_id: 2, started_at: now, title: "读取项目" } });
+  let requests = 0;
+  const ui = await mount(t, async path => {
+    requests++;
+    return Response.json(path === detail ? item : { items: [
+      { id: 2, role: "system", status: "running", text: "internal instructions", created_at: now, changes: [
+        { ref: "gitlab:git.example:mix/backend:mr:485", kind: "mr_merged", text: "可以核对依赖" },
+        { ref: "javascript:alert(1)", text: "无链接" },
+      ] },
+    ] });
+  });
+  assert.match(ui.host.textContent, /读取项目.*Git 协作动态.*已合入.*可以核对依赖/s);
+  assert.doesNotMatch(ui.host.textContent, /internal instructions/);
+  assert.equal(ui.host.querySelectorAll(".pr-change a").length, 1);
+  assert.equal(ui.host.querySelector(".pr-change a")?.getAttribute("href"), "https://git.example/mix/backend/-/merge_requests/485");
+  const step = (project_id: string, message_id: number) => ui.publish({ type: "plugin_event",
+    plugin_id: PROJECT_PLUGIN_ID, event: "project_progress", droppable: true, payload: { project_id, message_id, title: "核对测试" } });
+  await step("other", 2);
+  await step("alpha", 1);
+  assert.doesNotMatch(ui.host.textContent, /核对测试/);
+  await step("alpha", 2);
+  assert.match(ui.host.textContent, /核对测试/);
+  assert.equal(requests, 2);
+  Object.assign(item, { status: "idle", active: null });
+  await ui.publish();
+  await step("alpha", 2);
+  assert.doesNotMatch(ui.host.textContent, /核对测试/);
+});
+
+test("older messages are requested on demand and incremental reads preserve recent messages", async t => {
+  const calls: string[] = [];
+  const ui = await mount(t, async path => {
+    if (path === detail) return Response.json(project());
+    calls.push(path);
+    const row = (id: number) => ({ id, role: "assistant", status: "done", text: "记录 " + id, created_at: now });
+    if (path === messages) return Response.json({ items: [row(51)], has_more: true });
+    if (path === messages + "?before=51") return Response.json({ items: [row(40)], has_more: false });
+    if (path === messages + "?after=51") return Response.json({ items: [row(52)], has_more: false });
+    throw Error("Unexpected request");
+  });
+  await ui.click("查看更早消息");
+  assert.match(ui.host.textContent, /记录 40/);
+  await ui.click("返回最新消息");
+  assert.match(ui.host.textContent, /记录 51.*记录 52/s);
+  assert.equal(calls.length, 3);
+});

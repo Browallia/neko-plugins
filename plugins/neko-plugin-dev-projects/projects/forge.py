@@ -19,8 +19,11 @@ _threads = {}
 _ISSUE = re.compile(r"https?://[^\s<>()\[\]\"'`]+/(?:-/)?issues/\d+")
 
 
-def set_watches(pid, items, removed=None):
+def set_watches(pid, items, removed=None, info=None):
     data = redact_secret_fields([w for w in items[:50] if isinstance(w, dict)])
+    info = info or {}
+    projection = {"items": data, "total": max(len(data), int(info.get("total") or 0)),
+                  "automatic": info.get("automatic"), "interval": info.get("interval")}
     with host.database(True) as db:
         # An explicit unwatch also revokes input already accepted while paused.
         # A truncated projection alone is never evidence of cancellation.
@@ -40,13 +43,18 @@ def set_watches(pid, items, removed=None):
                            (text if kept else "已取消关注", store.encode(receipt),
                             "queued" if kept else "archived", row["id"]))
         db.execute(
-            "UPDATE projects SET watches=? WHERE id=?", (store.encode(data), pid)
+            "UPDATE projects SET watches=? WHERE id=?", (store.encode(projection), pid)
         )
+
+
+def projection(row):
+    data = json.loads(row["watches"])
+    return {"items": data, "total": len(data)} if isinstance(data, list) else data
 
 
 def watches(pid):
     with host.database() as db:
-        return json.loads(store.load(db, pid)["watches"])
+        return projection(store.load(db, pid))["items"]
 
 
 def auto_watch(pid, answer):
@@ -190,6 +198,9 @@ async def batch(data, send):
                    and isinstance(item.get("text"), str) for item in changes)
     ):
         return
+    if changes:
+        changes = [{"ref": redact_secrets(c["ref"])[:500], "text": redact_secrets(c["text"])[:300],
+                    "kind": str(c.get("kind") or "")[:32]} for c in changes]
     try:
         await send(pid, rid, "forge", text, forge=receipt, batch_id=batch_id, changes=changes)
     except HTTPException as exc:

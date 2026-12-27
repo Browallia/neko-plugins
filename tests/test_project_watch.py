@@ -148,3 +148,29 @@ async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
             assert continuations.listing()[0]["status"] == "cancelled"
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+async def test_room_history_and_progress_do_not_revise_project(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        plugin = await enable(host, DEV_PROJECTS)
+        module = importlib.import_module(plugin.__module__)
+        store = module.store
+        pid = store.create(module.models.Create(goal="MixCode"), "user")["id"]
+        for index in range(43):
+            store.enqueue(pid, str(index), "user", "补充要求")
+        page = module.api.messages(pid)
+        assert page["has_more"] and len(page["items"]) == 40
+        older = module.api.messages(pid, before=page["items"][0]["id"])
+        assert not older["has_more"] and len(older["items"]) == 4
+        assert not module.api.messages(pid, after=page["items"][-1]["id"])["items"]
+        assert module.api.room(pid)["queued"] == 44
+        await plugin.on_forge_watches_updated("", dict(
+            project_id=pid, watches=[dict(title="CI", last_ci_status="running")], total=80, automatic=False,
+        ))
+        room = module.api.room(pid)
+        assert room["revision"] == 1 and room["monitoring"]["total"] == 80
+        assert "monitoring" not in module.api.detail(pid)
+    finally:
+        await host.close()

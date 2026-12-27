@@ -174,6 +174,26 @@ def summary(project):
     return result
 
 
+def message_page(pid, before=None, after=0):
+    with database() as db:
+        load(db, pid)
+        rows = db.execute(
+            """SELECT id,role,text,status,created_at,forge FROM project_messages
+               WHERE project_id=? AND id>? AND id<? ORDER BY id DESC LIMIT 41""",
+            (pid, after, before if before is not None else 2**63 - 1),
+        ).fetchall()
+    items = []
+    for row in reversed(rows[:40]):
+        item = dict(row)
+        receipt = item.pop("forge")
+        if receipt and (changes := json.loads(receipt).get("changes")):
+            # Never expose routing instructions, retry keys or raw event payloads.
+            item["changes"] = [{k: c[k] for k in ("ref", "text", "kind") if k in c} for c in changes]
+            item["text"] = "Git 协作动态"
+        items.append(item)
+    return {"items": items, "has_more": len(rows) > 40}
+
+
 def messages(pid):
     with database() as db:
         load(db, pid)

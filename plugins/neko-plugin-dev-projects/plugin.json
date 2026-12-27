@@ -1,9 +1,9 @@
 {
   "schema_version": "2.0",
   "id": "neko-plugin-dev-projects",
-  "name": "研发项目与桌面伴侣",
-  "description": "说出目标，交给项目负责人推进。查看独立会话、任务、进展和验收依据，也能检查桌面端与 Copilot 连接。",
-  "version": "2.0.1",
+  "name": "研发项目",
+  "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
+  "version": "2.0.2",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -55,52 +55,61 @@
   "config_schema": {
     "type": "object",
     "properties": {
+      "codex_desktop_sync": {
+        "type": "boolean",
+        "title": "自动读取 ChatGPT 版本",
+        "default": true,
+        "x-tier": "advanced",
+        "description": "启用插件或保存设置时，读取这台 Mac 上安装的 ChatGPT 版本。关闭后仍可使用项目。",
+        "x-group": "桌面应用与连接检查"
+      },
       "app_path": {
         "type": "string",
-        "title": "ChatGPT.app 路径",
+        "title": "ChatGPT 应用位置",
         "default": "/Applications/ChatGPT.app",
         "x-tier": "advanced",
         "x-visible-when": {
           "codex_desktop_sync": [
             true
           ]
-        }
+        },
+        "description": "只有应用安装在其他位置时才需要修改。",
+        "x-group": "桌面应用与连接检查"
+      },
+      "copilot_bridge_enabled": {
+        "type": "boolean",
+        "title": "显示 Copilot 连接检查",
+        "default": false,
+        "x-tier": "advanced",
+        "description": "使用本机 Copilot 服务时再开启。点击「检查 Copilot 连接」后才会检测，不会切换 Neko 使用的模型。",
+        "x-group": "桌面应用与连接检查"
       },
       "copilot_base_url": {
         "type": "string",
-        "title": "Copilot 本机连接地址",
-        "description": "只能填写这台电脑的地址（例如 localhost）；不会自动跳转到别的地址。",
+        "title": "本机 Copilot 服务地址",
+        "description": "一般保留默认地址。只支持这台电脑上运行的服务。",
         "default": "http://127.0.0.1:22690",
         "x-tier": "advanced",
         "x-visible-when": {
           "copilot_bridge_enabled": [
             true
           ]
-        }
+        },
+        "x-group": "桌面应用与连接检查"
       },
       "copilot_model_catalog_json": {
         "type": "string",
-        "title": "模型目录文件",
+        "title": "Copilot 模型列表文件",
         "default": "",
         "x-tier": "advanced",
         "x-visible-when": {
           "copilot_bridge_enabled": [
             true
           ]
-        }
-      },
-      "codex_desktop_sync": {
-        "type": "boolean",
-        "title": "自动检测桌面端版本",
-        "default": true,
-        "x-tier": "primary"
-      },
-      "copilot_bridge_enabled": {
-        "type": "boolean",
-        "title": "启用 Copilot 连接检查",
-        "default": false,
-        "x-tier": "primary",
-        "description": "仅检查本机 Copilot 连接和模型列表，不会更改 Neko 使用的模型。"
+        },
+        "description": "留空时使用默认文件。只在文件位置有变化时填写完整路径。",
+        "x-group": "桌面应用与连接检查",
+        "x-placeholder": "~/.codex-copilot/models.json"
       }
     }
   },
@@ -122,7 +131,7 @@
       "actions": [
         {
           "id": "probe_desktop",
-          "label": "检测桌面端",
+          "label": "查看 ChatGPT 版本",
           "tier": "secondary",
           "x-visible-when": {
             "codex_desktop_sync": [

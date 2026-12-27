@@ -51,27 +51,27 @@
     },
     {
       "id": "neko-plugin-dev-projects",
-      "name": "研发项目与桌面伴侣",
-      "description": "说出目标，交给项目负责人推进。查看独立会话、任务、进展和验收依据，也能检查桌面端与 Copilot 连接。",
+      "name": "研发项目",
+      "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "2.0.1",
+      "latest_version": "2.0.2",
       "min_pa_version": "1.6.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-2.0.1.tar.gz",
-      "sha256": "44f7d8aaf22e6db14ee165ca8332d280949828b7c9339df8d3596c49008f6a3d"
+      "download_url": "dist/neko-plugin-dev-projects-2.0.2.tar.gz",
+      "sha256": "884b30e369ae7f84798ce55e1bbe5fc79784d8ccc75caaa2f5a13a4da7d7788c"
     },
     {
       "id": "neko-plugin-forge-collab",
-      "name": "Git 协作与外部跟进",
-      "description": "自动跟进 GitLab 和 GitHub 的 Issue、PR/MR 评论、评审与 CI 状态，有新动态时通知对应会话处理。",
+      "name": "Git 协作",
+      "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.3.1",
+      "latest_version": "0.3.2",
       "min_pa_version": "1.6.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-forge-collab-0.3.1.tar.gz",
-      "sha256": "a1a16ba340586fbcac7d2bbc91e0b10e0f736306a3dbbdca66db50ae1e076ac9"
+      "download_url": "dist/neko-plugin-forge-collab-0.3.2.tar.gz",
+      "sha256": "72f402e2675726607b32821bf1f870692f246c921ed0872f2a4dba44942a796d"
     },
     {
       "id": "neko-plugin-tunnel",

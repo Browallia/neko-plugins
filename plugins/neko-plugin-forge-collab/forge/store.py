@@ -612,14 +612,16 @@ class ForgeStore:
             )
             return cur.rowcount
 
-    def exhausted_events(self, *, max_attempts: int = 2) -> list[dict[str, Any]]:
-        """Only assigned target deliveries can be exhausted; unassigned inbox items are surfaced once."""
+    def exhausted_events(self, *, max_attempts: int = 2, redeliver_after_sec: int = 600) -> list[dict[str, Any]]:
+        """The last attempt still has the full acknowledgement window."""
+        cutoff = (datetime.now(UTC) - timedelta(seconds=max(0, redeliver_after_sec))).isoformat()
         with self.connect() as db:
             rows = db.execute(
                 """SELECT * FROM forge_events
-                   WHERE status!='done' AND target_id!='' AND attempts >= ?
+                   WHERE target_id!='' AND attempts >= ?
+                   AND (status='pending' OR (status='delivered' AND COALESCE(delivered_at,'') <= ?))
                    ORDER BY created_at ASC""",
-                (max_attempts,),
+                (max_attempts, cutoff),
             ).fetchall()
             return [{**dict(r), "payload": json.loads(r["payload_json"])} for r in rows]
 

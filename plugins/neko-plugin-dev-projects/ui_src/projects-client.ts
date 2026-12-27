@@ -2,7 +2,22 @@ import type { HostBridge, PluginRequest } from "./workbench-bridge";
 
 export const PROJECT_PLUGIN_ID = "neko-plugin-dev-projects";
 export type ProjectApi = HostBridge["api"]["fetch"];
+export type Watch = {
+  ref_key: string;
+  title: string;
+  last_state: string;
+  last_ci_status?: string;
+  last_unmergeable?: number;
+  intent?: string;
+  parent_ref_key?: string;
+  enabled?: boolean;
+  checked_at?: string;
+  check_failed?: boolean;
+};
 export type Project = {
+  active?: { message_id: number; started_at: string; title: string } | null;
+  queued?: number;
+  monitoring?: { automatic?: boolean; interval?: number; items: Watch[]; total: number };
   id: string;
   title: string;
   goal: string;
@@ -21,6 +36,7 @@ export type Project = {
   stale?: boolean;
 };
 export type ProjectMessage = {
+  changes?: { ref: string; kind?: string; text: string }[];
   id: number | string;
   role: "user" | "assistant" | "system";
   text: string;
@@ -84,8 +100,10 @@ export function createProjectsClient(api: ProjectApi) {
       if (!Number.isSafeInteger(expected_revision) || expected_revision < 1) throw Error("无法读取项目版本，请刷新。");
       return write<Project>(pathFor(id), { expected_revision, ...change }, "PATCH");
     },
-    messages: (id: string, signal: AbortSignal) =>
-      request<{ items: ProjectMessage[] }>(pathFor(id) + "/messages", { signal }),
+    messages(id: string, signal: AbortSignal, before?: number, after?: number) {
+      const query = before ? "?before=" + before : after ? "?after=" + after : "";
+      return request<{ items: ProjectMessage[]; has_more?: boolean }>(pathFor(id) + "/messages" + query, { signal });
+    },
     send: (id: string, text: string, request_id: string) =>
       write<unknown>(pathFor(id) + "/messages", { request_id, text }),
   };

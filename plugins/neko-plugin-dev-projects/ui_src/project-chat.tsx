@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, MessageCircle } from "lucide-react";
 import { Markdown } from "@neko/host-ui";
 import { readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
+import { GitChanges } from "./project-git";
 import { Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
 import type { HostBridge } from "./workbench-bridge";
 
@@ -20,20 +21,44 @@ const messageStates = new Map([
 ]);
 
 const ChatMessage = memo(function ChatMessage({ message }: { message: ProjectMessage }) {
-  const { role, status, text } = message;
+  const { role, status, text, changes } = message;
+  const git = !!changes?.length;
   return <article className="pr-message" data-role={role}>
     <div className="pr-meta">
-      {author[role]}<Timestamp value={message.created_at} />
-      <span className={status === "failed" ? "pr-warn" : undefined}>{messageStates.get(status)}</span>
+      {git ? "Git 协作动态" : author[role]}<Timestamp value={message.created_at} />
+      <span className={status === "failed" ? "pr-warn" : undefined}>{git && status === "done" ? "本轮处理结束" : messageStates.get(status)}</span>
     </div>
-    {role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
+    {git ? <GitChanges changes={changes} /> : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
   </article>;
 });
 
 export function ProjectChat({ client, project, bridge, version, refresh, selected }: ChatProps) {
   const { id, status } = project;
-  const { data: messages, error } = useSnapshot(version, async signal => (await client.messages(id, signal)).items,
-    rows => status === "running" || rows?.some(row => row.status === "running" || row.status === "queued") ? 3000 : 15000);
+  type Page = { items: ProjectMessage[]; has_more?: boolean };
+  const latest = useRef<Page | undefined>(undefined);
+  const [before, setBefore] = useState<number>();
+  const [navigation, setNavigation] = useState(0);
+  const pending = (row: ProjectMessage) => row.status === "running" || row.status === "queued";
+  const { data: page, error } = useSnapshot(version + navigation, async signal => {
+    const old = latest.current;
+    // Only settled pages are append-only. Re-read in-flight rows to reflect receipts and cancellations.
+    const after = !before && old?.has_more !== undefined && !old.items.some(pending)
+      ? Number(old.items.at(-1)?.id) : undefined;
+    const next = await client.messages(id, signal, before, after);
+    if (after && old && !next.has_more) {
+      const rows = [...old.items, ...next.items];
+      next.items = rows.slice(-40);
+      next.has_more = old.has_more || rows.length > 40;
+    }
+    if (!signal.aborted && !before) latest.current = next;
+    return next;
+  }, value => !before && (status === "running" || value?.items.some(pending)) ? 3000 : 15000);
+  const messages = page?.items;
+  function navigate(cursor?: number) {
+    follow.current = true;
+    setBefore(cursor);
+    setNavigation(n => n + 1);
+  }
   const [draft, setDraft] = useState("");
   const [saved, setSaved] = useState(true);
   const edits = useRef(0);
@@ -75,6 +100,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
     void send.submit(text, async requestId => {
       await client.send(id, text, requestId);
       if (!log.current) return;
+      if (before) navigate();
       follow.current = true;
       edit("");
       refresh();
@@ -88,6 +114,10 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
     }}>
+      {(page?.has_more || before) && <div className="pr-history">
+        {page?.has_more && <button onClick={() => navigate(Number(messages?.[0]?.id))}>查看更早消息</button>}
+        {before && <button onClick={() => navigate()}>返回最新消息</button>}
+      </div>}
       {!messages && !error && <p role="status">正在读取会话…</p>}
       {messages?.length === 0 && <p className="pr-empty">{locked ? "暂无消息" : "可以在这里给项目负责人补充要求。"}</p>}
       {messages?.map(message => <ChatMessage key={message.id} message={message} />)}

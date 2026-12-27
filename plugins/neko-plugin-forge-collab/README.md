@@ -1,6 +1,6 @@
-# Git 协作与外部跟进（`neko-plugin-forge-collab`）
+# Git 协作（`neko-plugin-forge-collab`）
 
-将 **GitLab / GitHub** 的 Issue、PR/MR、评论评审与 CI 状态接入 Neko，有新动态时自动汇总并通知对应的本地会话处理。
+将 **GitLab / GitHub** 的 Issue、PR/MR、评论评审与 CI 状态接入 Neko，连接账号后可手动检查。开启「后台检查新动态」后，插件会按设定间隔检查并汇总动态，通知对应会话。
 
 使用含 `continuation:signal` 的 Neko 构建。普通会话可直接关注下一次动态或合入，默认只提醒。明确要求后续动作时只接续一次。长期跟进可交给项目负责人。同一个对象只能由一个会话负责。
 

@@ -82,7 +82,7 @@ class Companion(PluginBase):
             await self.probe_desktop()
         else:
             self.version = None
-        self.bridge = "待检测" if new.get("copilot_bridge_enabled") else "未开启诊断"
+        self.bridge = "待检测" if new.get("copilot_bridge_enabled") else "未开启连接检查"
 
     async def on_unload(self):
         if self.initialized:
@@ -93,13 +93,13 @@ class Companion(PluginBase):
         app = self.ctx.config.get("app_path") or "/Applications/ChatGPT.app"
         self.version = await asyncio.to_thread(desktop_version, app)
         if not self.version:
-            return ActionResult(False, error="未检测到 ChatGPT.app 版本")
+            return ActionResult(False, error="无法读取版本，请检查 ChatGPT 应用位置。")
         return ActionResult(True, f"ChatGPT {self.version}")
 
     async def sync_copilot_bridge(self):
         cfg = self.ctx.config
         if not cfg["copilot_bridge_enabled"]:
-            self.bridge = "未开启诊断"
+            self.bridge = "未开启连接检查"
             return ActionResult(False, error=self.bridge)
         try:
             provider = self.ctx.runtime.validate_codex_provider(
@@ -117,7 +117,7 @@ class Companion(PluginBase):
                 self.ctx.runtime.codex_provider_models, provider
             )
             if not models:
-                self.bridge = "模型目录不可用或没有可见模型"
+                self.bridge = "没有读到可用模型，请检查模型列表文件的位置和内容。"
                 return ActionResult(False, error=self.bridge)
             response = await self.ctx.http.get(
                 provider["base_url"] + "/health",
@@ -131,19 +131,21 @@ class Companion(PluginBase):
                 or health.get("bridge") != "codex-copilot"
                 or health.get("status") != "ok"
             ):
-                self.bridge = "桥身份不匹配或未登录"
+                self.bridge = "未能连接到可用的 Copilot 服务。请检查服务地址，启动本机服务并登录 Copilot。"
                 return ActionResult(False, error=self.bridge)
         except (ValueError, OSError, PluginHttpError):
-            self.bridge = "请检查桥地址、服务和模型目录"
+            self.bridge = "检查未完成。请确认本机 Copilot 服务已启动，地址和模型列表文件填写正确。"
             return ActionResult(False, error=self.bridge)
-        self.bridge = f"已连接，{len(models)} 个可见模型"
-        self.bridge += "（仅诊断；模型路由由宿主管理）"
+        self.bridge = f"已连接。模型列表中有 {len(models)} 个模型。本次检查没有更改 Neko 使用的模型。"
         return ActionResult(True, self.bridge)
 
     def get_status_panel(self):
-        return {
-            "summary": f"ChatGPT {self.version or '未检测到'} · Copilot {self.bridge}"
-        }
+        lines = ["在主会话说出目标，或前往「项目」创建项目。无需配置桌面应用或 Copilot。"]
+        if self.ctx.config.get("codex_desktop_sync"):
+            lines.append(f"ChatGPT {self.version}" if self.version else "未读到 ChatGPT 版本，请检查应用位置。")
+        if self.ctx.config.get("copilot_bridge_enabled"):
+            lines.append(f"Copilot {self.bridge}")
+        return {"summary": " ".join(lines)}
 
     async def invoke_tool(self, name, args):
         try:
@@ -191,7 +193,8 @@ class Companion(PluginBase):
     async def on_forge_watches_updated(self, event, data):
         pid = str(data.get("project_id") or "").strip().removeprefix("project:")
         if pid and isinstance(data.get("watches"), list):
-            await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"))
+            await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"), data)
+            self.ctx.publish_event("project_watches", {"project_id": pid})
 
     async def on_forge_batch(self, event, data):
         await forge.batch(data, runtime.send)

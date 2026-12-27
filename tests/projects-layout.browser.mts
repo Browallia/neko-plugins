@@ -50,7 +50,9 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     id: "alpha", title: "核对发布说明", goal: "核对发布说明中的所有链接", revision: 1, status: "waiting",
     summary: "已检查文档", blocker: "需要确认上线时间", next_step: "发布前复核", updated_at: "2026-09-01T10:00:00Z",
     tasks: [{ id: 5, title: "记录结果", status: "done" }], document: "## 范围\n" + "a".repeat(500),
-    tracks: [{ title: "网站", note: "核对链接", task_ids: [5], refs: ["https://example.org/" + "x".repeat(300)] }],
+    monitoring: { automatic: false, total: 1, items: [{ ref_key: "gitlab:gitlab.example.com:mix/backend:mr:485",
+      title: "切换依赖", last_state: "opened", last_ci_status: "failed", checked_at: "2026-09-01T09:00:00Z" }] },
+    tracks: [{ title: "网站", note: "核对链接", task_ids: [5], refs: ["backend!485", "https://example.org/" + "x".repeat(300)] }],
     criteria: [{ text: "核对结果", evidence: "#5 链接有效", verified: true }],
   };
   const prefix = `/api/plugins/${PROJECT_PLUGIN_ID}/`;
@@ -66,6 +68,8 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project] } });
     if (url.pathname === prefix + "api/projects/alpha") return route.fulfill({ json: project });
     if (url.pathname === prefix + "api/projects/alpha/messages") return route.fulfill({ json: { items: [
+      { id: 2, role: "system", text: "internal", created_at: project.updated_at, status: "done",
+        changes: [{ ref: "gitlab:gitlab.example.com:mix/backend:mr:485", kind: "mr_attention", text: "请检查失败的测试" }] },
       { id: 1, role: "assistant", text: "请提供发布时间。", created_at: project.updated_at, status: "done" },
     ] } });
     return route.abort();
@@ -75,6 +79,8 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js"))!.text });
   await page.getByText(project.title, { exact: true }).click();
   await page.getByText("请提供发布时间。").waitFor();
+  await page.getByText("CI 失败").waitFor();
+  await page.getByText("请检查失败的测试").waitFor();
   const overflow = () => page.evaluate(() => [...document.querySelectorAll(
     ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
   )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));

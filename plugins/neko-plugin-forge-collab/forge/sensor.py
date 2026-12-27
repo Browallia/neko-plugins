@@ -206,6 +206,9 @@ class ForgeSensor:
         on_exhausted: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
     ):
         self.store = store
+        # Fetch timestamps belong to observations, not document or binding changes.
+        self.checked_at: dict[str, str] = {}
+        self.failed_refs: set[str] = set()
         self.sources = sources if sources is not None else {}
         if source:
             self.sources[(source.forge, source.host)] = source
@@ -312,6 +315,9 @@ class ForgeSensor:
             intent=intent or "",
             **_cursors(notes, ref, {}),
         )
+        if snap:
+            self.checked_at[ref.key] = datetime.now(UTC).isoformat()
+            self.failed_refs.discard(ref.key)
         if snap and ref.kind == "issue" and intent == "delegate":
             for mr in await self._children(source, snap, row, me):
                 mr_notes = await self._baseline(source, mr.ref)
@@ -350,6 +356,12 @@ class ForgeSensor:
 
     async def poll_once(self) -> dict[str, Any]:
         async with self._poll_lock:
+            # Forget errors for removed or disabled watches.
+            if self.failed_refs or self.checked_at:
+                rows = await asyncio.to_thread(self.store.list_watches)
+                keys = {w["ref_key"] for w in rows if (w["forge"], w["host"]) in self.sources}
+                self.failed_refs.intersection_update(keys)
+                self.checked_at = {k: v for k, v in self.checked_at.items() if k in keys}
             sources = dict(self.sources)
             results = await asyncio.gather(
                 *(self._poll_source(src) for src in sources.values()), return_exceptions=True
@@ -373,7 +385,8 @@ class ForgeSensor:
                 delivered = await self._dispatch_pending()
                 if self.on_exhausted:
                     exhausted = await asyncio.to_thread(
-                        self.store.exhausted_events, max_attempts=self.max_delivery_attempts
+                        self.store.exhausted_events, max_attempts=self.max_delivery_attempts,
+                        redeliver_after_sec=self.redeliver_after_sec,
                     )
                     if exhausted:
                         await self.on_exhausted(exhausted)
@@ -585,6 +598,17 @@ class ForgeSensor:
             and not watch["target_id"].startswith(("personal:", "notify:"))
         ):
             return []
+        key = watch["ref_key"]
+        try:
+            events = await self._check_item(source, watch, me, force_refresh)
+        except Exception:
+            self.failed_refs.add(key)
+            raise
+        self.checked_at[key] = datetime.now(UTC).isoformat()
+        self.failed_refs.discard(key)
+        return events
+
+    async def _check_item(self, source, watch, me, force_refresh):
         ref = WorkRef.parse(watch["ref_key"])
         snap = await source.fetch_item(ref)
         intent = watch["intent"] or _infer(snap, me)

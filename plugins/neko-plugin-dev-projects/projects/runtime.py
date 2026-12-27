@@ -169,6 +169,7 @@ def context(row, msg, history):
 class Worker:
     def __init__(self, pid):
         self.pid = pid
+        self.active = None
         self.wake = asyncio.Event()
         self.cancel = asyncio.Event()
         # A tool call or Forge hook must not lend its own identity to the next turn.
@@ -201,12 +202,14 @@ class Worker:
 
         async def progress(title):
             if isinstance(title, str) and not self.cancel.is_set():
+                if not self.active or self.active["message_id"] != msg["id"]:
+                    return
+                self.active = dict(self.active, title=redact_secrets(title)[:160])
                 host.ctx.publish_event(
                     "project_progress",
                     {
                         "project_id": self.pid,
-                        "message_id": msg["id"],
-                        "title": redact_secrets(title)[:160],
+                        **self.active,
                     },
                     droppable=True,
                 )
@@ -245,6 +248,7 @@ class Worker:
                         continue
                     return
                 row, msg, history = claimed
+                self.active = {"message_id": msg["id"], "started_at": store.now(), "title": ""}
                 try:
                     if self.cancel.is_set():
                         raise asyncio.CancelledError
@@ -261,12 +265,18 @@ class Worker:
                 if self.cancel.is_set():
                     status, answer = "failed", "本轮已中止，继续前请核对任务进展。"
                 answer = redact_secrets(answer)
+                self.active = None
                 if await asyncio.to_thread(store.finish, msg, status, answer):
                     if msg["forge"] and status == "done":
                         forge.auto_watch(self.pid, answer)
                     await asyncio.to_thread(changed, self.pid)
         finally:
             _workers.pop(self.pid, None)
+
+
+def activity(pid):
+    worker = _workers.get(pid)
+    return worker.active if worker else None
 
 
 def start(pid):

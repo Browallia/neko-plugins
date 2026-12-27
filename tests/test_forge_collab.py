@@ -283,6 +283,12 @@ async def test_retry_clears_delivered_at_so_cooldown_does_not_block(tmp_path: Pa
     store.mark_retryable(keys)
     await sensor.poll_once()
     assert len(deliveries) == 2
+    assert store.exhausted_events() == []  # the second attempt is awaiting a receipt
+    assert {e["event_key"] for e in store.exhausted_events(redeliver_after_sec=0)} == set(keys)
+    store.mark_retryable(keys)
+    assert {e["event_key"] for e in store.exhausted_events()} == set(keys)
+    await sensor.poll_once()
+    assert len(deliveries) == 2
 
 
 @pytest.mark.anyio
@@ -1272,17 +1278,37 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         async with asyncio.timeout(4):
             while not projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
+        monitoring = projects.api.room(pid)["monitoring"]
+        assert monitoring["total"] == 1 and monitoring["automatic"] is False
+        initial_check = monitoring["items"][0]["checked_at"]
+        assert initial_check and monitoring["items"][0]["last_ci_status"] == "running"
+        source.fail_items.add(ref.key)
+        assert not (await git.sync_now()).ok
+        async with asyncio.timeout(4):
+            while not projects.api.room(pid)["monitoring"]["items"][0]["check_failed"]:
+                await asyncio.sleep(.02)
+        assert projects.api.room(pid)["monitoring"]["items"][0]["checked_at"] == initial_check
+        assert not prompts
+        source.fail_items.clear()
         for n in (1, 2, 3):
             if n == 3:
                 source.items[ref.key] = replace(source.items[ref.key], state="merged")
             else:
                 source.items[ref.key] = replace(source.items[ref.key], pipeline_status="failed", pipeline_id=str(n))
-            assert (await git.sensor.poll_once())["new_events"] == 1
+            assert (await git.sync_now()).data["new_events"] == 1
             async with asyncio.timeout(4):
                 while len(prompts) < n or git.store.counts()["pending"] or projects.store.read(pid)["status"] != "idle":
                     await asyncio.sleep(.02)
             assert (await git.sensor.poll_once())["new_events"] == 0
             assert len(prompts) == n and "Git 更新" in prompts[-1]
+            cards = [m for m in projects.api.messages(pid)["items"] if m.get("changes")]
+            assert len(cards) == n and "event_keys" not in cards[-1]
+            assert cards[-1]["changes"][0]["ref"] == ref.key
+        async with asyncio.timeout(4):
+            while projects.api.room(pid)["monitoring"]["items"][0]["last_state"] != "merged":
+                await asyncio.sleep(.02)
+        current = projects.api.room(pid)["monitoring"]["items"][0]
+        assert not current["check_failed"] and current["checked_at"] > initial_check
         with storage.database() as db:
             assert not db.execute("SELECT 1 FROM continuation_plans").fetchone()
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
@@ -1376,5 +1402,40 @@ async def test_activity_notification_does_not_start_chat_and_remove_stops_pollin
         assert (await git.invoke_tool("follow_git", args))["ok"]
         assert (await git.invoke_tool("follow_git", dict(action="remove", url=ref.web_url)))["removed"]
         assert not git.store.find_watch(ref.key)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_monitoring_and_manual_check_are_separate(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        manifest = host.get(FORGE).manifest
+        assert manifest["name"] == "Git 协作"
+        fields = manifest["config_schema"]["properties"]
+        assert all("加密" not in f["description"] and "本机" in f["description"]
+                   for f in fields.values() if f.get("x-secret"))
+        assert "包括第一次发送" in fields["max_delivery_attempts"]["description"]
+        assert fields["poll_interval_sec"]["maximum"] == 3600
+        assert not fields["poll_enabled"]["default"]
+        assert "后台检查" in fields["github_enabled"]["description"]
+        assert "请先连接" in (await git.sync_now()).error
+        assert "请先连接" in (await git.test_connection()).error
+        source = FakeSource()
+        git.sensor.source = source
+        ref = WorkRef(source.forge, source.host, "mix/backend", "mr", 485)
+        source.items[ref.key] = ItemSnapshot(ref, "换包", "opened", "1")
+        result = await git._follow("add", ref.web_url)
+        assert not result["automatic"] and "手动检查" in result["notice"]
+        assert "后台检查已关闭" in git.get_status_panel()["summary"]
+        assert (await git.sync_now()).ok
+        assert git._poll_delay() == 180
+        for interval in (30, 900, 1800, 3600):
+            monkeypatch.setattr(git, "ctx", replace(git.ctx, config={"poll_interval_sec": interval, "poll_enabled": True}))
+            assert git._poll_delay() == interval
+            assert git._poll_delay(3) == min(3600, interval * 8)
+            assert git._monitoring() == {"automatic": True, "interval": interval}
+            assert str(interval) in git.get_status_panel()["summary"]
     finally:
         await host.close()

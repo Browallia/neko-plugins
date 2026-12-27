@@ -3,6 +3,7 @@ import { Circle, CircleCheck, FileText, GitBranch, ListChecks, Pencil, Target, W
 import { Markdown } from "@neko/host-ui";
 import type { Project, ProjectChange } from "./projects-client";
 import { progress, taskLabels, Timestamp } from "./project-shared";
+import { Tracks } from "./project-git";
 import type { HostBridge } from "./workbench-bridge";
 
 type WorkProps = {
@@ -24,16 +25,9 @@ export function ProjectWork({ project, bridge, busy, update }: WorkProps) {
       {project.summary && <p><strong>进展</strong>{project.summary}</p>}
       {project.next_step && <p><strong>下一步</strong>{project.next_step}</p>}
     </div>
-    {!!project.tracks.length && <section className="pr-section">
+    {(!!project.tracks.length || !!project.monitoring?.items.length) && <section className="pr-section">
       <h3><GitBranch aria-hidden />工作主线</h3>
-      <ol className="pr-tracks">
-        {project.tracks.map((track, index) => <li key={index}>
-          <strong>{track.title}</strong>
-          {track.note && <p>{track.note}</p>}
-          {!!track.task_ids.length && <small>关联任务 {track.task_ids.map(id => `#${id}`).join("、")}</small>}
-          {track.refs.map((ref, i) => <div key={i} className="pr-ref"><Markdown text={ref} /></div>)}
-        </li>)}
-      </ol>
+      <Tracks project={project} />
     </section>}
     <section className="pr-section">
       <h3><Workflow aria-hidden />任务 {!project.stale && <small>{project.tasks.length}</small>}</h3>

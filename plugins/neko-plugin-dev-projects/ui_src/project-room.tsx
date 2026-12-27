@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Archive, ArrowLeft, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
-import { ProjectRequestError, type Project, type ProjectChange, type ProjectsClient } from "./projects-client";
+import { PROJECT_PLUGIN_ID, ProjectRequestError, type Project, type ProjectChange, type ProjectsClient } from "./projects-client";
 import { errorText, Notice, progress, Status, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
 import { ProjectChat } from "./project-chat";
 import { ProjectWork } from "./project-work";
@@ -27,6 +27,55 @@ function projectContext(p: Project) {
     contextLine(p.summary || p.goal, 100),
     p.next_step && "下一步：" + contextLine(p.next_step, 70),
   ].filter(Boolean).join(" · ");
+}
+
+function Activity({ project, subscribe }: { project: Project; subscribe: ProjectEvents }) {
+  const active = project.active;
+  const [step, setStep] = useState<{ id: number; title: string }>();
+  const [offline, setOffline] = useState(false);
+  useEffect(() => subscribe(event => {
+    if (event.type === "offline" || event.type === "server_restarting" || event.type === "sync") {
+      setOffline(event.type !== "sync");
+      setStep(undefined);
+      return;
+    }
+    if (event.type !== "plugin_event" || event.plugin_id !== PROJECT_PLUGIN_ID || event.event !== "project_progress") return;
+    const { project_id, message_id, title } = event.payload;
+    if (project_id === project.id && active && message_id === active.message_id && typeof title === "string")
+      setStep({ id: active.message_id, title: title.slice(0, 160) });
+  }), [subscribe, project.id, active?.message_id]);
+  if (project.status === "archived") return null;
+  if (offline) return <div className="pr-activity pr-warn" role="status">连接已中断，进展可能已过时。</div>;
+  const tasks = project.tasks as { status: string; delivery_status?: string }[];
+  const count = (...states: string[]) => tasks.filter(t => states.includes(t.status) ||
+    states.includes(t.delivery_status || "")).length;
+  const running = count("running");
+  const approval = count("waiting_approval");
+  const authorization = count("waiting_auth");
+  const budget = count("paused_budget");
+  const queued = count("queued");
+  const paused = project.status === "paused";
+  const live = active && !paused && project.status === "running";
+  const title = live && (step?.id === active.message_id ? step.title : active.title);
+  const parts = [
+    paused && "负责人已暂停",
+    project.status === "failed" && "本轮处理失败，请查看项目会话",
+    live && "负责人正在处理",
+    !!project.queued && project.queued + " 条消息排队中",
+    running && running + " 个任务执行中",
+    queued && queued + " 个任务排队中",
+    approval && approval + " 个任务等待确认",
+    authorization && authorization + " 个任务等待授权",
+    budget && budget + " 个任务因预算不足暂停",
+    project.stale && "任务状态暂不可用",
+    project.blocker && "有事项需要你确认",
+  ].filter(Boolean);
+  if (!parts.length && project.status === "idle") parts.push("当前没有执行中的任务");
+  if (!parts.length) return null;
+  return <div className="pr-activity" role="status">
+    <strong>{parts.join(" · ")}</strong>
+    {title && <span title={title}>{title}</span>}
+  </div>;
 }
 
 export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
@@ -108,6 +157,7 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         <button onClick={() => setConfirmArchive(undefined)}>取消</button>
         <button className="pr-warn" disabled={busy || !!readError} onClick={() => update({ action: "archive" })}>确认归档</button>
       </div>}
+      {project && !readError && <Activity project={project} subscribe={subscribeEvents} />}
       {readError && <Notice text={project ? `进展可能已过时。${readError}` : readError} retry={refresh} />}
       {error && <Notice text={error} />}
       {!project && !readError && <p role="status">正在读取项目…</p>}

@@ -180,7 +180,7 @@ def gateway(home):
 def test_lifecycle(home, gateway, monkeypatch):
     monkeypatch.setattr(config, "AGY_BIN", "")
     monkeypatch.setattr(config, "CLAUDE_BIN", "")
-    assert load_manifest(PACKAGE)["name"] == "研发项目与桌面伴侣"
+    assert load_manifest(PACKAGE)["name"] == "研发项目"
     app = home / "ChatGPT.app"
     (app / "Contents").mkdir(parents=True)
     (app / "Contents/Info.plist").write_bytes(
@@ -207,6 +207,8 @@ def test_lifecycle(home, gateway, monkeypatch):
             assert "1.23" in panel["summary"] and "待检测" in panel["summary"]
             for action in ("probe_desktop", "sync_copilot_bridge"):
                 assert (await host.action(ID, action))["ok"]
+            summary = host.get(ID).instance.get_status_panel()["summary"]
+            assert "本次检查没有更改 Neko 使用的模型" in summary and "宿主" not in summary
             assert not codex_catalog.provider_for(MODEL)
             registry = home / "runtime/codex_provider.json"
             assert not registry.exists()
@@ -281,7 +283,8 @@ def test_bridge_rejects_non_loopback_before_network(home, monkeypatch, url):
 
     plugin.ctx.http = SimpleNamespace(get=forbidden)
     plugin.ctx.runtime = RuntimeExecutionPort()
-    assert not asyncio.run(plugin.sync_copilot_bridge()).ok
+    result = asyncio.run(plugin.sync_copilot_bridge())
+    assert not result.ok and "本机 Copilot 服务" in result.error and "地址" in result.error
     assert not (home / "runtime/codex_provider.json").exists()
 
 

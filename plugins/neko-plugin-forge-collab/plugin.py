@@ -130,8 +130,25 @@ class ForgeCollabPlugin(PluginBase):
             self.store.set_meta(self._card_meta_key(item_key), "[]")
         return keys
 
+    def _poll_delay(self, errors=0):
+        seconds = max(30, int(self.ctx.config.get("poll_interval_sec") or 180))
+        return min(3600, seconds * (2 ** min(errors, 3)))
+
+    def _monitoring(self):
+        if self.ctx.config.get("poll_enabled"):
+            return {"automatic": True, "interval": self._poll_delay()}
+        return {"automatic": False, "notice": "后台检查已关闭。请手动检查动态，或在 Git 协作设置中开启后台检查。"}
+
+    def _platform_problem(self):
+        enabled = {"github": "GitHub", "gitlab": "GitLab"}
+        missing = [label for k, label in enabled.items() if self.ctx.config.get(k + "_enabled")
+                   and not any(kind == k for kind, _ in self.sensor.sources)]
+        if missing:
+            return "、".join(missing) + " 配置无效，请检查地址和访问令牌。"
+        return "" if self.sensor.sources else "请先连接 GitHub 或 GitLab。"
+
     async def _publish_watch_summaries(self, target_ids: set[str] | None = None, *, removed=None) -> None:
-        if self.store is None:
+        if self.store is None or self.sensor is None:
             return
         rows = await asyncio.to_thread(self.store.list_watches)
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -152,7 +169,11 @@ class ForgeCollabPlugin(PluginBase):
                     "repo": w["repo"],
                     "kind": w["kind"],
                     "iid": w["iid"],
-                    "title": w.get("title") or "",
+                    "title": (w.get("title") or "")[:120],
+                    "enabled": (w["forge"], w["host"]) in self.sensor.sources,
+                    "checked_at": self.sensor.checked_at.get(w["ref_key"]),
+                    "check_failed": w["ref_key"] in self.sensor.failed_refs,
+                    "intent": w.get("intent") or "",
                     "last_state": w.get("last_state") or "",
                     "last_ci_status": w.get("last_ci_status") or "",
                     "last_unmergeable": int(w.get("last_unmergeable") or 0),
@@ -166,8 +187,16 @@ class ForgeCollabPlugin(PluginBase):
                 if pid and ":" not in pid:
                     grouped.setdefault(pid, [])
         for pid, items in grouped.items():
-            bounded = items[:50]
-            digest = json.dumps(bounded, ensure_ascii=False, sort_keys=True)
+            # Leave room for explicit removals in the host's 64 KiB event envelope.
+            bounded = []
+            remaining = 60 * 1024 - len(json.dumps(removed, ensure_ascii=False).encode())
+            for item in items[:50]:
+                remaining -= len(json.dumps(item, ensure_ascii=False).encode()) + 1
+                if remaining < 0:
+                    break
+                bounded.append(item)
+            snapshot = {"project_id": pid, "watches": bounded, "total": len(items), **self._monitoring()}
+            digest = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
             if not removed and self._last_watch_digests.get(pid) == digest:
                 continue
             try:
@@ -176,7 +205,7 @@ class ForgeCollabPlugin(PluginBase):
                 sent = contextvars.Context().run(
                     self.ctx.emit_domain_event,
                     "forge_collab.watches_updated",
-                    {"project_id": pid, "watches": bounded, **({"removed": removed} if removed else {})},
+                    {**snapshot, **({"removed": removed} if removed else {})},
                 )
                 if sent:
                     self._last_watch_digests[pid] = digest
@@ -221,7 +250,7 @@ class ForgeCollabPlugin(PluginBase):
                     http=self.ctx.http,
                 )
             except ValueError as exc:
-                logger.warning("旁路配置无效，已跳过：%s", safe_text(str(exc)))
+                logger.warning("任务看板配置无效，已跳过：%s", safe_text(str(exc)))
         return ForgeSensor(
             self.store,
             sources=self.sources,
@@ -323,7 +352,7 @@ class ForgeCollabPlugin(PluginBase):
             # Keep summaries aligned with keys so a receiver can discard a
             # partial replay without feeding old actions to the project again.
             payload["changes"] = [
-                {"ref": e["ref_key"], "text": safe_text(e["summary"])[:300]}
+                {"ref": e["ref_key"], "kind": e["kind"], "text": safe_text(e["summary"])[:300]}
                 for e in events
             ]
         routed = self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
@@ -508,15 +537,14 @@ class ForgeCollabPlugin(PluginBase):
     async def _poll_loop(self) -> None:
         assert self._stop_event is not None
         while not self._stop_event.is_set():
-            base_interval = max(30, int(self.ctx.config.get("poll_interval_sec") or 180))
             if self.sensor is not None:
                 res = await self.sensor.poll_once()
                 if res.get("new_events"):
                     self._invalidate_digest()
                 await self._publish_watch_summaries()
-                backoff = min(600, base_interval * (2 ** min(self.sensor.consecutive_errors, 3)))
+                backoff = self._poll_delay(self.sensor.consecutive_errors)
             else:
-                backoff = base_interval
+                backoff = self._poll_delay()
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
             except TimeoutError:
@@ -536,6 +564,7 @@ class ForgeCollabPlugin(PluginBase):
         await self._close_sensor()
         if self.store is not None:
             self.sensor = self._build_sensor()
+            await self._publish_watch_summaries()
             self._restart_poller()
 
     async def on_unload(self) -> None:
@@ -604,7 +633,7 @@ class ForgeCollabPlugin(PluginBase):
         if bound:
             self._invalidate_digest()
             await self._publish_watch_summaries({target_id})
-        return {"ok": True, "bound": bound}
+        return {"ok": True, "bound": bound, **self._monitoring()}
 
     async def _follow(self, action, url="", continue_with=None, when="merged"):
         if action != "add" and continue_with is not None:
@@ -613,7 +642,7 @@ class ForgeCollabPlugin(PluginBase):
             items = [{"url": WorkRef.parse(w["ref_key"]).web_url, "waiting": w["target_id"].startswith("personal:"),
                       "when": "merged" if w["intent"] == "dependency" else "activity"}
                      for w in self.store.list_watches() if w["target_id"].startswith(("personal:", "notify:"))]
-            return {"ok": True, "items": items[:30], "total": len(items)}
+            return {"ok": True, "items": items[:30], "total": len(items), **self._monitoring()}
         ref = self._parse_ref(url)
         if ref.kind != "mr":
             raise ValueError("请指定合并请求链接")
@@ -632,7 +661,7 @@ class ForgeCollabPlugin(PluginBase):
         if row["last_state"] == "merged":
             self.store.remove_watch(ref.key, target_id=target)
             raise ValueError("该合并请求已合入，无需等待")
-        return {"ok": True, "url": ref.web_url, "waiting": bool(continue_with)}
+        return {"ok": True, "url": ref.web_url, "waiting": bool(continue_with), **self._monitoring()}
 
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         assert self.store is not None and self.sensor is not None
@@ -675,34 +704,40 @@ class ForgeCollabPlugin(PluginBase):
 
     async def sync_now(self) -> ActionResult:
         if self.sensor is None:
-            return ActionResult(False, error="同步服务未初始化")
+            return ActionResult(False, error="插件正在启动，请稍后重试")
+        problem = self._platform_problem()
+        if not self.sensor.sources:
+            return ActionResult(False, error=problem)
         res = await self.sensor.poll_once()
-        if not res["ok"]:
-            return ActionResult(False, error=safe_text(str(res.get("error", "同步失败"))))
         if res.get("new_events"):
             self._invalidate_digest()
         await self._publish_watch_summaries()
+        failed = len(self.sensor.failed_refs)
+        if problem or not res["ok"] or failed:
+            reason = f"有 {failed} 个关注项检查失败。" if failed else "部分动态检查失败。"
+            return ActionResult(False, error=problem or reason + "请检查网络、账号权限和仓库地址。")
         return ActionResult(
             True,
-            f"同步完成：新增 {res['new_events']} 条动态，已通知 {len(res['delivered_targets'])} 个会话",
+            f"检查完成，发现 {res['new_events']} 条新动态。",
             data=res,
         )
 
     async def test_connection(self) -> ActionResult:
         if self.sensor is None:
-            return ActionResult(False, error="同步服务未初始化")
+            return ActionResult(False, error="插件正在启动，请稍后重试")
         sources = list(self.sensor.sources.values())
+        problem = self._platform_problem()
         if not sources:
-            return ActionResult(False, error="请启用 GitLab 或 GitHub")
+            return ActionResult(False, error=problem)
         results = await asyncio.gather(
             *(src.probe_identity() for src in sources), return_exceptions=True
         )
-        lines = []
-        failed = False
+        lines = [problem] if problem else []
+        failed = bool(problem)
         for src, user in zip(sources, results, strict=True):
             if not isinstance(user, str) or not user:
                 failed = True
-                lines.append(f"{src.host} 连接失败，请检查只读令牌")
+                lines.append(f"{src.host} 未能确认账号，请检查地址、网络和访问令牌")
             else:
                 lines.append(f"已连接 {src.host}（@{user}）")
         message = safe_text("；".join(lines))
@@ -710,13 +745,23 @@ class ForgeCollabPlugin(PluginBase):
 
     def get_status_panel(self) -> dict[str, Any]:
         counts = self.store.counts() if self.store else {"watches": 0, "pending": 0, "unassigned": 0}
-        err = f" · 最近异常：{self.sensor.last_error}" if self.sensor and self.sensor.last_error else ""
-        return {
-            "summary": (
-                f"跟进中 {counts['watches']} 个 Issue/PR · 待处理 {counts['pending']} 条"
-                f"（未关联会话 {counts['unassigned']} 条）{safe_text(err)}"
-            )
-        }
+        if not self.sensor:
+            return {"summary": "插件正在启动，请稍后重试。"}
+        names = {"gitlab": "GitLab", "github": "GitHub"}
+        platforms = "、".join(names.get(kind, kind) for kind, _ in self.sensor.sources)
+        parts = ["已配置 " + platforms] if platforms else []
+        if problem := self._platform_problem():
+            parts.append(problem)
+        if platforms:
+            parts.append(f"后台每 {self._poll_delay()} 秒检查一次" if self.ctx.config.get("poll_enabled")
+                         else "后台检查已关闭")
+        if counts["watches"]:
+            parts.append(f"正在关注 {counts['watches']} 个议题或合并请求")
+        if counts["pending"]:
+            parts.append(f"{counts['pending']} 条动态尚未确认收到（其中 {counts['unassigned']} 条未关联会话）")
+        if self.sensor.last_error or self.sensor.failed_refs:
+            parts.append("上次检查未全部成功，请检查网络和账号权限。")
+        return {"summary": " · ".join(parts)}
 
     async def collect_digest(self, request: DigestRequest) -> DigestItem | None:
         if request.scope not in ("daily", "weekly"):
@@ -728,7 +773,7 @@ class ForgeCollabPlugin(PluginBase):
         )
         return DigestItem(
             section_id="forge_collab",
-            title="外部协作跟进",
+            title="Git 协作",
             status="ok" if counts["watches"] else "empty",
-            summary=(f"跟进中 {counts['watches']} 个 Issue/PR，待处理 {counts['pending']} 条动态"),
+            summary=(f"跟进中 {counts['watches']} 个议题或合并请求，待处理 {counts['pending']} 条动态"),
         )

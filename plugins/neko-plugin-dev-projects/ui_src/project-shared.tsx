@@ -10,7 +10,7 @@ export function useRefresh(subscribe: ProjectEvents, id?: string) {
   useEffect(() => {
     const unsubscribe = subscribe(event => {
       if (event.type === "sync" || (event.type === "plugin_event" && event.plugin_id === PROJECT_PLUGIN_ID &&
-        !event.droppable && (!id || event.payload.project_id === id))) refresh();
+        !event.droppable && (id ? event.payload.project_id === id : event.event !== "project_watches"))) refresh();
     });
     const resume = () => { if (!document.hidden) refresh(); };
     document.addEventListener("visibilitychange", resume);

@@ -70,9 +70,20 @@ def desktop_turn(body: desktop.NewTurn):
     )
 
 
-@router.get("/{project_id}")
 def detail(project_id: str):
     return store.detail(store.read(project_id))
+
+
+@router.get("/{project_id}")
+def room(project_id: str):
+    # Live observations are UI-only. They never revise the document or wake the owner.
+    with host.database() as db:
+        row = store.load(db, project_id)
+        queued = db.execute("""SELECT COUNT(*) FROM project_messages
+            WHERE project_id=? AND status='queued'""", (project_id,)).fetchone()[0]
+        active = runtime.activity(project_id)
+    return dict(store.detail(store.snapshot(row)), monitoring=forge.projection(row),
+                queued=queued, active=active)
 
 
 @router.patch("/{project_id}")
@@ -81,8 +92,8 @@ async def update(project_id: str, body: models.Update):
 
 
 @router.get("/{project_id}/messages")
-def messages(project_id: str):
-    return {"items": store.messages(project_id)}
+def messages(project_id: str, before: int | None = None, after: int = 0):
+    return store.message_page(project_id, before, after)
 
 
 @router.post("/{project_id}/messages")
@@ -166,9 +177,15 @@ async def command(name, args):
             }
             for task in tasks[:20]
         ]
-        watches = await asyncio.to_thread(forge.watches, pid)
-        project["watch_count"] = len(watches)
-        project["watches"] = watches[:10]
+        def watch_summary():
+            with host.database() as db:
+                return forge.projection(store.load(db, pid))
+
+        tracking = await asyncio.to_thread(watch_summary)
+        project["watch_count"] = tracking["total"]
+        if tracking["total"] and tracking.get("automatic") is False:
+            project["notice"] = "Git 后台检查已关闭，需要手动检查动态。"
+        project["watches"] = tracking["items"][:10]
         return project
     if name == "send_project_message":
         body = models.Send(**args)
