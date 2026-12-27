@@ -331,7 +331,7 @@ def test_node_to_projects(home, gateway, monkeypatch):
     assert init["serverInfo"]["name"] == ID
     assert {t["name"] for t in listing["tools"]} == {
         "create_project", "list_projects", "inspect_project", "send_project_message",
-        "control_project", "update_project", "manage_project_watch",
+        "control_project", "update_project", "follow_git",
     }
     assert not created["isError"], created
     pid = created["structuredContent"]["id"]

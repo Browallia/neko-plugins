@@ -356,7 +356,7 @@ class GitHubSource:
         cache_key = url + (
             "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items())) if params else ""
         )
-        headers = {"Accept": "application/vnd.github+json"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "Neko-Git-Collab"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         if etag := self._etag.etag_for(cache_key):
@@ -444,6 +444,7 @@ class GitHubSource:
             except PluginHttpError as exc:
                 # Checks read permission is independent of PR read permission.
                 logger.warning("GitHub checks: %s", safe_text(str(exc)))
+                pipeline_status = "unavailable"
         return ItemSnapshot(
             ref=ref,
             title=str(data.get("title") or ""),
@@ -467,7 +468,7 @@ class GitHubSource:
         )
 
     async def _check_status(self, repo: str, sha: str) -> tuple[str, str]:
-        running = False
+        running = passed = False
         seen = 0
         for page in range(1, _MAX_NOTE_PAGES + 1):
             data, _ = await self._get(
@@ -485,6 +486,7 @@ class GitHubSource:
                     "cancelled",
                 }:
                     return "failed", str(run.get("id") or "")
+                passed |= run.get("conclusion") == "success"
                 if run.get("status") != "completed" and not run.get("conclusion"):
                     running = True
             seen += len(runs)
@@ -492,7 +494,16 @@ class GitHubSource:
                 break
         else:
             return "running", ""
-        return ("running" if running else ("success" if seen else "")), ""
+        # GitHub Actions uses check runs. External CI may only set commit statuses.
+        combined, _ = await self._get(f"repos/{repo}/commits/{sha}/status")
+        if combined.get("total_count"):
+            state = combined.get("state")
+            if state in {"failure", "error"}:
+                failed = next((x for x in combined.get("statuses", []) if x.get("state") in {"failure", "error"}), {})
+                return "failed", str(failed.get("id") or "")
+            running |= state == "pending"
+            passed |= state == "success"
+        return ("running" if running else ("success" if passed else "skipped" if seen else "")), ""
 
     async def find_open_mr(self, repo: str, branch: str) -> WorkRef | None:
         if not valid_branch(branch):
@@ -578,7 +589,7 @@ class GitHubSource:
             body = str(row.get("body") or "").strip()
             if not isinstance(rid, int) or rid <= after_review_id:
                 continue
-            if state != "CHANGES_REQUESTED" and not (state == "COMMENTED" and body):
+            if state not in ("CHANGES_REQUESTED", "APPROVED") and not (state == "COMMENTED" and body):
                 continue
             reviews.append(
                 NoteItem(

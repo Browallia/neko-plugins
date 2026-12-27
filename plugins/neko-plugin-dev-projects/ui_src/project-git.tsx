@@ -9,10 +9,10 @@ const checks = new Map([
   ["success", "通过"], ["passed", "通过"], ["failed", "失败"], ["failure", "失败"], ["error", "出错"],
   ["running", "运行中"], ["in_progress", "运行中"], ["pending", "排队中"], ["queued", "排队中"],
   ["created", "已创建"], ["skipped", "已跳过"], ["canceled", "已取消"], ["cancelled", "已取消"],
-  ["manual", "等待手动启动"], ["blocked", "受阻"], ["timed_out", "超时"],
+  ["unavailable", "暂时无法读取"], ["manual", "等待手动启动"], ["blocked", "受阻"], ["timed_out", "超时"],
 ]);
 const events = new Map([
-  ["comment_added", "新评论"], ["mr_discovered", "新合并请求"], ["mr_updated", "提交更新"],
+  ["comment_added", "新评论"], ["mr_discovered", "新合并请求"], ["mr_updated", "合并请求更新"],
   ["mr_attention", "需要关注"], ["mr_merged", "已合入"], ["item_closed", "已关闭"],
   ["peer_hold", "团队动态"], ["inbox_item", "新通知"],
 ]);
@@ -60,7 +60,8 @@ function GitStatus({ w, project }: { w: Watch; project: Project }) {
   const ci = w.last_ci_status;
   return <div className="pr-git">
     <div className="pr-facts">
-      {w.intent === "dependency" && <span>上游依赖</span>}
+      {w.mode && <span>{w.mode === "once" ? "提醒一次" : "持续跟进"}</span>}
+      {w.intent === "dependency" && <span>等待合入</span>}
       <RefLink value={w.ref_key} />
       <span>{states.get(w.last_state) || "状态未知"}</span>
       {ci && <span className={/failed|failure|error|timed_out/.test(ci) ? "pr-warn" : ""}>CI {checks.get(ci) || ci}</span>}

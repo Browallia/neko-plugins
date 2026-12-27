@@ -92,6 +92,7 @@ class ForgeCollabPlugin(PluginBase):
 
     def __init__(self, ctx):
         super().__init__(ctx)
+        self._follow_lock = asyncio.Lock()
         self._card_events = {}
         self.sources: dict[SourceKey, ForgeSource] = {}
         self._last_watch_digests: dict[str, str] = {}
@@ -147,7 +148,7 @@ class ForgeCollabPlugin(PluginBase):
             return "、".join(missing) + " 配置无效，请检查地址和访问令牌。"
         return "" if self.sensor.sources else "请先连接 GitHub 或 GitLab。"
 
-    async def _publish_watch_summaries(self, target_ids: set[str] | None = None, *, removed=None) -> None:
+    async def _publish_watch_summaries(self, target_ids: set[str] | None = None, *, removed=None, receipt=None) -> None:
         if self.store is None or self.sensor is None:
             return
         rows = await asyncio.to_thread(self.store.list_watches)
@@ -174,6 +175,7 @@ class ForgeCollabPlugin(PluginBase):
                     "checked_at": self.sensor.checked_at.get(w["ref_key"]),
                     "check_failed": w["ref_key"] in self.sensor.failed_refs,
                     "intent": w.get("intent") or "",
+                    "mode": w.get("follow_mode") or "continuous",
                     "last_state": w.get("last_state") or "",
                     "last_ci_status": w.get("last_ci_status") or "",
                     "last_unmergeable": int(w.get("last_unmergeable") or 0),
@@ -189,7 +191,7 @@ class ForgeCollabPlugin(PluginBase):
         for pid, items in grouped.items():
             # Leave room for explicit removals in the host's 64 KiB event envelope.
             bounded = []
-            remaining = 60 * 1024 - len(json.dumps(removed, ensure_ascii=False).encode())
+            remaining = 60 * 1024 - len(json.dumps([removed, receipt], ensure_ascii=False).encode())
             for item in items[:50]:
                 remaining -= len(json.dumps(item, ensure_ascii=False).encode()) + 1
                 if remaining < 0:
@@ -197,7 +199,7 @@ class ForgeCollabPlugin(PluginBase):
                 bounded.append(item)
             snapshot = {"project_id": pid, "watches": bounded, "total": len(items), **self._monitoring()}
             digest = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-            if not removed and self._last_watch_digests.get(pid) == digest:
+            if not receipt and not removed and self._last_watch_digests.get(pid) == digest:
                 continue
             try:
                 # This projection is a terminal acknowledgement. It never requests
@@ -205,7 +207,7 @@ class ForgeCollabPlugin(PluginBase):
                 sent = contextvars.Context().run(
                     self.ctx.emit_domain_event,
                     "forge_collab.watches_updated",
-                    {**snapshot, **({"removed": removed} if removed else {})},
+                    {**snapshot, **(receipt or {}), **({"removed": removed} if removed else {})},
                 )
                 if sent:
                     self._last_watch_digests[pid] = digest
@@ -334,9 +336,13 @@ class ForgeCollabPlugin(PluginBase):
                 else:
                     if not self.ctx.attention or self.ctx.attention.closed:
                         return False
-                    self.ctx.attention.upsert(target_id, level="followup", revision=1,
-                                              title="合并请求已合入" if merge_only else "合并请求有新动态", summary=summary)
-                self.store.remove_watch(watch["ref_key"], target_id=target_id)
+                    self.ctx.attention.upsert(f"{target_id}:{event_id[:24]}", level="followup", revision=1,
+                                              title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary,
+                                              deep_link=WorkRef.parse(watch["ref_key"]).web_url)
+                if watch["follow_mode"] == "once":
+                    self.store.remove_watch(watch["ref_key"], target_id=target_id)
+                else:
+                    self.store.mark_done(event_keys, target_id=target_id)
             else:
                 self.store.mark_done(event_keys, target_id=target_id)
             return True
@@ -382,8 +388,9 @@ class ForgeCollabPlugin(PluginBase):
             await asyncio.to_thread(self.store.archive_target, target_id)
             self._invalidate_digest()
         elif status in ("accepted", "done") and keys:
-            if await asyncio.to_thread(self.store.mark_done, keys, target_id=target_id):
+            if await asyncio.to_thread(self.store.mark_done, keys, target_id=target_id, accepted=True):
                 self._invalidate_digest()
+                await self._publish_watch_summaries({target_id})
         elif status == "failed" and keys:
             await asyncio.to_thread(self.store.mark_retryable, keys)
 
@@ -418,6 +425,8 @@ class ForgeCollabPlugin(PluginBase):
         if self.store is None:
             return
         target_id = str(data.get("target_id") or "").strip()
+        if target_id.startswith("project:") and target_id[8:] and data.get("request_id"):
+            return await self._project_follow(data, "remove")
         urls = [str(u).strip() for u in (data.get("urls") or []) if isinstance(u, str) and u.strip()]
         if not target_id or target_id.startswith(("watch:", "personal:", "notify:")):
             return
@@ -438,6 +447,8 @@ class ForgeCollabPlugin(PluginBase):
         if self.sensor is None or self.store is None:
             return
         target_id = str(data.get("target_id") or "").strip()
+        if target_id.startswith("project:") and target_id[8:] and data.get("request_id"):
+            return await self._project_follow(data, "add")
         urls = [str(u).strip() for u in (data.get("urls") or []) if isinstance(u, str) and u.strip()]
         mode = str(data.get("mode") or "explicit")
         intent = data.get("intent") or None
@@ -635,38 +646,88 @@ class ForgeCollabPlugin(PluginBase):
             await self._publish_watch_summaries({target_id})
         return {"ok": True, "bound": bound, **self._monitoring()}
 
-    async def _follow(self, action, url="", continue_with=None, when="merged"):
-        if action != "add" and continue_with is not None:
-            raise ValueError("仅添加关注时可安排后续动作")
+    async def _follow(self, action, urls=None, continue_with=None, when=None, mode=None, *, project=None):
         if action == "list":
-            items = [{"url": WorkRef.parse(w["ref_key"]).web_url, "waiting": w["target_id"].startswith("personal:"),
-                      "when": "merged" if w["intent"] == "dependency" else "activity"}
-                     for w in self.store.list_watches() if w["target_id"].startswith(("personal:", "notify:"))]
+            if urls or continue_with or when or mode:
+                raise ValueError("查看关注只需要 action")
+            items = [
+                {"url": WorkRef.parse(w["ref_key"]).web_url, "waiting": w["target_id"].startswith("personal:"),
+                 "when": "merged" if w["intent"] == "dependency" else "activity", "mode": w["follow_mode"]}
+                for w in self.store.list_watches() if w["target_id"].startswith(("personal:", "notify:"))
+            ]
             return {"ok": True, "items": items[:30], "total": len(items), **self._monitoring()}
-        ref = self._parse_ref(url)
-        if ref.kind != "mr":
-            raise ValueError("请指定合并请求链接")
+        if action not in ("add", "remove") or not isinstance(urls, list) or not 1 <= len(urls) <= 20:
+            raise ValueError("请提供 1 到 20 个合并请求或议题链接")
+        if action == "remove" and (when or mode or continue_with):
+            raise ValueError("取消关注只需要链接")
+        mode = mode or ("continuous" if project else "once")
+        if mode not in ("once", "continuous") or when not in (None, "activity", "merged"):
+            raise ValueError("无效的关注条件")
+        if continue_with and (project or mode != "once" or len(urls) != 1):
+            raise ValueError("后续动作仅适用于主会话的一次性单条关注")
+        items = []
+        for raw in dict.fromkeys(urls):
+            try:
+                ref = self._parse_ref(raw)
+                condition = when or ("activity" if project or mode == "continuous" or ref.kind == "issue" else "merged")
+                async with self._follow_lock:
+                    item = await self._follow_one(action, ref, project, condition, mode, continue_with)
+                items.append({"url": ref.web_url, **item})
+            except (ValueError, PluginHttpError, OSError, RuntimeError) as exc:
+                items.append({"url": raw, "status": "failed", "error": safe_text(str(exc))[:180] or "未能建立关注"})
+        failed = [i for i in items if i["status"] in ("failed", "conflict")]
+        result = {"ok": not failed, "items": items, **self._monitoring()}
+        if failed:
+            result["error"] = failed[0]["error"]
+            result["skipped"] = "watch_not_confirmed"
         if action == "remove":
-            row = self.store.find_watch(ref.key)
-            if not row or not row["target_id"].startswith(("personal:", "notify:")):
-                raise ValueError("主会话未关注此合并请求")
-            target = row["target_id"]
+            result["removed"] = not failed
+        self._invalidate_digest()
+        return result
+
+    async def _follow_one(self, action, ref, project, when, mode, continuation):
+        old = self.store.find_watch(ref.key)
+        if old:
+            target = old["target_id"]
+            ours = (target.removeprefix("project:") == project if project
+                    else target.startswith(("personal:", "notify:")))
+            if not ours:
+                return {"status": "conflict", "error": "此对象已有其他会话跟进，未变更原关注"}
+        if action == "remove":
+            if not old:
+                return {"status": "absent"}
             if target.startswith("personal:") and not self.ctx.continuations.cancel(target.split(":")[1]):
                 raise ValueError("暂时无法取消，请重试")
-            return {"ok": True, "removed": self.store.remove_watch(ref.key, target_id=target)}
-        if action != "add":
-            raise ValueError("请选择关注操作")
-        target = "personal:" + continue_with if continue_with else "notify:" + uuid4().hex
-        row = await self.sensor.bind(target, ref, intent="dependency" if when == "merged" else "own_pr")
-        if row["last_state"] == "merged":
             self.store.remove_watch(ref.key, target_id=target)
-            raise ValueError("该合并请求已合入，无需等待")
-        return {"ok": True, "url": ref.web_url, "waiting": bool(continue_with), **self._monitoring()}
+            return {"status": "removed", "ref_key": ref.key}
+        if when == "merged" and ref.kind != "mr":
+            raise ValueError("议题不能等待合入，请关注动态")
+        intent = "dependency" if when == "merged" else ("own_pr" if ref.kind == "mr" else "delegate")
+        if old:
+            if (continuation or old["intent"] != intent or (old["follow_mode"] or "continuous") != mode):
+                return {"status": "conflict", "error": "此会话已按其他条件关注，未覆盖原关注或后续动作"}
+        else:
+            if project:
+                target = "project:" + project
+            else:
+                target = "personal:" + continuation if continuation else "notify:" + uuid4().hex
+            await self.sensor.bind(target, ref, intent=intent, follow_mode=mode)
+        return {"status": "active", "when": when, "mode": mode, "waiting": target.startswith("personal:")}
+
+    async def _project_follow(self, data, action):
+        pid = data["target_id"].removeprefix("project:")
+        result = await self._follow(action, data.get("urls"), when=data.get("when"),
+                                    mode=data.get("follow_mode"), project=pid)
+        removed = [i["ref_key"] for i in result["items"] if i["status"] == "removed"]
+        await self._publish_watch_summaries({"project:" + pid}, removed=removed,
+                                            receipt={"request_id": data["request_id"], "result": result})
 
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         assert self.store is not None and self.sensor is not None
         try:
             if name == "follow_git":
+                if set(args) - {"action", "urls", "continue_with", "when", "mode"}:
+                    raise ValueError("关注归属由当前会话确定")
                 return await self._follow(**args)
             if name == "watch_external":
                 return await self._watch_external(**_WatchBody.model_validate(args).model_dump())

@@ -627,6 +627,7 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
     def handler(url, kwargs):
         assert kwargs["follow_redirects"] is False
         assert kwargs["headers"]["Authorization"] == "Bearer test"
+        assert kwargs["headers"]["User-Agent"]
         return FakeResponse(
             200,
             {
@@ -636,6 +637,7 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
                 "/repos/a/b/pulls/42/comments": inline,
                 "/repos/a/b/pulls/42/reviews": reviews,
                 "/repos/a/b/commits/abc/check-runs": {"check_runs": runs},
+                "/repos/a/b/commits/abc/status": {"total_count": 0},
             }[url.removeprefix("https://api.github.com")],
         )
 
@@ -656,8 +658,8 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
             {"id": 4, "state": "COMMENTED"},
         ]
     )
-    assert (await sensor.poll_once())["new_events"] == 1  # unchanged PR timestamp
-    assert store.find_watch(ref.key)["last_review_id"] == 2
+    assert (await sensor.poll_once())["new_events"] == 2  # unchanged PR timestamp
+    assert store.find_watch(ref.key)["last_review_id"] == 3
     comments.extend(
         [
             {"id": 100, "user": {"login": "carol"}, "body": "please fix"},
@@ -682,6 +684,7 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
     assert {e["payload"].get("excerpt") for e in events} == {
         None,
         "",
+        "ok",
         "please fix",
         "review",
         "line",
@@ -689,7 +692,7 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
     }
     assert any(e["payload"].get("review_state") == "CHANGES_REQUESTED" for e in events)
     runs[:] = [{"status": "completed", "conclusion": "success"}]
-    assert (await sensor.poll_once())["new_events"] == 0
+    assert (await sensor.poll_once())["new_events"] == 1
     assert store.find_watch(ref.key)["last_ci_status"] == "success"
     # The notification thread id is reused on the next mention.
     notifications.append(
@@ -1270,11 +1273,24 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         git.sensor.min_wakeup_interval_sec = 0
         turn = LeadTurn(dev.ctx.runtime._projects, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         assert "watch" not in turn.schemas
-        assert not (await turn.invoke("manage_project_watch", {
+        assert "project_id" not in turn.schemas["follow_git"]["function"]["parameters"]["properties"]
+        exposed = [x["function"]["name"] for x in host.schemas() if x["function"]["name"].endswith("follow_git")]
+        assert len(exposed) == 1 and host.binding(exposed[0])[2] is git
+        assert not (await dev.invoke_tool("follow_git", {"project_id": pid, "action": "list"}))["ok"]
+        assert not (await turn.invoke("follow_git", {
             "project_id": "other", "action": "add", "urls": [ref.web_url],
         }, "foreign"))["ok"]
-        result = await turn.invoke("manage_project_watch", {"action": "add", "urls": [ref.web_url]}, "add")
+        result = await turn.invoke("follow_git", {"action": "add", "urls": [ref.web_url]}, "add")
         assert result["ok"], result
+        assert result["data"]["items"][0]["status"] == "active"
+        assert git.store.find_watch(ref.key)["follow_mode"] == "continuous"
+        assert not (await git._follow("add", [ref.web_url]))["ok"]
+        failed_ref = WorkRef(source.forge, source.host, "mix/backend", "mr", 509)
+        source.fail_items.add(failed_ref.key)
+        partial = await turn.invoke("follow_git", {"action": "add", "urls": [ref.web_url, failed_ref.web_url]}, "retry")
+        assert not partial["ok"] and [i["status"] for i in partial["data"]["items"]] == ["active", "failed"]
+        assert "sk-1234567890" not in str(partial)
+        assert (await turn.invoke("follow_git", {"action": "list"}, "list"))["ok"]
         async with asyncio.timeout(4):
             while not projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
@@ -1312,7 +1328,7 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         with storage.database() as db:
             assert not db.execute("SELECT 1 FROM continuation_plans").fetchone()
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
-        assert (await turn.invoke("manage_project_watch", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
+        assert (await turn.invoke("follow_git", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
         async with asyncio.timeout(4):
             while projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
@@ -1352,7 +1368,7 @@ async def test_personal_git_and_project_follow_use_main_continuations(root, monk
             assert ok, result
             return result
 
-        await call(FORGE, "follow_git", action="add", url=ref.web_url, continue_with="检查合入")
+        await call(FORGE, "follow_git", action="add", urls=[ref.web_url], continue_with="检查合入")
         await call(DEV_PROJECTS, "follow_project", action="add", project_id=pid, continue_with="独立验收")
         assert len(continuations.listing()) == 2
         assert (await call(FORGE, "follow_git", action="list"))["total"] == 1
@@ -1390,7 +1406,7 @@ async def test_activity_notification_does_not_start_chat_and_remove_stops_pollin
         git.sensor.source = source
         ref = WorkRef(source.forge, source.host, "mix/web", "mr", 141)
         source.items[ref.key] = ItemSnapshot(ref, "修改", "opened", "1", head_sha="abc", pipeline_status="running")
-        args = dict(action="add", url=ref.web_url, when="activity")
+        args = dict(action="add", urls=[ref.web_url], when="activity")
         assert (await git.invoke_tool("follow_git", args))["ok"]
         source.items[ref.key] = replace(source.items[ref.key], pipeline_status="failed", pipeline_id="123")
         await git.sensor.poll_once()
@@ -1400,7 +1416,7 @@ async def test_activity_notification_does_not_start_chat_and_remove_stops_pollin
             assert db.execute("SELECT count(*) FROM attention_items WHERE item_key LIKE 'notify:%'").fetchone()[0] == 1
             assert db.execute("SELECT count(*) FROM continuation_plans").fetchone()[0] == 0
         assert (await git.invoke_tool("follow_git", args))["ok"]
-        assert (await git.invoke_tool("follow_git", dict(action="remove", url=ref.web_url)))["removed"]
+        assert (await git.invoke_tool("follow_git", dict(action="remove", urls=[ref.web_url])))["removed"]
         assert not git.store.find_watch(ref.key)
     finally:
         await host.close()
@@ -1426,7 +1442,7 @@ async def test_monitoring_and_manual_check_are_separate(root, monkeypatch):
         git.sensor.source = source
         ref = WorkRef(source.forge, source.host, "mix/backend", "mr", 485)
         source.items[ref.key] = ItemSnapshot(ref, "换包", "opened", "1")
-        result = await git._follow("add", ref.web_url)
+        result = await git._follow("add", [ref.web_url])
         assert not result["automatic"] and "手动检查" in result["notice"]
         assert "后台检查已关闭" in git.get_status_panel()["summary"]
         assert (await git.sync_now()).ok
@@ -1437,5 +1453,149 @@ async def test_monitoring_and_manual_check_are_separate(root, monkeypatch):
             assert git._poll_delay(3) == min(3600, interval * 8)
             assert git._monitoring() == {"automatic": True, "interval": interval}
             assert str(interval) in git.get_status_panel()["summary"]
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_follow_git_continuous_main_and_single_owner(root):
+    from backend.core import storage
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        source = FakeSource()
+        git.sensor.source = source
+        ref = WorkRef(source.forge, source.host, "mix/app", "mr", 7)
+        source.items[ref.key] = ItemSnapshot(ref, "修复", "opened", "1", head_sha="123", pipeline_status="running")
+        args = {"action": "add", "urls": [ref.web_url], "mode": "continuous"}
+        assert not (await git.invoke_tool("follow_git", {**args, "continue_with": "x"}))["ok"]
+        assert not (await git.invoke_tool("follow_git", {**args, "project": "other"}))["ok"]
+        first = await git.invoke_tool("follow_git", args)
+        assert first["ok"] and first["items"][0]["when"] == "activity"
+        target = git.store.find_watch(ref.key)["target_id"]
+        assert (await git.invoke_tool("follow_git", args))["ok"]
+        assert not (await git._follow(**args, project="other"))["ok"]
+        assert not (await git._follow("remove", [ref.web_url], project="other"))["ok"]
+        for state in ("failed", "success"):
+            source.items[ref.key] = replace(source.items[ref.key], pipeline_status=state)
+            assert (await git.sensor.poll_once())["new_events"] == 1
+            assert (await git.sensor.poll_once())["new_events"] == 0
+            assert git.store.find_watch(ref.key)["target_id"] == target
+        with storage.database() as db:
+            assert db.execute("SELECT count(*) FROM attention_items WHERE item_key LIKE 'notify:%'").fetchone()[0] == 2
+            assert db.execute("SELECT count(*) FROM continuation_plans").fetchone()[0] == 0
+        assert (await git._follow("remove", [ref.web_url]))["removed"]
+        assert not git.store.find_watch(ref.key)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_project_once_needs_matching_receipt_and_does_not_cancel_neighbors(root):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        source = FakeSource()
+        git.sensor.source = source
+        refs = [WorkRef(source.forge, source.host, "mix/backend", "mr", i) for i in (7, 3)]
+        for ref in refs:
+            source.items[ref.key] = ItemSnapshot(ref, "修复", "opened", "1", head_sha="abc")
+            result = await git._follow("add", [ref.web_url], project="p", when="merged", mode="once")
+            assert result["ok"]
+        ref = refs[0]
+        assert not (await git._follow("remove", [ref.web_url]))["ok"]
+        source.items[ref.key] = replace(source.items[ref.key], state="closed")
+        assert (await git.sensor.poll_once())["new_events"] == 0
+        source.items[ref.key] = replace(source.items[ref.key], state="merged")
+        git.sensor.on_batch = None
+        assert (await git.sensor.poll_once())["new_events"] == 1
+        key = git.store.pending_events()[0]["event_key"]
+        data = {"target_id": "project:p", "event_keys": [key], "status": "accepted"}
+        await git.on_delivery_settled("", {**data, "target_id": "project:q"})
+        await git.on_delivery_settled("", {**data, "status": "failed"})
+        assert git.store.find_watch(ref.key)
+        await git.on_delivery_settled("", data)
+        assert not git.store.find_watch(ref.key)
+        assert git.store.find_watch(refs[1].key)
+        source.items[ref.key] = replace(source.items[ref.key], state="opened")
+        assert (await git._follow("add", [ref.web_url], project="p", mode="once"))["ok"]
+        await git.on_delivery_settled("", data)
+        assert git.store.find_watch(ref.key)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_github_external_ci_and_skipped_checks():
+    runs = []
+    status = {"total_count": 0, "state": "pending"}
+
+    def handler(url, kwargs):
+        assert kwargs["headers"]["User-Agent"]
+        if url.endswith("/check-runs"):
+            return FakeResponse(200, {"check_runs": runs})
+        assert url.endswith("/status")
+        return FakeResponse(200, status)
+
+    source = GitHubSource(http=FakeHttpPort(handler))
+    assert await source._check_status("a/b", "abc") == ("", "")
+    runs.append({"status": "completed", "conclusion": "skipped"})
+    assert await source._check_status("a/b", "abc") == ("skipped", "")
+    status.update(total_count=1, state="failure", statuses=[{"id": 17, "state": "failure"}])
+    assert await source._check_status("a/b", "abc") == ("failed", "17")
+    status.update(state="pending")
+    assert await source._check_status("a/b", "abc") == ("running", "")
+    status.update(state="success")
+    assert await source._check_status("a/b", "abc") == ("success", "")
+
+
+@pytest.mark.anyio
+async def test_project_two_pr_updates_and_repeat_poll(root):
+    from uuid import uuid4
+
+    from backend.runtime.lead import LeadTurn
+    from neko_plugin_sdk import RunnerResult
+
+    host = await new_host(root)
+    turns = []
+
+    async def lead(task, context, progress, cancel, **kwargs):
+        turns.append(task["prompt"])
+        return RunnerResult(text="收到")
+
+    host.runtime_executor = lead
+    try:
+        dev = await enable(host, DEV_PROJECTS, "registry")
+        git = await enable(host, FORGE, "registry")
+        projects = sys.modules[dev.__class__.__module__]
+        pid = projects.store.create(projects.models.Create(goal="跟进两条 PR"), "user")["id"]
+        _, initial, _ = projects.store.claim(pid)
+        projects.store.finish(initial, "done", "已接手")
+        source = FakeSource()
+        source.forge, source.host = "github", "github.com"
+        git.sensor.source = source
+        git.sensor.min_wakeup_interval_sec = 0
+        refs = [WorkRef("github", "github.com", repo, "mr", num) for repo, num in (("org/app", 7), ("org/plugins", 3))]
+        for ref in refs:
+            source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha="abc")
+        turn = LeadTurn(dev.ctx.runtime._projects, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
+        args = {"action": "add", "urls": [r.web_url for r in refs]}
+        assert (await turn.invoke("follow_git", args, "add"))["ok"]
+        assert (await turn.invoke("follow_git", args, "repeat"))["ok"]
+        assert len(git.store.list_watches()) == 2
+        assert not (await git._follow(**args))["ok"]
+        source.notes[refs[0].key] = [NoteItem(55, "bob", "评审意见", "2")]
+        source.items[refs[0].key] = replace(source.items[refs[0].key], updated_at="2")
+        source.items[refs[1].key] = replace(source.items[refs[1].key], pipeline_status="failed", pipeline_id="7")
+        assert (await git.sensor.poll_once())["new_events"] == 2
+        async with asyncio.timeout(5):
+            while not turns or git.store.counts()["pending"] or projects.store.read(pid)["status"] != "idle":
+                await asyncio.sleep(.02)
+        assert (await git.sensor.poll_once())["new_events"] == 0
+        cards = [m for m in projects.api.messages(pid)["items"] if m.get("changes")]
+        assert len(cards) == len(turns) == 1
+        assert {c["ref"] for c in cards[0]["changes"]} == {r.key for r in refs}
+        assert len(git.store.list_watches()) == 2
     finally:
         await host.close()

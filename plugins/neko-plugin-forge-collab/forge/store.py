@@ -84,6 +84,10 @@ class ForgeStore:
             )"""
         )
         cols = {r[1] for r in db.execute("PRAGMA table_info(forge_watches)")}
+        if "follow_mode" not in cols:
+            db.execute("ALTER TABLE forge_watches ADD COLUMN follow_mode TEXT NOT NULL DEFAULT ''")
+            db.execute("""UPDATE forge_watches SET follow_mode='once'
+                          WHERE target_id LIKE 'notify:%' OR target_id LIKE 'personal:%'""")
         if "last_pipeline_id" not in cols:
             db.execute("ALTER TABLE forge_watches ADD COLUMN last_pipeline_id TEXT NOT NULL DEFAULT ''")
         if "ignored" not in cols:
@@ -259,6 +263,7 @@ class ForgeStore:
         intent: str = "",
         parent_ref_key: str = "",
         auto_discovered: bool = False,
+        follow_mode: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         if intent and intent not in INTENTS:
@@ -270,6 +275,10 @@ class ForgeStore:
             if (existing and not existing["ignored"]
                     and owner_key(existing["target_id"]) != owner_key(target_id)):
                 raise ValueError("此对象已有其他会话跟进，请先取消原关注")
+            if existing and not existing["ignored"] and follow_mode:
+                if existing["follow_mode"] != follow_mode or existing["intent"] != intent:
+                    raise ValueError("已按其他条件关注，请先确认是否要替换")
+                return dict(existing)
             if existing and existing["ignored"] and snapshot:
                 db.execute("DELETE FROM forge_watches WHERE ref_key=?", (ref.key,))
                 existing = None
@@ -287,8 +296,8 @@ class ForgeStore:
                     title, item_created_at, last_updated_at, last_note_id,
                     last_review_note_id, last_head_sha, last_ci_status, last_state, last_unmergeable,
                     project_id, parent_ref_key, auto_discovered, assignees_json, created_at, updated_at,
-                    intent, last_review_id, last_notes_count, last_pipeline_id
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    intent, last_review_id, last_notes_count, last_pipeline_id, follow_mode
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ref.key,
                     target_id,
@@ -316,6 +325,7 @@ class ForgeStore:
                     last_review_id,
                     int(snapshot.user_notes_count) if snapshot else -1,
                     snapshot.pipeline_id if snapshot else "",
+                    follow_mode or "",
                 ),
             )
             row = db.execute("SELECT * FROM forge_watches WHERE ref_key=?", (ref.key,)).fetchone()
@@ -566,7 +576,7 @@ class ForgeStore:
             )
             return cur.rowcount
 
-    def mark_done(self, event_keys: list[str], *, target_id: str | None = None) -> int:
+    def mark_done(self, event_keys: list[str], *, target_id: str | None = None, accepted=False) -> int:
         if not event_keys:
             return 0
         now = utc_now()
@@ -580,6 +590,18 @@ class ForgeStore:
                 if not event_keys:
                     return 0
                 placeholders = ",".join("?" for _ in event_keys)
+            # Retire only the specific watches acknowledged by project storage.
+            # A replay of an old receipt must never consume a new subscription.
+            if accepted and target_id:
+                db.execute(f"""UPDATE forge_watches SET ignored=1, updated_at=?
+                    WHERE follow_mode='once' AND ignored=0 AND target_id IN (?,?)
+                    AND ref_key IN (SELECT ref_key FROM forge_events
+                        WHERE event_key IN ({placeholders}) AND status!='done')""",
+                    (now, *_aliases(target_id), *event_keys))
+                db.execute("""UPDATE forge_events SET status='done', handled_at=?
+                    WHERE target_id IN (?,?) AND status!='done' AND ref_key IN
+                    (SELECT ref_key FROM forge_watches WHERE ignored=1 AND follow_mode='once'
+                     AND target_id IN (?,?))""", (now, *_aliases(target_id), *_aliases(target_id)))
             rows = db.execute(
                 f"SELECT target_id, payload_json FROM forge_events WHERE event_key IN ({placeholders})",
                 tuple(event_keys),

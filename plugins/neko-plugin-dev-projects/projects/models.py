@@ -90,4 +90,5 @@ class ExternalUrls(Body):
 
 
 class WatchExternal(ExternalUrls):
-    intent: Literal["own_pr", "delegate", "dependency", "mention_only"] | None = None
+    mode: Literal["once", "continuous"] | None = None
+    when: Literal["activity", "merged"] | None = None

@@ -12,7 +12,7 @@ const routes = {
   send_project_message: ["POST", "/:project_id/messages"],
   control_project: ["PATCH", "/:project_id"],
   update_project: ["PATCH", "/:project_id"],
-  manage_project_watch: ["POST", "/:project_id/watch-external"],
+  follow_git: ["POST", "/:project_id/watch-external"],
 };
 const tools = new Map(manifest.tools.filter(({ name }) => Object.hasOwn(routes, name)).map(({ name, description, parameters }) => {
   const [method, path] = routes[name];
@@ -28,7 +28,7 @@ function summary({ id, title, revision, status, summary, next_step, blocker, upd
 }
 
 function toolOutput(name, data) {
-  if (name === "send_project_message" || name === "manage_project_watch") return data;
+  if (name === "send_project_message" || name === "follow_git") return data;
   if (name === "list_projects") return { items: data.items.map(summary) };
   if (name !== "inspect_project") return summary(data);
   if (data.repositories || data.codex_session_id) return data;
@@ -98,7 +98,7 @@ function resolveLocalNekoEndpoint() {
 }
 
 async function call(spec, args) {
-  const { method, ids, tool, path } = spec;
+  let { method, ids, tool, path } = spec;
   const { properties, required } = tool.inputSchema;
   if (!args || typeof args !== "object" || Array.isArray(args) ||
       required.some(key => !Object.hasOwn(args, key)) ||
@@ -110,8 +110,12 @@ async function call(spec, args) {
     endpoint = endpoint.replace(":" + id, body[id]);
     delete body[id];
   }
-  if (tool.name === "manage_project_watch") {
-    if (!["add", "remove"].includes(body.action)) return failure("Invalid action");
+  if (tool.name === "follow_git") {
+    if (!["add", "remove", "list"].includes(body.action)) return failure("Invalid action");
+    if (body.action === "list") {
+      method = "GET";
+      endpoint = endpoint.replace("/watch-external", "/external-watches");
+    }
     if (body.action === "remove") endpoint = endpoint.replace("/watch-external", "/unwatch-external");
     delete body.action;
   }

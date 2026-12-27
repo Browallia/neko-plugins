@@ -1,6 +1,7 @@
 """Both the workbench and Neko operate on the same documents and inboxes."""
 
 import asyncio
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -133,18 +134,35 @@ def external_watches(project_id: str):
     return {"ok": True, "watches": forge.watches(project_id)}
 
 
+_watch_receipts = {}
+
+
+def confirm_watch(pid, data):
+    waiter = _watch_receipts.get((pid, data.get("request_id")))
+    if waiter and not waiter.done() and isinstance(data.get("result"), dict):
+        waiter.set_result(data["result"])
+
+
 async def watch(pid, body, remove=False):
     project = await asyncio.to_thread(store.read, pid)
     if project["status"] == "archived":
         raise HTTPException(409, "项目已归档")
-    data = dict(target_id="project:" + pid, **body.model_dump(exclude_none=True))
+    request_id = uuid4().hex
+    data = dict(target_id="project:" + pid, urls=body.urls, request_id=request_id)
     if not remove:
-        data["mode"] = "explicit"
-    event = (
-        "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
-    )
-    scheduled = host.ctx.emit_domain_event(event, data)
-    return {"ok": True, "project_id": pid, "urls": body.urls, "scheduled": scheduled}
+        data.update(mode="explicit", follow_mode=body.mode, when=body.when)
+    event = "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
+    key = (pid, request_id)
+    waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
+    try:
+        if not host.ctx.emit_domain_event(event, data):
+            raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
+        try:
+            return await asyncio.wait_for(waiter, timeout=20)
+        except TimeoutError:
+            return {"ok": False, "status": "pending", "error": "已提交，尚未确认。可在项目中查看结果。"}
+    finally:
+        _watch_receipts.pop(key, None)
 
 
 @router.post("/{project_id}/watch-external")
@@ -160,7 +178,7 @@ async def unwatch_external(project_id: str, body: models.ExternalUrls):
 def authorize(caller, name, pid):
     owner = caller not in (None, "main")
     if owner and (
-        name not in {"inspect_project", "update_project", "manage_project_watch"}
+        name not in {"inspect_project", "update_project", "follow_git"}
         or not isinstance(pid, str)
         or caller != f"{host.ctx.plugin_id}/{pid}"
     ):
@@ -198,15 +216,16 @@ async def command(name, args):
         return {"items": [store.summary(item) for item in listing["items"]]}
     if not isinstance(pid, str) or not pid:
         raise ValueError
-    if name == "manage_project_watch":
+    if name == "follow_git":
+        if not owner:
+            raise HTTPException(403, "仅项目负责人可使用本项目的关注工具")
         action = args.pop("action")
+        if action == "list" and not args:
+            return await asyncio.to_thread(external_watches, pid)
         if action not in {"add", "remove"}:
             raise ValueError
         body = models.WatchExternal(**args) if action == "add" else models.ExternalUrls(**args)
-        result = await watch(pid, body, remove=action == "remove")
-        if not result["scheduled"]:
-            raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
-        return {"scheduled": True}
+        return await watch(pid, body, remove=action == "remove")
     if name == "inspect_project" and "codex_session_id" in args and set(args) <= {"codex_session_id", "before"}:
         return await asyncio.to_thread(linked_history, pid, args["codex_session_id"], args.get("before"))
     if name == "inspect_project" and set(args) == {"workdir"}:

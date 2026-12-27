@@ -279,9 +279,11 @@ class ForgeSensor:
             logger.warning("GitHub reviews: %s", safe_text(str(exc))[:140])
             return [], False
 
-    async def _baseline(self, source, ref):
+    async def _baseline(self, source, ref, *, require_reviews=False):
         notes = await source.fetch_notes_since(ref, 0)
-        reviews, _ = await self._reviews(source, ref, 0)
+        reviews, complete = await self._reviews(source, ref, 0)
+        if require_reviews and not complete:
+            raise ValueError("未能读取评审记录，请检查连接和读取权限后重试")
         return notes + reviews
 
     async def bind(
@@ -291,6 +293,7 @@ class ForgeSensor:
         *,
         establish_baseline: bool = True,
         intent: str | None = None,
+        follow_mode: str | None = None,
     ) -> dict[str, Any]:
         if (
             not target_id.strip()
@@ -304,21 +307,24 @@ class ForgeSensor:
         if establish_baseline:
             me = await self.ensure_identity(source)
             snap = await source.fetch_item(ref)
+            if follow_mode and snap.state == "merged":
+                raise ValueError("该合并请求已合入，无需等待")
             intent = intent or _infer(snap, me)
             if intent != "dependency":
-                notes = await self._baseline(source, ref)
+                notes = await self._baseline(source, ref, require_reviews=bool(follow_mode))
         row = await asyncio.to_thread(
             self.store.upsert_watch,
             ref,
             target_id,
             snapshot=snap,
             intent=intent or "",
+            follow_mode=follow_mode,
             **_cursors(notes, ref, {}),
         )
         if snap:
             self.checked_at[ref.key] = datetime.now(UTC).isoformat()
             self.failed_refs.discard(ref.key)
-        if snap and ref.kind == "issue" and intent == "delegate":
+        if snap and not follow_mode and ref.kind == "issue" and intent == "delegate":
             for mr in await self._children(source, snap, row, me):
                 mr_notes = await self._baseline(source, mr.ref)
                 await asyncio.to_thread(
@@ -577,7 +583,8 @@ class ForgeSensor:
             watch["target_id"],
             ref,
             "comment_added",
-            f"@{note.author} 回复了 {_tag(ref)}",
+            f"@{note.author} 批准了 {_tag(ref)}" if note.review_state == "APPROVED"
+            else f"@{note.author} 回复了 {_tag(ref)}",
             {
                 "note_id": note.note_id,
                 "author": note.author,
@@ -595,6 +602,7 @@ class ForgeSensor:
             not force_refresh
             and watch["last_updated_at"]
             and watch["last_state"] in ("closed", "merged")
+            and not watch.get("follow_mode")
             and not watch["target_id"].startswith(("personal:", "notify:"))
         ):
             return []
@@ -655,7 +663,7 @@ class ForgeSensor:
                 for note in notes:
                     if event := self._comment(watch, snap, note, me, intent):
                         events.append(event)
-        if intent == "delegate" and ref.kind == "issue":
+        if intent == "delegate" and ref.kind == "issue" and not watch.get("follow_mode"):
             try:
                 related = await self._children(source, snap, watch, me)
             except Exception as exc:
@@ -700,7 +708,7 @@ class ForgeSensor:
             events.append(
                 ForgeEvent(
                     f"{prefix}:{ref.key}:{sha}" + (
-                        f":{snap.pipeline_id}" if prefix in ("ci_fail", "mr_manual_ci") and snap.pipeline_id else ""
+                        f":{snap.pipeline_id}" if prefix in ("ci_fail", "ci_success", "mr_manual_ci") and snap.pipeline_id else ""
                     ),
                     watch["target_id"],
                     ref,
@@ -721,7 +729,8 @@ class ForgeSensor:
             return []
         if snap.state == "merged" and watch["last_state"] != "merged":
             add("mr_merged", "mr_merged", f"已合入 {(snap.merge_commit_sha or sha)[:10]}")
-        elif intent == "dependency" and snap.state == "closed" and watch["last_state"] != "closed":
+        elif (snap.state == "closed" and watch["last_state"] != "closed"
+              and (not watch.get("follow_mode") or intent != "dependency")):
             add("item_closed", "item_closed", "已关闭")
         elif intent != "dependency" and ref.kind == "mr" and snap.state == "opened":
             changed = (sha != watch["last_head_sha"] or snap.pipeline_status != watch["last_ci_status"]
@@ -729,8 +738,13 @@ class ForgeSensor:
             if (changed and snap.pipeline_status == "manual" and not snap.draft
                     and intent == "delegate"):
                 add("mr_manual_ci", "mr_updated", f"新提交 {sha[:10]} 待触发手动 CI")
+            if watch.get("follow_mode") == "continuous" and sha and sha != watch["last_head_sha"]:
+                add("new_commit", "mr_updated", f"新提交 {sha[:10]}")
             if changed and snap.pipeline_status == "failed":
                 add("ci_fail", "mr_attention", f"流水线失败（{sha[:10]}）")
+            if (changed and snap.pipeline_status == "success" and watch["last_ci_status"] != "success"
+                    and (watch.get("follow_mode") or watch["last_ci_status"] in ("running", "failed", "pending"))):
+                add("ci_success", "mr_updated", f"自动检查已通过（{sha[:10]}）")
             if snap.unmergeable and not watch["last_unmergeable"]:
                 peer = (
                     await self.presence.lookup(ref) if intent == "delegate" and self.presence else None

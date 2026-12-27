@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目",
   "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -359,8 +359,8 @@
       "exposure": "secondary"
     },
     {
-      "name": "manage_project_watch",
-      "description": "请求 Git 协作插件为本项目添加或取消合并请求、议题的跟进。请求已提交不代表已生效，关注列表可在项目详情核对。",
+      "name": "follow_git",
+      "description": "跟进本项目的 PR、MR 或议题。默认持续跟进评论、评审、CI 等动态。只等合入用 when=merged，只等一次用 mode=once。list 查看，remove 取消。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -371,37 +371,46 @@
             "type": "string",
             "enum": [
               "add",
+              "list",
               "remove"
             ]
           },
           "urls": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
             },
             "minItems": 1,
             "maxItems": 20
           },
-          "intent": {
+          "when": {
             "type": "string",
             "enum": [
-              "own_pr",
-              "delegate",
-              "dependency",
-              "mention_only"
+              "merged",
+              "activity"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "once",
+              "continuous"
             ]
           }
         },
         "required": [
           "project_id",
-          "action",
-          "urls"
+          "action"
         ],
         "additionalProperties": false
       },
       "risk_level": "L1",
       "side_effect": "write",
-      "exposure": "secondary"
+      "exposure": "secondary",
+      "scope": "project",
+      "uses_network": true
     },
     {
       "name": "update_project",

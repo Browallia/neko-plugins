@@ -159,7 +159,7 @@ class Companion(PluginBase):
             elif name == "send_project_message":
                 project = await asyncio.to_thread(api.detail, args["project_id"])
                 result["_ui_view"] = cards.progress(project)
-            return dict(ok=True, **result)
+            return {"ok": True, **result}
         except PermissionError:
             return dict(
                 ok=False, error="无权访问该项目", status=403, skipped="invalid_request"
@@ -194,6 +194,7 @@ class Companion(PluginBase):
         pid = str(data.get("project_id") or "").strip().removeprefix("project:")
         if pid and isinstance(data.get("watches"), list):
             await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"), data)
+            api.confirm_watch(pid, data)
             self.ctx.publish_event("project_watches", {"project_id": pid})
 
     async def on_forge_batch(self, event, data):

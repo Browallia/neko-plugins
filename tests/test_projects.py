@@ -470,7 +470,7 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
         "send_project_message",
         "control_project",
         "update_project",
-        "manage_project_watch",
+        "follow_git",
         "follow_project",
         "read_codex_session",
     }

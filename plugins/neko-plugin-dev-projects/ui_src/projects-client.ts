@@ -9,6 +9,7 @@ export type Watch = {
   last_ci_status?: string;
   last_unmergeable?: number;
   intent?: string;
+  mode?: "once" | "continuous";
   parent_ref_key?: string;
   enabled?: boolean;
   checked_at?: string;
