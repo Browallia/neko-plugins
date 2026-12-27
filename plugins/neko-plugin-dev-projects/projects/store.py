@@ -83,16 +83,24 @@ def follow(pid, action, continue_with=None):
             return {"items": [dict(row) for row in rows]}
     if not pid or action not in ("add", "remove"):
         raise ValueError("请指定项目和关注操作")
-    with database(True) as db:
+    def waiting(db):
         row = load(db, pid)
         if row["status"] == "archived":
             raise HTTPException(409, "项目已归档")
         prior = db.execute("SELECT wait_ref FROM project_follows WHERE project_id=?", (pid,)).fetchone()
-        if prior and prior[0]:
-            if action == "add":
-                raise HTTPException(409, "已在等待验收，请先取消原关注")
-            if not host.ctx.continuations.cancel(prior[0]):
-                raise HTTPException(409, "暂时无法取消，请重试")
+        return row, prior[0] if prior else None
+
+    with database() as db:
+        _, ref = waiting(db)
+    if ref:
+        if action == "add":
+            raise HTTPException(409, "已在等待验收，请先取消原关注")
+        if not host.ctx.continuations.cancel(ref):
+            raise HTTPException(409, "暂时无法取消，请重试")
+    with database(True) as db:
+        row, current = waiting(db)
+        if current != ref:
+            raise HTTPException(409, "关注已变化，请重新查看")
         db.execute("INSERT OR REPLACE INTO project_follows VALUES(?,?,?,?)",
                    (pid, action == "remove", row["revision"], continue_with))
     return {"project_id": pid, "following": action == "add", "waiting": bool(continue_with)}
@@ -326,7 +334,7 @@ def enqueue(pid, rid, source, text, *, forge=None, batch_id=None, changes=None):
             )
 
         if status == "archived" and source == "forge":
-            raise HTTPException(409, "项目已归档")
+            raise HTTPException(410, "项目已归档")
         if source == "forge" and forge and forge.get("event_keys"):
             # Transport retries may change the batch, attempt, or wording.
             # Use the keys already stored with the inbox row, including failed

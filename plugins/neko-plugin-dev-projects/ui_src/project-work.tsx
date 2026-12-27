@@ -14,17 +14,18 @@ type WorkProps = {
   update: (change: ProjectChange) => Promise<boolean>;
 };
 
-function Brief({ label, text }: { label: "进展" | "下一步"; text: string }) {
+function Brief({ next = false, text }: { next?: boolean; text: string }) {
+  const label = next ? "下一步" : "进展";
   const [open, setOpen] = useState(false);
-  const long = text.length > (label === "下一步" ? 72 : 100) || text.split("\n").length > 2;
+  const long = text.length > (next ? 72 : 100) || text.split("\n").length > 2;
   // Preserve Markdown links. Only split a short plain opening sentence or line.
-  const lead = label === "进展" && !long && text.match(/^([^\n。！？]{1,34})(?:[。！？]|\n|$)/);
+  const lead = !next && !long && text.match(/^([^\n。！？]{1,34})(?:[。！？]|\n|$)/);
   const headline = lead && !/[\[\]\x60*_]/.test(lead[1]) ? lead[0].trim() : "";
   const rest = text.slice(headline.length).trim();
   return <div className="pr-brief">
     {headline && <h4>{headline}</h4>}
     {rest && <p className={long && !open ? "pr-preview" : undefined}>
-      {label === "下一步" && <strong>{label}</strong>}
+      {next && <strong>{label}</strong>}
       <Markdown compact={long && !open ? "label" : "links"} text={rest} />
     </p>}
     {long && <button aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -68,9 +69,9 @@ export function ProjectWork({ project, bridge, busy, update, recent = [] }: Work
       </div>
       {project.stale && <p className="pr-warn">进展可能已过时，请向负责人核实。</p>}
       {project.blocker && <p className="pr-blocker"><Markdown compact="links" text={project.blocker} /></p>}
-      <Brief label="进展" text={project.summary || project.goal} />
+      <Brief text={project.summary || project.goal} />
       <Tracks project={project} />
-      {project.next_step && <Brief label="下一步" text={project.next_step} />}
+      {project.next_step && <Brief next text={project.next_step} />}
       <OverviewMore project={project} recent={recent} checked={checked} />
     </div>
     {(project.stale || !!project.tasks.length) && <section className="pr-section">

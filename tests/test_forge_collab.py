@@ -445,19 +445,15 @@ async def test_multi_forge_config_secrets_api_and_domain_hooks(root):
             "intent": "dependency",
             "establish_baseline": False,
         }
-        result = await plugin.invoke_tool("watch_external", args)
+        assert not (await plugin.invoke_tool("watch_external", args))["ok"]
+        result = await plugin._watch_external(**args)
         assert [w["intent"] for w in result["bound"]] == ["dependency", "dependency"]
-        assert not (await plugin.invoke_tool("watch_external", {**args, "intent": "wrong"}))["ok"]
-        assert not (await plugin.invoke_tool("watch_external", {**args, "urls": []}))["ok"]
-        assert not (
-            await plugin.invoke_tool(
-                "watch_external", {**args, "urls": ["https://other.example.com/a/b/-/issues/3"]}
-            )
-        )["ok"]
         assert b"read-token" not in plugin.store.db_path.read_bytes()
         app = FastAPI()
         app.include_router(plugin.get_api_router())
         with TestClient(app) as client:
+            for invalid in ({"intent": "wrong"}, {"urls": []}, {"urls": ["https://other.example.com/a/b/-/issues/3"]}):
+                assert client.post("/forge/watches", json={**args, **invalid}).status_code in (400, 422)
             response = client.post("/forge/watches", json={**args, "intent": "mention_only"})
             assert response.json()["bound"][0]["intent"] == "mention_only"
             assert client.post("/forge/watches", json={**args, "intent": "wrong"}).status_code == 422
@@ -690,7 +686,8 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
         "line",
         "summary",
     }
-    assert any(e["payload"].get("review_state") == "CHANGES_REQUESTED" for e in events)
+    review = next(e for e in events if e["payload"].get("review_state") == "CHANGES_REQUESTED")
+    assert "要求修改" in review["summary"]
     runs[:] = [{"status": "completed", "conclusion": "success"}]
     assert (await sensor.poll_once())["new_events"] == 1
     assert store.find_watch(ref.key)["last_ci_status"] == "success"
@@ -1104,15 +1101,15 @@ async def test_digest_cache_invalidated_on_watch_poll_and_ack(root):
         src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "1", author="alice")
         calls = []
         plugin.ctx._invalidate_digest_cache = lambda: calls.append(1)
-        await plugin.invoke_tool("watch_external", {"target_id": "project:p1", "urls": [ref.web_url]})
+        await plugin._follow("add", [ref.web_url], project="p1")
         assert len(calls) == 1
         src.items[ref.key] = ItemSnapshot(ref, "t", "opened", "2", author="alice", user_notes_count=1)
         src.notes[ref.key] = [NoteItem(5, "bob", "reply", "2")]
         await plugin.sync_now()
         assert len(calls) == 2
-        await plugin.invoke_tool("ack_events", {"event_keys": [f"note:{ref.key}:5"]})
+        await plugin.on_delivery_settled("", {"target_id": "project:p1", "event_keys": [f"note:{ref.key}:5"], "status": "accepted"})
         assert len(calls) == 3
-        await plugin.invoke_tool("unwatch_external", {"target_id": "project:p1", "urls": [ref.web_url]})
+        await plugin._follow("remove", [ref.web_url], project="p1")
         assert len(calls) == 4
     finally:
         await host.close()
@@ -1271,7 +1268,7 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         source.items[ref.key] = ItemSnapshot(ref, "修复", "opened", "1", author="alice",
                                              head_sha="911b74bda5", pipeline_status="running")
         git.sensor.min_wakeup_interval_sec = 0
-        turn = LeadTurn(dev.ctx.runtime._projects, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
+        turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         assert "watch" not in turn.schemas
         assert "project_id" not in turn.schemas["follow_git"]["function"]["parameters"]["properties"]
         exposed = [x["function"]["name"] for x in host.schemas() if x["function"]["name"].endswith("follow_git")]
@@ -1579,7 +1576,7 @@ async def test_project_two_pr_updates_and_repeat_poll(root):
         refs = [WorkRef("github", "github.com", repo, "mr", num) for repo, num in (("org/app", 7), ("org/plugins", 3))]
         for ref in refs:
             source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha="abc")
-        turn = LeadTurn(dev.ctx.runtime._projects, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
+        turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         args = {"action": "add", "urls": [r.web_url for r in refs]}
         assert (await turn.invoke("follow_git", args, "add"))["ok"]
         assert (await turn.invoke("follow_git", args, "repeat"))["ok"]
@@ -1607,5 +1604,97 @@ async def test_project_two_pr_updates_and_repeat_poll(root):
         assert "新提交 def" in turns[1] and "自动检查已通过" in turns[1]
         assert "待触发 CI" not in turns[1] and "app!7" not in turns[1]
         assert (await git.sensor.poll_once())["new_events"] == 0
+
+        # A submitted review need not change the PR head, activity timestamp or comments.
+        async def reviews(ref, after_review_id):
+            if after_review_id:
+                return []
+            body = "感谢本次调整。" * 70 + "\n### 版本门禁\n1. **请检查最低版本**\n2. **移除过期包**\n3. **回执防环**"
+            return [NoteItem(123, "reviewer", body, "3", url=ref.web_url + "#review-123",
+                             review_state="CHANGES_REQUESTED")]
+
+        source.fetch_reviews_since = reviews
+        assert (await git.sensor.poll_once())["new_events"] == 2
+        async with asyncio.timeout(5):
+            while len(turns) < 3 or git.store.counts()["pending"]:
+                await asyncio.sleep(.02)
+        assert "请求修改" in turns[2] and "摘录" in turns[2]
+        assert "版本门禁" in turns[2] and "回执防环" in turns[2] and "请检查最低版本" in turns[2]
+        assert all(r.web_url + "#review-123" in turns[2] for r in refs)
+        assert len(turns) == 3
+        assert (await git.sensor.poll_once())["new_events"] == 0
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_poll_survives_exception_and_replies_to_bad_follow(root, monkeypatch):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        replies = []
+
+        async def publish(*args, **kwargs):
+            if "receipt" in kwargs:
+                replies.append(kwargs["receipt"])
+
+        monkeypatch.setattr(git, "_publish_watch_summaries", publish)
+        for bad in ({"urls": []}, {"urls": ["a"] * 21}, {"urls": ["a"], "when": "wrong"}):
+            await git.on_watch_requested("", {"target_id": "project:p", "request_id": "bad", **bad})
+        assert len(replies) == 3
+        assert all(r["request_id"] == "bad" and not r["result"]["ok"] and r["result"]["error"] for r in replies)
+        git._stop_event = asyncio.Event()
+        calls = []
+
+        async def poll():
+            if not calls:
+                raise RuntimeError("transient")
+            git._stop_event.set()
+            return {}
+
+        monkeypatch.setattr(git.sensor, "poll_once", poll)
+        monkeypatch.setattr(git, "_poll_delay", lambda errors=0: calls.append(errors) or .001)
+        await asyncio.wait_for(git._poll_loop(), 2)
+        assert calls == [1, 0]
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+async def test_poll_catches_up_on_wake_without_extra_checks(root, monkeypatch):
+    from types import SimpleNamespace
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        mod = sys.modules[git.__class__.__module__]
+        git._stop_event = asyncio.Event()
+        checks, waits = [], []
+        now = 0
+
+        async def poll():
+            checks.append(now)
+            if len(checks) == 2:
+                git._stop_event.set()
+            return {}
+
+        async def wait_for(coro, timeout):
+            nonlocal now
+            coro.close()
+            waits.append(timeout)
+            now += timeout if len(waits) == 1 else 3600
+            raise TimeoutError
+
+        async def publish():
+            pass
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mod, "time", SimpleNamespace(time=lambda: now))
+            patch.setattr(mod, "asyncio", SimpleNamespace(wait_for=wait_for, CancelledError=asyncio.CancelledError))
+            patch.setattr(git.sensor, "poll_once", poll)
+            patch.setattr(git, "_publish_watch_summaries", publish)
+            await git._poll_loop()
+        assert checks == [0, 3615]
+        assert waits == [15, 15]
     finally:
         await host.close()

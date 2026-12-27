@@ -11,7 +11,7 @@ export function Directories({ paths, change, disabled }: {
   return <div className="pr-directories">
     {paths.length > 0 && <small>填写运行 Neko 的电脑上的完整路径。首个目录默认使用，也可以选择其中的子仓库。</small>}
     {paths.map((path, index) => <div className="pr-directory" key={index}>
-      <input type="text" aria-label={`工作目录 ${index + 1}`} placeholder="/Users/me/Projects"
+      <input type="text" aria-label={`工作目录 ${index + 1}`} placeholder="/workspace"
         value={path} disabled={disabled} required pattern=".*\S.*" spellCheck={false}
         onChange={e => change(paths.map((item, i) => index === i ? e.target.value : item))} />
       {index === 0 ? <small>默认</small> :

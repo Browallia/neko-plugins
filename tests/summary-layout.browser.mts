@@ -68,13 +68,13 @@ test("the same update in a reminder and an overview, without any integration", a
   assert.equal(await links.first().getAttribute("href"), await links.last().getAttribute("href"));
   await page.locator(".pr-tracks summary").first().click();
   assert.doesNotMatch(await page.locator("#pair").innerText(), /https:|插件提醒|Git/);
-  for (const [width, theme] of [[1080, "light"], [320, "dark"]] as const) {
+  for (const [width, theme] of [[1080, "light"], [1080, "dark"], [390, "light"], [390, "dark"], [320, "dark"]] as const) {
     await page.setViewportSize({ width, height: 950 });
     await page.evaluate(value => { document.documentElement.dataset.resolvedTheme = value; }, theme);
     assert.deepEqual(await page.locator("#pair, .attention-card, .pr-work, .pr-track-line").evaluateAll(
       nodes => nodes.filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.className)), []);
     if (process.env.NEKO_PREVIEW_DIR) await page.locator("#pair").screenshot({
-      path: path.join(process.env.NEKO_PREVIEW_DIR, width === 1080 ? "result.png" : "phone.png"),
+      path: path.join(process.env.NEKO_PREVIEW_DIR, "update-" + width + "-" + theme + ".png"),
     });
   }
   assert.deepEqual(errors, []);

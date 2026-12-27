@@ -1,7 +1,6 @@
 """Read one explicitly named local Codex thread. Never resume or enumerate threads."""
 
 import json
-import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -10,6 +9,8 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from neko_plugin_sdk import redact_secrets
+
+from . import host
 
 
 def identifier(value):
@@ -94,7 +95,7 @@ def read(session_id, before=None):
     if before is not None and (type(before) is not int or not 0 < before < 2**63):
         raise HTTPException(422, "无效的会话位置")
     try:
-        home = Path(os.getenv("CODEX_HOME") or "~/.codex").expanduser().resolve()
+        home = host.ctx.runtime.codex_history_home()
         with _database(home, "state_5.sqlite") as db:
             fields = {col[1] for col in db.execute("PRAGMA table_info(threads)")}
             mode = "history_mode" if "history_mode" in fields else "'legacy'"

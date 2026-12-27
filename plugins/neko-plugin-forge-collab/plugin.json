@@ -2,13 +2,13 @@
   "schema_version": "2.0",
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
   "author": {
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.6.0",
+  "min_pa_version": "1.7.0",
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
@@ -45,7 +45,10 @@
     },
     {
       "event": "dev_projects.delivery_settled",
-      "handler": "on_delivery_settled"
+      "handler": "on_delivery_settled",
+      "receipt_for": [
+        "forge_collab.batch_ready"
+      ]
     },
     {
       "event": "dev_projects.watch_requested",
@@ -61,7 +64,10 @@
     "title": "快速上手与协作约定"
   },
   "bundled_skills": [
-    "skills/forge-collab.md"
+    {
+      "slug": "forge-collab",
+      "path": "skills/forge-collab.md"
+    }
   ],
   "digest": {
     "domain": "dev",
@@ -373,5 +379,13 @@
       "exposure": "secondary",
       "uses_network": true
     }
-  ]
+  ],
+  "event_labels": {
+    "dev_projects.delivery_settled": "项目接收动态的结果",
+    "dev_projects.branch_watch_requested": "项目请求关注开发分支",
+    "dev_projects.unwatch_requested": "项目请求取消 Git 关注",
+    "dev_projects.watch_requested": "项目请求关注 Git 动态",
+    "forge_collab.watches_updated": "Git 关注状态更新",
+    "forge_collab.batch_ready": "Git 协作新动态"
+  }
 }

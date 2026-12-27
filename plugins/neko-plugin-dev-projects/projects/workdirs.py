@@ -1,46 +1,20 @@
 """Small, on-demand directory observations. Do not return file contents or change branches."""
 
-import os
-import subprocess
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from neko_plugin_sdk import redact_secret_fields, redact_secrets
 
-from . import store
-
-
-def _git(path, *args):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="",
-               GIT_NO_LAZY_FETCH="1", GIT_CEILING_DIRECTORIES=str(path.parent))
-    return subprocess.check_output(
-        ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
-        env=env, cwd=path, timeout=2, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        text=True, errors="replace",
-    ).splitlines()
+from . import host, store
 
 
 def _repository(path, *, focused):
-    item = {"workdir": str(path)}
     try:
-        if _git(path, "rev-parse", "--show-toplevel") != [str(path)]:
-            raise ValueError
-        rows = _git(path, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
-                    "--ignore-submodules=all", "--untracked-files=normal")
-        fields = dict(row[2:].split(" ", 1) for row in rows if row.startswith("# "))
-        branch, sha = fields["branch.head"], fields["branch.oid"]
-        item.update(branch=None if branch == "(detached)" else branch,
-                    head=None if sha == "(initial)" else sha,
-                    dirty=any(not r.startswith("# ") for r in rows))
-        if focused:
-            branches = _git(path, "for-each-ref", "--count=21", "--sort=-committerdate",
-                            "--format=%(refname:strip=2)", "refs/heads/")
-            item.update(branches=branches[:20], more_branches=len(branches) > 20)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        item["error"] = "无法核实仓库状态，请检查目录和 Git 环境"
-    return item
+        facts = host.ctx.runtime.inspect_repository(path, branches=focused)
+    except (OSError, ValueError):
+        facts = {"error": "无法核实仓库状态，请检查目录和 Git 环境"}
+    return {"workdir": str(path), **facts}
 
 
 def inspect(pid, workdir):

@@ -5,8 +5,6 @@ import contextvars
 import json
 import re
 import sqlite3
-import subprocess
-from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
@@ -73,36 +71,13 @@ def branch_coordinates(workspace):
         return None
     if branch.startswith("release/") or redact_secrets(branch) != branch:
         return None
-    repo, tree = Path(workspace["repo"]), Path(workspace["path"])
-    if not (repo.is_absolute() and tree.is_absolute() and (tree / ".git").is_file()):
+    try:
+        info = host.ctx.runtime.inspect_repository(workspace["path"], source=workspace["repo"])
+    except (OSError, ValueError):
         return None
-
-    def git(path, *args):
-        return subprocess.check_output(
-            ["git", "-C", str(path), *args],
-            timeout=3,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-
-    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-    if (
-        git(tree, *common) != git(repo, *common)
-        or git(tree, "symbolic-ref", "--short", "HEAD") != branch
-    ):
+    if info["branch"] != branch:
         return None
-    origin = git(repo, "remote", "get-url", "origin")
-    match = re.fullmatch(
-        r"(?:(?:https?|ssh)://(?:[^/?#\s]*@)?([\w.-]+)(?::\d+)?/|(?:[\w.-]+@)?([\w.-]+):)"
-        r"([\w.-]+(?:/[\w.-]+)+)/?(?:[?#]\S*)?",
-        origin,
-    )
-    if not match:
-        return None
-    hostname = (match[1] or match[2]).lower()
-    name = match[3].removesuffix(".git")
-    if any(part in ("", ".", "..") for part in name.split("/")):
-        return None
+    hostname, name = info["host"], info["repo"]
     if redact_secrets(name) != name or redact_secrets(hostname) != hostname:
         return None
     forge = "github" if "github" in hostname.split(".") else "gitlab"
@@ -116,7 +91,7 @@ async def watch_branches(pid, items):
             continue
         try:
             coordinates = await asyncio.to_thread(branch_coordinates, task["workspace"])
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError):
             continue
         if coordinates:
             host.ctx.emit_domain_event(
@@ -127,8 +102,7 @@ async def watch_branches(pid, items):
 
 def settle(receipt, status):
     # This is a terminal receipt, not a recursive invocation of the source hook.
-    contextvars.Context().run(
-        host.ctx.emit_domain_event,
+    host.ctx.emit_domain_event(
         "dev_projects.delivery_settled",
         dict(receipt, status=status),
     )
@@ -139,7 +113,7 @@ def thread_batch(thread, batch_id, receipt, message):
         try:
             while pending:
                 key = next(iter(pending))
-                ack, text = pending[key]
+                ack, text, context = pending[key]
                 try:
                     cwd = await asyncio.to_thread(
                         desktop_bridge.native_thread_cwd, thread
@@ -152,16 +126,16 @@ def thread_batch(thread, batch_id, receipt, message):
                 except Exception:
                     status = "failed"
                 del pending[key]
-                settle(ack, status)
+                context.run(settle, ack, status)
         finally:
             _threads.pop(thread, None)
 
     if thread in _threads:
-        _threads[thread][1].setdefault(batch_id, (receipt, message))
+        _threads[thread][1].setdefault(batch_id, (receipt, message, contextvars.copy_context()))
     else:
-        pending = {batch_id: (receipt, message)}
+        pending = {batch_id: (receipt, message, contextvars.copy_context())}
         _threads[thread] = (
-            asyncio.create_task(drain(), context=contextvars.Context()),
+            asyncio.create_task(drain()),
             pending,
         )
 
@@ -204,7 +178,7 @@ async def batch(data, send):
     try:
         await send(pid, rid, "forge", text, forge=receipt, batch_id=batch_id, changes=changes)
     except HTTPException as exc:
-        status = "archived" if exc.status_code == 404 or exc.detail == "项目已归档" else "failed"
+        status = "archived" if exc.status_code in (404, 410) else "failed"
     except sqlite3.Error:
         status = "failed"
     else:

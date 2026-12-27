@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from backend.core import storage
 from backend.plugins.models import PluginError
-from neko_plugin_sdk import PluginContext
+from neko_plugin_sdk import PluginContext, RuntimeExecutionPort
 
 PACKAGE = REPO / "plugins" / DEV_PROJECTS
 SECRET = "sk-1234abcdefGH567890XYZ"
@@ -29,7 +29,8 @@ def rid():
 def project(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO))
     module = importlib.import_module(f"plugins.{DEV_PROJECTS}.plugin")
-    ctx = PluginContext(DEV_PROJECTS, {}, {}, None, data_dir=tmp_path)
+    runtime = RuntimeExecutionPort(_authorized={"runtime:repository", "runtime:codex_history"}.__contains__)
+    ctx = PluginContext(DEV_PROJECTS, {}, {}, None, data_dir=tmp_path, runtime=runtime)
     module.host.initialize(ctx)
     return module
 

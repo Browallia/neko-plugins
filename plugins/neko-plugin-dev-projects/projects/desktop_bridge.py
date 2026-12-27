@@ -1,10 +1,8 @@
 """Forge can target an existing native desktop conversation independently."""
 
 import asyncio
-import os
 import sqlite3
 from contextlib import closing
-from pathlib import Path
 
 from neko_plugin_sdk import redact_secrets
 
@@ -12,13 +10,15 @@ from . import host, store
 
 
 def native_thread_cwd(thread_id):
-    home = Path(os.getenv("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    home = host.ctx.runtime.codex_history_home()
     path = home / "state_5.sqlite"
     if not path.is_file() or path.is_symlink():
         raise sqlite3.OperationalError("桌面会话暂不可用")
     with closing(
         sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
     ) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
         row = db.execute(
             "SELECT archived,cwd FROM threads WHERE id=?", (thread_id,)
         ).fetchone()

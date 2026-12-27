@@ -55,11 +55,11 @@
       "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "2.0.6",
-      "min_pa_version": "1.6.0",
+      "latest_version": "2.0.7",
+      "min_pa_version": "1.7.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-2.0.6.tar.gz",
-      "sha256": "88f3c9b4016c4bf100948e668bd73b7c28d0554c3d420c245b921767ce9103b1"
+      "download_url": "dist/neko-plugin-dev-projects-2.0.7.tar.gz",
+      "sha256": "75c78c17894edaf029b6b56b4943ef8ed57bc3d13643ca99d21388d90b33ba91"
     },
     {
       "id": "neko-plugin-forge-collab",
@@ -67,11 +67,11 @@
       "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.3.4",
-      "min_pa_version": "1.6.0",
+      "latest_version": "0.3.5",
+      "min_pa_version": "1.7.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-forge-collab-0.3.4.tar.gz",
-      "sha256": "737da95b1470ebe4a0e04dd21abe34dcebf798b360ef06f2958e2bae6cbec8f4"
+      "download_url": "dist/neko-plugin-forge-collab-0.3.5.tar.gz",
+      "sha256": "6327ddefe7f20e16032c5ef68eb88067250630304053bae99a5811bdc4430c7e"
     },
     {
       "id": "neko-plugin-tunnel",

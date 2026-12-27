@@ -130,6 +130,21 @@ def _clean_first_sentence(text: str, limit: int = 84) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1].rstrip(" ,.;:，。；：") + "…"
 
 
+def _review_excerpt(body: str) -> str:
+    # Review introductions are often boilerplate. Preserve section titles and
+    # the first concrete change, without putting the entire review into a turn.
+    text = safe_text(body)
+    if len(text) <= 240:
+        return _clean_first_sentence(text, 240)
+    titles = re.findall(r"(?m)^(?:#{1,5}\s+|(?:[-*]|\d+\.)\s+\*\*)([^\n]+)", text)
+    points = [_clean_first_sentence(t.split("**", 1)[0], 48) for t in titles[:6]]
+    if len(points) < 3 and (bullet := re.search(r"(?m)^(?:[-*]|\d+\.)\s+([^\n]+)", text)):
+        detail = _clean_first_sentence(bullet.group(1), 100)
+        if not points or not any(detail.startswith(t) for t in points):
+            points.append(detail)
+    return "摘录：" + _clean_first_sentence(" / ".join(points) or text, 240)
+
+
 def _batch_intents(events: list[dict[str, Any]]) -> tuple[str, ...]:
     intents = {(ev.get("payload") or {}).get("intent") or ev.get("intent") for ev in events}
     return tuple(intent for intent in INTENTS if intent in intents)
@@ -160,7 +175,8 @@ def format_leader_batch(
                 text += f" ({loc})"
             if state := payload.get("review_state"):
                 text += f"（{_REVIEW_STATE_LABELS.get(str(state).upper(), '已评审')}）"
-            if excerpt := _clean_first_sentence(payload.get("excerpt") or ""):
+            excerpt = payload.get("review_excerpt") or _clean_first_sentence(payload.get("excerpt") or "")
+            if excerpt:
                 text += f"：{excerpt}"
         label = f"[{_KIND_LABELS.get(kind, '动态')}]"
         if url := payload.get("url"):
@@ -585,6 +601,7 @@ class ForgeSensor:
             ref,
             "comment_added",
             f"@{note.author} 批准了 {_tag(ref)}" if note.review_state == "APPROVED"
+            else f"@{note.author} 要求修改 {_tag(ref)}" if note.review_state == "CHANGES_REQUESTED"
             else f"@{note.author} 回复了 {_tag(ref)}",
             {
                 "note_id": note.note_id,
@@ -592,6 +609,7 @@ class ForgeSensor:
                 "location": note.location,
                 "mentioned": mentioned,
                 "review_state": note.review_state,
+                **({"review_excerpt": _review_excerpt(note.body)} if note.review_state and note.body else {}),
                 "excerpt": safe_text(note.body)[:400],
                 "url": note.url or snap.web_url or ref.web_url,
             },
@@ -678,7 +696,7 @@ class ForgeSensor:
                         watch["target_id"],
                         mr.ref,
                         "mr_discovered",
-                        f"{_tag(ref)} 产出新 MR !{mr.ref.iid}: {safe_text(mr.title)[:100]}",
+                        f"{_tag(ref)} 关联了 {_tag(mr.ref)}: {safe_text(mr.title)[:100]}",
                         {
                             "parent_ref": ref.key,
                             "sha": mr.head_sha,

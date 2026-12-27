@@ -4,25 +4,34 @@ import asyncio
 import json
 from uuid import uuid4
 
+import pytest
 from conftest import DEV_PROJECTS, enable, new_host
 
 from backend.agent import tools
 from backend.core import config, storage
 from backend.plugins import manager
-from backend.runtime import owned_tasks, runners, subtasks
+from backend.plugins.manifest import version_key
+from backend.runtime import runners, subtasks
+from backend.version import VERSION
 from neko_plugin_sdk import RunnerResult
+
+pytestmark = pytest.mark.skipif(
+    version_key(VERSION) < version_key("1.7.0"), reason="需要 Neko 1.7.0 的独立会话任务接口"
+)
 
 
 def test_two_projects_recover_results_only_in_the_correct_conversation(root, monkeypatch):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
     monkeypatch.setattr(config, "CODEX_BIN", "")
+    from backend.runtime import owned_tasks
+
     monkeypatch.setattr(owned_tasks, "_POLL", 0.05)
     calls = {}
     outcomes = []
 
     async def model(task, messages, progress, cancel, **kwargs):
         lead = task["_lead"]
-        history = calls.setdefault(lead.project, [])
+        history = calls.setdefault(lead.subject, [])
         history.append(str(messages))
         if len(history) == 1:
             response = await lead.invoke("dispatch_subtask", {
