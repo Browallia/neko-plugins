@@ -859,10 +859,11 @@ def test_host_080_install_ingest_and_agent_bridge(root, monkeypatch, kind, sourc
                             "arguments": args,
                         },
                     )
-                    assert response.status_code == 200 and response.json()["ok"], (
-                        response.text
-                    )
-                    return response.json()
+                    assert response.status_code == 200, response.text
+                    result = response.json()
+                    assert result["ok"], result
+                    assert result["_untrusted_external_data"] is True
+                    return result["data"]
 
                 summary = await invoke("health_get_summary", days=1)
                 assert summary["totals"]["steps"] == 8420

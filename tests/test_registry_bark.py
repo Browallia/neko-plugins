@@ -319,9 +319,22 @@ def test_bark_retries_only_connection_failures_on_self_hosted_servers(root, monk
     asyncio.run(scenario())
 
 
-def test_bark_event_prefixes_groups_and_attention_dedup(root, monkeypatch):
+@pytest.fixture
+def bark_delivery_root(root):
+    # Give Bark's own deduplication the same inputs at any time of day.
+    storage.set_settings(
+        {
+            "delivery_quiet_enabled": "false",
+            "delivery_dedup_hours": "0",
+            "delivery_daily_preset": "relaxed",
+        }
+    )
+    return root
+
+
+def test_bark_event_prefixes_groups_and_attention_dedup(bark_delivery_root, monkeypatch):
     async def scenario():
-        host = await new_host(root)
+        host = await new_host(bark_delivery_root)
         try:
             bark = await enable(host, BARK)
             await host.configure(
@@ -420,9 +433,11 @@ def test_bark_event_prefixes_groups_and_attention_dedup(root, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(root, monkeypatch):
+def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(
+    bark_delivery_root, monkeypatch
+):
     async def scenario():
-        host = await new_host(root)
+        host = await new_host(bark_delivery_root)
         try:
             bark = await enable(host, BARK)
             await host.configure(
