@@ -52,6 +52,10 @@ PERMISSIONS = {
         "订阅匹配 {scope} 的宿主事件。",
         "Subscribes to host events matching {scope}.",
     ),
+    "events:publish:": (
+        "向已订阅的插件发布 {scope} 事件。",
+        "Publishes {scope} events to subscribed plugins.",
+    ),
     "process:spawn:": (
         "由宿主管理启动 {scope} 进程。",
         "Starts {scope} under host process supervision.",
@@ -67,6 +71,22 @@ PERMISSIONS = {
     "runtime:invoke": (
         "调用宿主管理的模型运行时。",
         "Invokes the host-managed model runtime.",
+    ),
+    "runtime:owner": (
+        "在插件的独立会话中运行和查询任务。",
+        "Runs and lists tasks in the plugin's isolated sessions.",
+    ),
+    "runtime:repository": (
+        "查看本地 Git 仓库的分支、提交和修改状态。",
+        "Reads branches, commits, and change status in local Git repositories.",
+    ),
+    "runtime:codex_history": (
+        "只读查看用户指定的本机 Codex 会话历史。",
+        "Reads local Codex history for sessions specified by the user.",
+    ),
+    "continuation:signal": (
+        "向主会话报告已授权等待事项的结果，或撤回等待。",
+        "Reports results of authorized waits to the main session or withdraws them.",
     ),
     "attention:publish": ("向宿主发布提醒。", "Publishes attention items to the host."),
 }

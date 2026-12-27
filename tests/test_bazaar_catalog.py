@@ -144,9 +144,45 @@ def test_doc_url_rejects_outside_package_and_non_markdown(
         catalog._doc_url(package, page)
 
 
-def test_permission_summaries_reject_empty_scope(catalog):
-    with pytest.raises(ValueError, match="缺少双语权限说明：events:subscribe:"):
-        catalog.permission_summaries(["events:subscribe:"], "en")
+@pytest.mark.parametrize(
+    ("permission", "zh", "en"),
+    [
+        (
+            "runtime:owner",
+            "在插件的独立会话中运行和查询任务。",
+            "Runs and lists tasks in the plugin's isolated sessions.",
+        ),
+        (
+            "runtime:repository",
+            "查看本地 Git 仓库的分支、提交和修改状态。",
+            "Reads branches, commits, and change status in local Git repositories.",
+        ),
+        (
+            "runtime:codex_history",
+            "只读查看用户指定的本机 Codex 会话历史。",
+            "Reads local Codex history for sessions specified by the user.",
+        ),
+        (
+            "events:publish:forge_collab.review_ready",
+            "向已订阅的插件发布 forge_collab.review_ready 事件。",
+            "Publishes forge_collab.review_ready events to subscribed plugins.",
+        ),
+        (
+            "continuation:signal",
+            "向主会话报告已授权等待事项的结果，或撤回等待。",
+            "Reports results of authorized waits to the main session or withdraws them.",
+        ),
+    ],
+)
+def test_permission_summaries_cover_host_baseline(catalog, permission, zh, en):
+    assert catalog.permission_summaries([permission], "zh-CN") == [f"{permission} — {zh}"]
+    assert catalog.permission_summaries([permission], "en") == [f"{permission} — {en}"]
+
+
+@pytest.mark.parametrize("permission", ["events:subscribe:", "events:publish:"])
+def test_permission_summaries_reject_empty_scope(catalog, permission):
+    with pytest.raises(ValueError, match=f"缺少双语权限说明：{permission}"):
+        catalog.permission_summaries([permission], "en")
 
 
 def test_downloads_paginate_aggregate_and_fall_back(catalog, monkeypatch, capsys):

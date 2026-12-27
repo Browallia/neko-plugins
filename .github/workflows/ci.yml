@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: Browallia/neko-agent
-          ref: 1d06fd08e507a11ce8de4f58de2e8fd6576fc241
+          ref: ae5af08b0f40a4d88b80dd3eb4b0090173349aa2
           path: .ci-host
           persist-credentials: false
 
