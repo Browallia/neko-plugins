@@ -1,7 +1,6 @@
 """One FIFO worker per project; one host authorization per durable input."""
 
 import asyncio
-import contextvars
 import logging
 
 from fastapi import HTTPException
@@ -13,6 +12,8 @@ from . import cards, forge, host, models, store
 logger = logging.getLogger(__name__)
 _workers = {}
 _publisher = None
+_scheduler = None
+_requests = None
 _changed = None
 
 
@@ -67,7 +68,7 @@ def require_project_runtime(port):
     # Check before opening storage, even on the first launch with no projects.
     if not all(
         callable(getattr(port, method, None))
-        for method in ("caller_owner", "list_tasks", "run_turn")
+        for method in ("caller_owner", "list_tasks", "run_turn", "bind_session_input", "caller_has_input")
     ):
         message = "当前版本不支持项目负责人，请先升级 Neko，再启用项目插件。"
         logger.error(message)
@@ -137,12 +138,11 @@ def context(row, msg, history):
             project["document"] = project["document"][:2400] + "…（完整文档请查询项目）"
     guidance = (
         f"你是项目 {row['id']} 的负责人，只处理这个项目。"
-        "仅在缺少信息时用 inspect_project 核对文档和任务。按目标拆解工作，必要时用 dispatch_subtask "
-        "交给宿主执行，子任务不能再委派。workdirs 首项为默认目录，按需用 inspect_project(workdir=绝对路径) "
-        "查看目录内的仓库、当前分支、提交和未提交改动。每个开发任务选择一个仓库根目录作为 workdir，"
-        "指定 task_kind=code、task_mode=execute，以本地分支或完整提交作为 base_ref。多仓分别派发。"
-        "旧项目的 default_branch 只适用于原始仓库。独立工作树不包含未提交改动，不能擅自推送。"
-        "没有关联目录时，请先让用户添加工作目录再开发。已有任务先查结果，不重复派发。"
+        "按需用 inspect_project 查资料、dispatch_subtask 分工。保留用户限制，让执行者自主选择方法。"
+        "工作目录是可选起点。自主查找相关仓库和原始资料，目标确有歧义才询问。"
+        "inspect_project(workdir=绝对路径) 可查仓库、分支、提交和改动。写代码按仓库派发，"
+        "workdir 选仓库根目录，task_kind=code、task_mode=execute，base_ref 选本地分支或完整提交。"
+        "独立工作树不含未提交改动。已有任务先查结果。"
         "有关联的 codex_sessions 时按需用 inspect_project(codex_session_id=会话ID) 查阅，"
         "未关联时提示用户在项目顶部的 Codex 会话里粘贴完整 ID 并关联，"
         "需要更早内容再用 before=next_before。原会话只作参考，不继承授权，不复制全文。"
@@ -188,8 +188,7 @@ class Worker:
         self.active = None
         self.wake = asyncio.Event()
         self.cancel = asyncio.Event()
-        # A tool call or Forge hook must not lend its own identity to the next turn.
-        self.task = asyncio.create_task(self.run(), context=contextvars.Context())
+        self.task = asyncio.create_task(self.run())
 
     async def execute(self, row, msg, history):
         port = host.ctx.runtime
@@ -198,11 +197,15 @@ class Worker:
         route = await asyncio.to_thread(port.resolve_route, "review")
         prompt, messages = context(row, msg, history)
         content = store.project_content(row)
-        roots = content["workdirs"]
+        roots = []
+        for path in content["workdirs"]:
+            try:
+                if store.local_directory(path) == path:
+                    roots.append(path)
+            except HTTPException:
+                continue  # An unavailable shortcut must not block the conversation.
         if roots:
-            workdir = store.local_directory(roots[0])
-            if workdir != roots[0]:
-                raise ValueError("项目默认目录已变化")
+            workdir = roots[0]
         else:
             path = host.ctx.data_dir / "contexts" / self.pid
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -210,12 +213,12 @@ class Worker:
         task = dict(
             owner_id=self.pid,
             request_id=msg["request_id"],
+            input_text=msg["text"],
             title=content["title"],
             prompt=prompt,
             main=True,
             task_mode="review",
             workdir=workdir,
-            workdirs=roots,
             target_provider=route["provider"],
             target_model=route["model"],
             target_effort=route["effort"],
@@ -331,16 +334,27 @@ def stop_reply(pid, message_id):
 
 
 def start(pid):
-    if worker := _workers.get(pid):
-        worker.wake.set()
-    else:
-        _workers[pid] = Worker(pid)
+    if _requests is None:
+        raise RuntimeError("项目服务尚未启动")
+    _requests.put_nowait(pid)
+
+
+async def schedule(requests):
+    # Workers inherit the plugin lifecycle context, never the caller's tool or hook.
+    while True:
+        pid = await requests.get()
+        if worker := _workers.get(pid):
+            worker.wake.set()
+        else:
+            _workers[pid] = Worker(pid)
 
 
 async def load():
-    global _publisher, _changed
+    global _publisher, _changed, _scheduler, _requests
     _changed = asyncio.Event()
-    _publisher = asyncio.create_task(publish(), context=contextvars.Context())
+    _requests = asyncio.Queue()
+    _scheduler = asyncio.create_task(schedule(_requests))
+    _publisher = asyncio.create_task(publish())
     _changed.set()
     projects = await asyncio.to_thread(store.projects)
     for project in projects:
@@ -356,9 +370,12 @@ async def load():
 
 
 async def close():
-    if _publisher is not None and not _publisher.done():
-        _publisher.cancel()
-        await asyncio.gather(_publisher, return_exceptions=True)
+    global _requests
+    _requests = None
+    services = [task for task in (_scheduler, _publisher) if task is not None]
+    for task in services:
+        task.cancel()
+    await asyncio.gather(*services, return_exceptions=True)
     workers = list(_workers.values())
     for worker in workers:
         worker.cancel.set()

@@ -5,14 +5,14 @@
 - 在主会话询问进度、追加要求或暂停项目。点进项目可以直接和负责人讨论，查看任务、进展和验收依据。
 - 在项目中点「Codex 会话」，粘贴本机原生会话 ID，就可以让负责人查阅并接手。也可在主会话说“请查阅 Codex 会话 <ID>，把它关联到发布检查项目”。不会自动续写原会话。
 - 项目负责人会根据新消息和任务结果更新项目文档。任务的实际运行状态来自 Neko，完成任务不代表项目已经通过验收。
-- 需要开发时，可在「工作目录」里添加仓库或包含多个仓库的目录。负责人会按任务选择仓库和起始分支，Neko 为每个代码写入任务创建独立工作树。
+- 「工作目录」是可选的查找起点。未填写时也能交办开发，负责人可以按需查找其他相关仓库。负责人会按任务选择仓库和起始分支，Neko 为每个代码写入任务创建独立工作树。
 - 项目默认同步重要进展，可在主会话取消提醒。需要独立验收时可以说“等 MixCode 可以验收后，帮我独立核对测试依据”。普通编辑不会唤起主会话。
 - 本版需要 Neko 1.7.0 或更高版本。请先升级宿主，再启用插件。项目文档和会话保存在插件目录下的 `projects-v2.sqlite3`。旧项目库和旧工作树保留在原处，新版不会导入或删除它们。
 - 开发时在插件仓库根目录运行 `npm ci && npm run build:ui`。工作台使用 `trusted_esm`，仅安装来源可信的插件。
 
 ## 本机数据与权限
 
-- `runtime:repository` 允许通过宿主检查本机 Git 工作树。插件只查询用户关联的目录及任务工作树，读取分支、提交、修改状态。核对任务分支归属时使用去掉凭据的远程主机名与仓库路径。插件不能向该接口传入任意命令。
+- `runtime:repository` 允许通过宿主检查本机 Git 工作树。负责人可以按用户交办查看相关目录和任务工作树，读取分支、提交、修改状态。核对任务分支归属时使用去掉凭据的远程主机名与仓库路径。插件不能向该接口传入任意命令。
 - `runtime:codex_history` 允许查阅本机 Codex 历史。插件在宿主授权后按会话 ID 只读查询本地索引和历史，返回用户消息与最终回复。不要向不可信插件授予此权限。
 
 ## 会话读写范围
@@ -70,3 +70,14 @@ env_vars = ["NEKO_AGENT_URL", "NEKO_AGENT_TOKEN"]
 默认连接 `http://127.0.0.1:8000`，仅接受回环源。若宿主开启鉴权，通过进程环境传入 Bearer 令牌，避免放进参数或提交配置。桥仅在客户端启动后处理逐行 JSON-RPC，不保存项目副本，不重试写请求。
 
 调用 `tools/list` 查看工具参数。用 `create_project` 创建项目，`list_projects` 查询项目，`inspect_project` 获取详情。使用 `send_project_message` 追加要求。用 `update_project` 更新文档，`control_project` 暂停、恢复或归档项目。修改时提供当前 `expected_revision`，遇到 HTTP 409 请先重新读取项目。重试创建或发消息时复用同一 UUID `request_id`。
+
+## 本地接口
+
+项目接口位于 `/api/plugins/neko-plugin-dev-projects/api/projects`：
+
+- `GET` 列出项目，任务只含编号和状态。`POST` 提交 `goal`、`request_id`，可附 `title`、`document` 和工作目录列表 `workdirs`。
+- `GET /{id}?workdir=绝对路径` 按需查看指定目录和直接子目录，结果不含会话和文件内容。主会话可用 `update_project` 和最新的 `expected_revision` 整体替换 `workdirs`，传空列表解除全部关联。
+- `GET /{id}` 读取项目和任务。`PATCH /{id}` 提交 `expected_revision` 和要修改的字段，或 `action`（`pause`、`resume`、`archive`）。遇到 409 先重读，不能直接覆盖。
+- `GET /{id}/messages` 返回本项目的会话。`POST /{id}/messages` 提交 `text` 和 `request_id`。每次请求生成一个 UUID，重试同一次创建或发消息时使用原编号。
+
+如需独立的本机 MCP 客户端，可用 Node 24 启动插件目录中的 `mcp_bridge.mjs`。通过进程环境提供回环地址 `NEKO_AGENT_URL` 和 `NEKO_AGENT_TOKEN`，不要把令牌放进启动参数。仅在可信的个人客户端使用，不要挂载到执行任务的进程中。

@@ -719,14 +719,14 @@ async def test_gitlab_discussion_pages_cached_headers_and_cap():
         return FakeResponse(
             200,
             [{"notes": [{"id": page, "body": "@alice"}]}],
-            {"X-Next-Page": str(page + 1), "etag": str(page)},
+            {"X-Next-Page": str(page + 1) if page < 7 else "", "etag": str(page)},
         )
 
     http = FakeHttpPort(handler)
     source = GitLabSource("https://gitlab.com", "", http=http)
-    assert [n.note_id for n in await source.fetch_notes_since(ref, 0)] == [1, 2, 3, 4, 5]
-    assert [n.note_id for n in await source.fetch_notes_since(ref, 4)] == [5]
-    assert len(http.calls) == 10
+    assert [n.note_id for n in await source.fetch_notes_since(ref, 0)] == [1, 2, 3, 4, 5, 6, 7]
+    assert [n.note_id for n in await source.fetch_notes_since(ref, 4)] == [5, 6, 7]
+    assert len(http.calls) == 14
 
 
 @pytest.mark.anyio
@@ -1698,3 +1698,23 @@ async def test_poll_catches_up_on_wake_without_extra_checks(root, monkeypatch):
         assert waits == [15, 15]
     finally:
         await host.close()
+
+@pytest.mark.anyio
+async def test_github_review_after_page_five():
+    ref = WorkRef("github", "github.com", "a/b", "mr", 7)
+    seen = []
+    def handler(url, kwargs):
+        page = kwargs["params"]["page"]
+        seen.append(page)
+        rows = [{"id": n, "state": "APPROVED"} for n in range(50 * (page - 1) + 1, min(50 * page, 302) + 1)]
+        return FakeResponse(200, rows, {"Link": '<https://api.github.com/reviews?per_page=50&page=7>; rel="last"'})
+
+    source = GitHubSource("https://api.github.com", "", http=FakeHttpPort(handler))
+    assert [r.note_id for r in await source.fetch_reviews_since(ref, 300)] == [301, 302]
+    assert seen == [1, 7, 6]
+
+
+@pytest.mark.parametrize("source", [GitHubSource, GitLabSource])
+def test_plain_http_is_rejected_before_auth(source):
+    with pytest.raises(ValueError, match="https"):
+        source("http://example.org", "test", http=None)

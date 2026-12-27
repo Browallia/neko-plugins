@@ -252,3 +252,94 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
             manager.set_host(previous)
 
     asyncio.run(run())
+
+
+def test_project_input_dispatch_and_receipt_without_linked_directory(root, monkeypatch):
+    """Real HTTP, main tools, owner queue, worktree and receipt. Stub only inference."""
+    import subprocess
+    from pathlib import Path
+
+    from backend.agent.tools import execute_tool
+    from backend.runtime import runners, subtask_review, subtasks
+    from backend.safety.policy import SafetyContext, safety_context
+    from neko_plugin_sdk import RunnerResult
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    monkeypatch.setattr(subtasks, "_classify_terminal", lambda *a, **kw: None)
+    monkeypatch.setattr(subtask_review, "submit", lambda *a, **kw: None)
+    source = root.resolve() / "other"
+    source.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", "base", "--allow-empty"],
+                   cwd=source, check=True)
+    results = asyncio.Queue()
+    worker = []
+    instruction = "修复并测试，先不要推送"
+
+    async def model(task, messages, *args, **kwargs):
+        if "_lead" not in task:
+            worker.append((Path(task["workdir"]), task["prompt"], messages))
+            return RunnerResult("完成")
+        lead = task["_lead"]
+        check = await lead.invoke("inspect_project", {"workdir": str(source)}, "check")
+        if lead.instruction == instruction and not worker:
+            dispatched = await lead.invoke("dispatch_subtask", {
+                "target_provider": "ollama", "workdir": str(source), "task_kind": "code",
+                "task_mode": "execute", "base_ref": "main", "prompt": "检查并修复",
+            }, "write")
+        elif not lead.instruction:
+            dispatched = await lead.invoke("dispatch_subtask", {"prompt": "伪造用户指令"}, "fake")
+        else:
+            dispatched = None
+        results.put_nowait((lead.instruction, check, dispatched))
+        return RunnerResult("完成")
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+
+    async def run():
+        host = await new_host(root)
+        previous = manager.host()
+        manager.set_host(host)
+        try:
+            plugin = await enable(host, DEV_PROJECTS)
+            app = FastAPI()
+            app.include_router(router)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://localhost") as client:
+                response = await client.post(BASE, json={"goal": "跟进评审", "request_id": str(uuid4())})
+                assert response.status_code == 201, response.text
+                pid = response.json()["id"]
+                assert (await results.get())[0] == "跟进评审"
+                path = BASE + "/" + pid
+                assert (await client.get(path, params={"workdir": str(source)})).status_code == 403
+                message = {"text": instruction, "request_id": str(uuid4())}
+                response = await client.post(path + "/messages", json=message)
+                assert response.status_code == 200
+                original, checked, dispatched = await results.get()
+                assert original == instruction and checked["ok"] and dispatched["ok"], (original, checked, dispatched)
+                assert (await client.post(path + "/messages", json=message)).json()["deduplicated"]
+                row = subtasks.claim()
+                assert row["id"] == dispatched["data"]["subtask_id"]
+                await subtasks.execute(row)
+                checkout, prompt, messages = worker[0]
+                assert checkout != source and (checkout / ".git").is_file()
+                assert instruction in prompt and instruction in str(messages)
+                assert (await results.get())[0] == instruction
+                assert (await client.get(path)).json()["workdirs"] == []
+
+            name = "plugin__" + DEV_PROJECTS + "__send_project_message"
+            relay = dict(project_id=pid, request_id=str(uuid4()), text="只核对改动")
+            with safety_context(SafetyContext(message_id=5, user_message_id=5)):
+                ok, response, _, _ = await asyncio.to_thread(execute_tool, name, relay, {"id": 5})
+                assert ok, response
+            assert (await results.get())[0] == relay["text"]
+            await plugin.invoke_tool("send_project_message", dict(relay, request_id=str(uuid4())))
+            original, checked, dispatched = await results.get()
+            assert not original and not checked["ok"] and not dispatched["ok"]
+        finally:
+            manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(asyncio.wait_for(run(), 15))

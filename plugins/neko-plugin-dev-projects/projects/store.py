@@ -288,6 +288,13 @@ def create(body, source):
 def create_once(body, source):
     fields = body.model_dump(exclude={"request_id"})
     fingerprint = hashlib.sha256(encode(fields).encode()).hexdigest()
+    # Bind before publication. Never take the host writer under the plugin writer.
+    pid = "proj-" + uuid4().hex
+    if source in ("user", "neko"):
+        with database() as db:
+            exists = db.execute("SELECT 1 FROM projects WHERE create_id=?", (body.request_id,)).fetchone()
+        if not exists:
+            host.ctx.runtime.bind_session_input(pid, body.request_id, redact_secrets(body.goal))
     with database(True) as db:
         prior = db.execute(
             "SELECT * FROM projects WHERE create_id=?", (body.request_id,)
@@ -309,7 +316,6 @@ def create_once(body, source):
                 criteria=[],
             )
         )
-        pid = "proj-" + uuid4().hex
         db.execute(
             """INSERT INTO projects(id,create_id,fingerprint,revision,status,content,updated_at)
                VALUES(?,?,?,1,'running',?,?)""",
@@ -320,6 +326,8 @@ def create_once(body, source):
 
 
 def enqueue(pid, rid, source, text, *, forge=None, batch_id=None, changes=None):
+    if source in ("user", "neko"):
+        host.ctx.runtime.bind_session_input(pid, rid, redact_secrets(text))
     with database(True) as db:
         status = load(db, pid)["status"]
 
@@ -456,6 +464,20 @@ def update(pid, body, *, owner=False, decision=None):
             raise HTTPException(409, "项目已更新，请刷新后再修改")
         check_evidence(pid, changes)
     receipts = []
+    archive_ref = None
+    if body.action == "archive":
+        with database() as db:
+            row = load(db, pid)
+            if owner or row["status"] == "archived" or body.expected_revision != row["revision"]:
+                raise HTTPException(409, "项目已更新，请刷新后再修改")
+            follow_row = db.execute("SELECT wait_ref FROM project_follows WHERE project_id=?", (pid,)).fetchone()
+            archive_ref = follow_row[0] if follow_row else None
+        if archive_ref and not host.ctx.continuations.cancel(archive_ref):
+            raise HTTPException(409, "暂时无法取消后续动作，请重试")
+    if decision:
+        decision_id = str(uuid4())
+        if body.action != "pause":
+            host.ctx.runtime.bind_session_input(pid, decision_id, redact_secrets(decision))
     with database(True) as db:
         row = load(db, pid)
         status = row["status"]
@@ -477,9 +499,9 @@ def update(pid, body, *, owner=False, decision=None):
             insert(
                 db,
                 pid,
-                str(uuid4()),
+                decision_id,
                 "decision",
-                f"{content['blocker']}\n决定：{decision}",
+                decision,
                 status="done" if body.action == "pause" else "queued",
             )
         previous = content["summary"]
@@ -498,8 +520,8 @@ def update(pid, body, *, owner=False, decision=None):
         if body.action == "archive":
             status = "archived"
             pending = db.execute("DELETE FROM project_follows WHERE project_id=? RETURNING wait_ref", (pid,)).fetchone()
-            if pending and pending[0] and not host.ctx.continuations.cancel(pending[0]):
-                raise HTTPException(409, "暂时无法取消后续动作，请重试")
+            if (pending[0] if pending else None) != archive_ref:
+                raise HTTPException(409, "关注已变化，请重新查看")
             db.execute("DELETE FROM project_announcements WHERE project_id=?", (pid,))
             receipts = [
                 json.loads(r[0])

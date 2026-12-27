@@ -12,6 +12,7 @@ from backend.core import config, storage
 from backend.plugins import manager
 from backend.plugins.manifest import version_key
 from backend.runtime import runners, subtasks
+from backend.safety.policy import SafetyContext, safety_context
 from backend.version import VERSION
 from neko_plugin_sdk import RunnerResult
 
@@ -52,10 +53,11 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
         manager.set_host(host)
 
         async def main(name, **args):
-            result = await asyncio.to_thread(
-                tools.execute_tool, f"plugin__{DEV_PROJECTS}__{name}", args, {"id": 1},
-                request_approval=lambda *_: None,
-            )
+            with safety_context(SafetyContext(message_id=1, user_message_id=1)):
+                result = await asyncio.to_thread(
+                    tools.execute_tool, f"plugin__{DEV_PROJECTS}__{name}", args, {"id": 1},
+                    request_approval=lambda *_: None,
+                )
             assert result[0], result[1]
             return result[1]
 
@@ -175,11 +177,15 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
         host = await new_host(root)
         manager.set_host(host)
         try:
-            plugin = await enable(host, DEV_PROJECTS)
-            created = await plugin.invoke_tool("create_project", {
-                "goal": "跨仓开发", "workdirs": [str(parent), str(repos[1])],
-            })
-            assert created["ok"], created
+            await enable(host, DEV_PROJECTS)
+            # The second repo is outside the only configured directory.
+            with safety_context(SafetyContext(message_id=1, user_message_id=1)):
+                ok, created, _, _ = await asyncio.to_thread(
+                    tools.execute_tool, f"plugin__{DEV_PROJECTS}__create_project",
+                    {"goal": "跨仓开发", "workdirs": [str(parent)]}, {"id": 1},
+                    request_approval=lambda *_: None,
+                )
+            assert ok, created
             await asyncio.wait_for(finished.wait(), timeout=10)
             assert len(results) == 2 * len(tasks) and all(r["ok"] for r in results), results
             trees = set()

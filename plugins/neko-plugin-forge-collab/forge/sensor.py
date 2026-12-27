@@ -761,7 +761,8 @@ class ForgeSensor:
                 add("new_commit", "mr_updated", f"新提交 {sha[:10]}")
             if changed and snap.pipeline_status == "failed":
                 add("ci_fail", "mr_attention", f"流水线失败（{sha[:10]}）")
-            if (changed and snap.pipeline_status == "success" and watch["last_ci_status"] != "success"
+            if (changed and snap.pipeline_status == "success"
+                    and (watch["last_ci_status"] != "success" or sha != watch["last_head_sha"])
                     and (watch.get("follow_mode") or watch["last_ci_status"] in ("running", "failed", "pending"))):
                 add("ci_success", "mr_updated", f"自动检查已通过（{sha[:10]}）")
             if snap.unmergeable and not watch["last_unmergeable"]:

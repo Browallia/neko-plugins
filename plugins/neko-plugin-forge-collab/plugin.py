@@ -23,7 +23,7 @@ from neko_plugin_sdk import (
 )
 
 from .forge.sensor import DEFAULT_BOTS, ForgeSensor, _tag
-from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource
+from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _clean_host
 from .forge.store import ForgeStore
 from .forge.types import (
     INTENTS,
@@ -108,6 +108,11 @@ class ForgeCollabPlugin(PluginBase):
         self._card_events = {}
         self.sources: dict[SourceKey, ForgeSource] = {}
         self._last_watch_digests: dict[str, str] = {}
+
+    def validate_config(self, config):
+        for name in ("gitlab_base_url", "github_base_url", "peer_presence_url"):
+            if url := str(config.get(name) or "").strip():
+                _clean_host(url, require_https=True)
 
     def _invalidate_digest(self) -> None:
         invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
@@ -337,19 +342,21 @@ class ForgeCollabPlugin(PluginBase):
             merge_only = watch["intent"] == "dependency"
             matched = [e for e in events if not merge_only or e["kind"] == "mr_merged"]
             if matched:
-                summary = (watch["ref_key"] + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
+                ref = WorkRef.parse(watch["ref_key"])
+                link = f"[{_tag(ref)}]({ref.web_url})"
+                prefix = link if len(link) <= 300 else _tag(ref)
+                summary = (prefix + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
                 event_id = hashlib.sha256(matched[0]["event_key"].encode()).hexdigest()
                 if target_id.startswith("personal:"):
-                    result = self.ctx.continuations.signal(target_id.split(":")[1],
+                    result = await asyncio.to_thread(self.ctx.continuations.signal, target_id.split(":")[1],
                         event_id=event_id, summary=summary)
                     if result == "retry":
                         return False
                 else:
                     if not self.ctx.attention or self.ctx.attention.closed:
                         return False
-                    self.ctx.attention.upsert(f"{target_id}:{event_id[:24]}", level="followup", revision=1,
-                                              title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary,
-                                              deep_link=WorkRef.parse(watch["ref_key"]).web_url)
+                    await asyncio.to_thread(self.ctx.attention.upsert, f"{target_id}:{event_id[:24]}", level="followup", revision=1,
+                                              title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary)
                 if watch["follow_mode"] == "once":
                     await asyncio.to_thread(self.store.remove_watch, watch["ref_key"], target_id=target_id)
                 else:
@@ -375,7 +382,8 @@ class ForgeCollabPlugin(PluginBase):
         routed = self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
         if not routed:
             short_target = target_id.removeprefix("project:").removeprefix("thread:")[:12]
-            self._upsert_decision_card(
+            await asyncio.to_thread(
+            self._upsert_decision_card,
                 f"batch:{target_id}",
                 title=f"Git 新动态（会话 {short_target}）",
                 events=events,
@@ -490,8 +498,8 @@ class ForgeCollabPlugin(PluginBase):
                 continue
             if await asyncio.to_thread(self.store.find_watch, ref.key, include_ignored=True):
                 continue
-            me = await self.sensor.ensure_identity(source)
             try:
+                me = await self.sensor.ensure_identity(source)
                 snap = await source.fetch_item(ref)
             except Exception:
                 continue
@@ -506,12 +514,17 @@ class ForgeCollabPlugin(PluginBase):
                         continue
                 except ValueError:
                     continue
-            await self.sensor.bind(target_id, ref, intent=intent)
+            try:
+                await self.sensor.bind(target_id, ref, intent=intent)
+            except (ValueError, PluginHttpError, TimeoutError, OSError) as exc:
+                logger.warning("未能自动关注 %s，已跳过：%s", _tag(ref), safe_text(str(exc))[:120])
+                continue
             self._invalidate_digest()
             await self._publish_watch_summaries({target_id})
 
     async def _publish_unassigned(self, events: list[dict[str, Any]]) -> None:
-        self._upsert_decision_card(
+        await asyncio.to_thread(
+            self._upsert_decision_card,
             "unassigned:inbox",
             title="未关联会话的 Git 通知",
             events=events,
@@ -522,7 +535,8 @@ class ForgeCollabPlugin(PluginBase):
         )
 
     async def _publish_exhausted(self, events: list[dict[str, Any]]) -> None:
-        self._upsert_decision_card(
+        await asyncio.to_thread(
+            self._upsert_decision_card,
             "exhausted:delivery",
             title="会话通知未能送达",
             events=events,
@@ -719,7 +733,7 @@ class ForgeCollabPlugin(PluginBase):
         if action == "remove":
             if not old:
                 return {"status": "absent"}
-            if target.startswith("personal:") and not self.ctx.continuations.cancel(target.split(":")[1]):
+            if target.startswith("personal:") and not await asyncio.to_thread(self.ctx.continuations.cancel, target.split(":")[1]):
                 raise ValueError("暂时无法取消，请重试")
             await asyncio.to_thread(self.store.remove_watch, ref.key, target_id=target)
             return {"status": "removed", "ref_key": ref.key}
@@ -760,10 +774,15 @@ class ForgeCollabPlugin(PluginBase):
                 if result.get("new_events"):
                     self._invalidate_digest()
                 await self._publish_watch_summaries()
-                return {k: result[k] for k in ("ok", "new_events", "error") if k in result}
-            return {"ok": False, "error": safe_text(f"未知工具：{name}")}
-        except (ValueError, KeyError, TypeError, PluginHttpError) as exc:
-            return {"ok": False, "error": safe_text(str(exc))}
+                response = {k: result[k] for k in ("ok", "new_events", "error") if k in result}
+                if not response.get("ok"):
+                    response["skipped"] = "poll_unavailable"
+                return response
+            return {"ok": False, "skipped": "invalid_tool", "error": safe_text(f"未知工具：{name}")}
+        except (PluginHttpError, TimeoutError) as exc:
+            return {"ok": False, "skipped": "upstream", "error": safe_text(str(exc))}
+        except ValueError as exc:
+            return {"ok": False, "skipped": "invalid_arguments", "error": safe_text(str(exc))}
 
     async def sync_now(self) -> ActionResult:
         if self.sensor is None:

@@ -160,7 +160,7 @@ async def watch(pid, body, remove=False):
         try:
             return await asyncio.wait_for(waiter, timeout=20)
         except TimeoutError:
-            return {"ok": False, "status": "pending", "error": "已提交，尚未确认。可在项目中查看结果。"}
+            return {"ok": False, "skipped": "pending", "status": "pending", "error": "已提交，尚未确认。可在项目中查看结果。"}
     finally:
         _watch_receipts.pop(key, None)
 

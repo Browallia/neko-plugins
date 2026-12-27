@@ -11,6 +11,7 @@ Design invariants:
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -28,7 +29,7 @@ from .types import (
     valid_branch,
 )
 
-_MAX_NOTE_PAGES = 5
+_MAX_NOTE_PAGES = 100
 logger = logging.getLogger(__name__)
 
 
@@ -107,11 +108,11 @@ class GitLabSource:
         allow_private: bool = True,
     ):
         self.base_url = base_url.strip().rstrip("/")
-        self.host = _clean_host(self.base_url)
+        self.host = _clean_host(self.base_url, require_https=True)
         self._api_base = f"{self.base_url}/api/v4"
         self._token = token
         self._http = http
-        self._allow_private = allow_private
+        self._allow_private = allow_private and self.host.split(":")[0].rstrip(".") != "gitlab.com"
         self._etag = _ETagCache()
 
     async def aclose(self) -> None:
@@ -266,9 +267,18 @@ class GitLabSource:
                         )
                     )
             next_page = (_header(headers, "x-next-page") or "").strip()
-            if not next_page.isdigit() or int(next_page) <= page:
+            if next_page:
+                if not next_page.isdigit() or int(next_page) <= page:
+                    raise PluginHttpError("GitLab 返回了无效的讨论分页，稍后重试")
+                page = int(next_page)
+            elif len(discussions) == 50:
+                page += 1
+            else:
                 break
-            page = int(next_page)
+        else:
+            # New replies may be attached to old discussions. Never advance a
+            # cursor on partial data, even when the upstream pagination loops.
+            raise PluginHttpError("GitLab 讨论分页超过检查上限，未更新进度")
         items.sort(key=lambda n: n.note_id)
         return items
 
@@ -341,11 +351,11 @@ class GitHubSource:
         allow_private: bool = False,
     ):
         self.base_url = base_url.strip().rstrip("/")
-        api_host = _clean_host(self.base_url)
+        api_host = _clean_host(self.base_url, require_https=True)
         self.host = web_host.lower() or api_host.removeprefix("api.")
         self._token = token
         self._http = http
-        self._allow_private = allow_private
+        self._allow_private = allow_private and api_host.split(":")[0].rstrip(".") not in {"api.github.com", "github.com"}
         self._etag = _ETagCache()
 
     async def aclose(self) -> None:
@@ -372,7 +382,7 @@ class GitHubSource:
         if resp.status_code == 304:
             cached = self._etag.payload_for(cache_key)
             if cached is not None:
-                return cached, resp.headers
+                return cached
             headers.pop("If-None-Match", None)
             resp = await self._http.get(
                 url,
@@ -385,7 +395,7 @@ class GitHubSource:
         if resp.status_code >= 400:
             raise PluginHttpError(_friendly_http_error("GitHub", resp.status_code))
         data = resp.json()
-        self._etag.put(cache_key, _header(resp.headers, "etag"), data)
+        self._etag.put(cache_key, _header(resp.headers, "etag"), (data, resp.headers))
         return data, resp.headers
 
     async def probe_identity(self) -> str:
@@ -523,15 +533,35 @@ class GitHubSource:
                 return WorkRef("github", self.host, repo, "mr", row["number"])
         return None
 
-    async def _paginate_comments(self, path: str) -> list[dict[str, Any]]:
-        collected: list[dict[str, Any]] = []
-        for page in range(1, _MAX_NOTE_PAGES + 1):
-            rows, _ = await self._get(path, params={"per_page": 50, "page": page})
-            if not rows:
-                break
-            collected.extend(rows)
+    async def _paginate_comments(self, path: str, cursor: int) -> list[dict[str, Any]]:
+        # GitHub lists these endpoints oldest first. Only take page numbers
+        # from Link, never follow an arbitrary URL with the user's credentials.
+        async def fetch(page):
+            return await self._get(path, params={"per_page": 50, "page": page})
+
+        first, headers = await fetch(1)
+        link = _header(headers, "link") or ""
+        last = re.search(r'<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"', link)
+        collected = list(first)
+        if last and int(last[1]) > 1:
+            end = int(last[1])
+            for page in range(end, 1, -1):
+                if end - page >= _MAX_NOTE_PAGES - 1:
+                    raise PluginHttpError("GitHub 评论分页超过检查上限，未更新进度")
+                rows, _ = await fetch(page)
+                collected.extend(rows)
+                if cursor and rows and all(isinstance(r.get("id"), int) and r["id"] <= cursor for r in rows):
+                    break
+            collected.sort(key=lambda row: row.get("id") or 0)
+            return collected
+        rows = first
+        for page in range(2, _MAX_NOTE_PAGES + 1):
             if len(rows) < 50:
-                break
+                return collected
+            rows, _ = await fetch(page)
+            collected.extend(rows)
+        if len(rows) == 50:
+            raise PluginHttpError("GitHub 评论分页超过检查上限，未更新进度")
         return collected
 
     async def fetch_notes_since(
@@ -539,7 +569,7 @@ class GitHubSource:
     ) -> list[NoteItem]:
         """Use independent cursors for issue comments vs PR inline review comments."""
         items: list[NoteItem] = []
-        issue_comments = await self._paginate_comments(f"repos/{ref.repo}/issues/{ref.iid}/comments")
+        issue_comments = await self._paginate_comments(f"repos/{ref.repo}/issues/{ref.iid}/comments", after_note_id)
         for row in issue_comments:
             nid = row.get("id")
             if isinstance(nid, int) and nid > after_note_id:
@@ -554,7 +584,7 @@ class GitHubSource:
                 )
         if ref.kind == "mr":
             review_comments = await self._paginate_comments(
-                f"repos/{ref.repo}/pulls/{ref.iid}/comments"
+                f"repos/{ref.repo}/pulls/{ref.iid}/comments", after_review_note_id
             )
             for row in review_comments:
                 nid = row.get("id")
@@ -581,7 +611,7 @@ class GitHubSource:
     async def fetch_reviews_since(self, ref: WorkRef, after_review_id: int) -> list[NoteItem]:
         if ref.kind != "mr":
             return []
-        rows = await self._paginate_comments(f"repos/{ref.repo}/pulls/{ref.iid}/reviews")
+        rows = await self._paginate_comments(f"repos/{ref.repo}/pulls/{ref.iid}/reviews", after_review_id)
         reviews = []
         for row in rows:
             rid = row.get("id")

@@ -22,8 +22,10 @@ def inspect(pid, workdir):
     if not isinstance(workdir, str) or not workdir.strip():
         raise HTTPException(422, "请提供工作目录")
     path = Path(workdir)
-    if not path.is_absolute() or not any(path.is_relative_to(d) for d in project["workdirs"]):
-        raise HTTPException(403, "请在项目关联的目录内查询")
+    if not path.is_absolute() or path.parent == path:
+        raise HTTPException(403, "请指定具体的本机目录")
+    if not any(path.is_relative_to(d) for d in project["workdirs"]) and not host.ctx.runtime.caller_has_input():
+        raise HTTPException(403, "请在当前交办的会话中查询其他目录")
     if ".." in path.parts or ".git" in path.parts or str(path) != store.local_directory(workdir):
         raise HTTPException(403, "请选择真实的项目目录")
     # Inspect one level only. Descend into a named folder on a subsequent request.
