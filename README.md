@@ -50,6 +50,8 @@
 
 ## 极简开发入门
 
+> **提交 PR 前必读**：向本仓库提交插件新增或升级 PR 前，请先阅读 **[`docs/DEVELOPMENT.md`（PR 红线与提 PR 前自我评审清单）](docs/DEVELOPMENT.md#pr-红线与提-pr-前自我评审清单)** 并完成一次自我评审，提交时请如实勾选 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)。
+
 ### 5 条核心开发约定
 
 1. **只走官方 SDK**：Python 插件入口继承 `neko_plugin_sdk.PluginBase`，所有出站请求走 `ctx.http`，禁止导入 `backend.*` 或裸用 `requests` / `httpx`。纯外观主题使用 `static_theme`，不带代码入口或权限。
