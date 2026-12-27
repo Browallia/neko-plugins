@@ -68,7 +68,7 @@ _REMINDER = {
 _KIND_LABELS = {
     "comment_added": "新评论",
     "mr_discovered": "新 PR/MR",
-    "mr_updated": "待触发 CI",
+    "mr_updated": "合并请求更新",
     "mr_attention": "需关注",
     "mr_merged": "已合入",
     "item_closed": "已关闭",
@@ -119,7 +119,8 @@ def _infer(snap: ItemSnapshot, me: str) -> str:
 
 
 def _tag(ref: WorkRef) -> str:
-    return f"{ref.repo.rsplit('/', 1)[-1]}{'!' if ref.kind == 'mr' else '#'}{ref.iid}"
+    marker = "!" if ref.forge == "gitlab" and ref.kind == "mr" else "#"
+    return f"{ref.repo.rsplit('/', 1)[-1]}{marker}{ref.iid}"
 
 
 def _clean_first_sentence(text: str, limit: int = 84) -> str:

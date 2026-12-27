@@ -1595,7 +1595,17 @@ async def test_project_two_pr_updates_and_repeat_poll(root):
         assert (await git.sensor.poll_once())["new_events"] == 0
         cards = [m for m in projects.api.messages(pid)["items"] if m.get("changes")]
         assert len(cards) == len(turns) == 1
+        assert "app#7" in turns[0] and "plugins#3" in turns[0]
         assert {c["ref"] for c in cards[0]["changes"]} == {r.key for r in refs}
         assert len(git.store.list_watches()) == 2
+        for ref in refs:
+            source.items[ref.key] = replace(source.items[ref.key], head_sha="def", pipeline_status="success")
+        assert (await git.sensor.poll_once())["new_events"] == 4
+        async with asyncio.timeout(5):
+            while len(turns) < 2 or git.store.counts()["pending"] or projects.store.read(pid)["status"] != "idle":
+                await asyncio.sleep(.02)
+        assert "新提交 def" in turns[1] and "自动检查已通过" in turns[1]
+        assert "待触发 CI" not in turns[1] and "app!7" not in turns[1]
+        assert (await git.sensor.poll_once())["new_events"] == 0
     finally:
         await host.close()

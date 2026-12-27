@@ -67,11 +67,11 @@
       "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.3.3",
+      "latest_version": "0.3.4",
       "min_pa_version": "1.6.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-forge-collab-0.3.3.tar.gz",
-      "sha256": "84b39f7f2275392b5dc0de5b84def955a6575d038733a7dca51672ecad9e66d8"
+      "download_url": "dist/neko-plugin-forge-collab-0.3.4.tar.gz",
+      "sha256": "737da95b1470ebe4a0e04dd21abe34dcebf798b360ef06f2958e2bae6cbec8f4"
     },
     {
       "id": "neko-plugin-tunnel",
