@@ -50,6 +50,9 @@ jobs:
       - name: Check plugin registry and archives
         run: python scripts/build_registry.py --check
 
+      - name: Check bilingual Bazaar catalog
+        run: python scripts/build_catalog.py --check
+
       - name: Check plugin development redlines
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
