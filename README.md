@@ -30,7 +30,7 @@
 | [**Git 协作**](plugins/neko-plugin-forge-collab/README.md) | `0.3.5` | `1.7.0` | 跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
-| [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.1` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |
+| [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.2` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.1` | `1.3.0` | 用 Cloudflare Tunnel 或 Tailscale 一键把家里的 Neko 映射到公网 HTTPS，手机扫码就能连 |
 
 安装「研发项目」或「Git 协作」前，请先将 Neko 升级到 1.7.0 或更高版本。
@@ -52,6 +52,8 @@
 ---
 
 ## 极简开发入门
+
+> **提交 PR 前必读**：向本仓库提交插件新增或升级 PR 前，请先阅读 **[`docs/DEVELOPMENT.md`（PR 红线与提 PR 前自我评审清单）](docs/DEVELOPMENT.md#pr-红线与提-pr-前自我评审清单)** 并完成一次自我评审，提交时请如实勾选 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)。
 
 ### 5 条核心开发约定
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import secrets
+import shutil
 import stat
 import tomllib
 
@@ -205,6 +206,113 @@ def test_codex_catalog_auth_and_isolation(root, monkeypatch, wire, auth_type):
                 sentinel.stat().st_mtime_ns == stamp
                 and sentinel.read_text() == "unchanged"
             )
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("trigger", ["poll", "tool", "settings", "in_flight"])
+def test_codex_health_check_recreates_missing_profile(root, monkeypatch, trigger):
+    from backend.runtime.adapters.base import RuntimeHealth
+    from backend.runtime.adapters.codex import CodexAppServerAdapter
+
+    probe_started = asyncio.Event()
+    finish_probe = asyncio.Event()
+    pause_probe = False
+
+    async def probe(adapter):
+        home = adapter.profile.codex_home
+        if pause_probe:
+            probe_started.set()
+            await finish_probe.wait()
+        if all((home / f).is_file() for f in ("config.toml", "models_catalog.json")):
+            return RuntimeHealth(True, "ready", "隔离配置已就绪")
+        return RuntimeHealth(False, "unavailable", "隔离配置缺失")
+
+    monkeypatch.setattr(CodexAppServerAdapter, "probe_health", probe)
+
+    async def run():
+        nonlocal pause_probe
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN, "registry" if trigger == "tool" else "local")
+            pid = "my-gateway"
+            await plugin._save([entry("codex-cli-profile")])
+            provider = plugin.instances[pid]
+            original = provider.create_runner()
+            models = provider.models
+            home = original.profile.codex_home
+            assert registry.plugin_routes()[pid] == ["sample"]
+
+            # A healthy routine refresh reuses the original adapter.
+            assert (await registry.refresh_provider(pid)).status == "ready"
+            assert provider.create_runner() is original
+            shutil.rmtree(home)
+
+            if trigger == "poll":
+                assert (await registry.refresh_provider(pid)).status == "unavailable"
+                assert provider.create_runner() is original
+                assert pid not in registry.plugin_routes()
+                assert (await registry.refresh_provider(pid)).status == "ready"
+            elif trigger == "settings":
+                await manager.action(PLUGIN, "health_check_all")
+            else:
+                if trigger == "in_flight":
+                    pause_probe = True
+                    pending = asyncio.create_task(registry.refresh_provider(pid))
+                    await asyncio.wait_for(probe_started.wait(), 2)
+                    explicit = asyncio.create_task(
+                        plugin.invoke_tool("custom_provider_test", {"id": pid})
+                    )
+                    await asyncio.sleep(0)
+                    pause_probe = False
+                    finish_probe.set()
+                    assert (await pending).status == "unavailable"
+                    result = await explicit
+                else:
+                    result = await plugin.invoke_tool("custom_provider_test", {"id": pid})
+                assert result == {
+                    "ok": True,
+                    "status": "ready",
+                    "detail": "隔离配置已就绪",
+                }
+
+            assert provider.create_runner() is not original
+            assert provider.models == models
+            assert registry.plugin_routes()[pid] == ["sample"]
+            assert (await registry.get_adapter(pid).inner.probe_health()).available
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_provider_test_redacts_health_detail(root, monkeypatch):
+    from backend.runtime.adapters.base import RuntimeHealth
+    from backend.runtime.adapters.codex import CodexAppServerAdapter
+
+    registered = "vault-credential"
+    unregistered = "sk-proj-" + secrets.token_hex(16)
+
+    async def probe(_):
+        return RuntimeHealth(
+            False, "unavailable", f"隔离配置缺失 {registered} api_key={unregistered}"
+        )
+
+    monkeypatch.setattr(CodexAppServerAdapter, "probe_health", probe)
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin.ctx.secret_vault.set("provider_my-gateway_api_key", registered)
+            await plugin._save([entry("codex-cli-profile")])
+            assert await plugin.invoke_tool("custom_provider_test", {"id": "my-gateway"}) == {
+                "ok": False,
+                "status": "unavailable",
+                "detail": "隔离配置缺失 [已脱敏] api_key=[已脱敏]",
+            }
         finally:
             await manager.close()
 

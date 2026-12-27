@@ -15,6 +15,8 @@ from neko_plugin_sdk import (
     ProviderDescriptor,
     ProviderHealth,
     ViewPayload,
+    redact,
+    redact_secrets,
 )
 
 from . import auth, discovery
@@ -94,14 +96,20 @@ class Provider:
             models = await discovery.discover(self.entry, self.ctx.secret_vault, self.ctx.http)
             if self.models and not models:
                 raise ValueError("empty model refresh")
+            if self.entry["protocol"] == "codex-cli-profile" and (
+                models != self.models
+                or self.adapter is None
+                or self.status != "ready"
+                or self.probe_requested
+            ):
+                self.probe_requested = False
+                # The factory restores the same isolated home used by existing runners.
+                self.adapter = self.ctx.codex_profiles.create_adapter(
+                    codex_profile.profile(self.entry, models)
+                )
         except Exception:
             self.status = "degraded"
             raise
-        if models != self.models and self.entry["protocol"] == "codex-cli-profile":
-            # Same isolated home: the next app-server process reads the refreshed catalog.
-            self.adapter = self.ctx.codex_profiles.create_adapter(
-                codex_profile.profile(self.entry, models)
-            )
         self.models = models
         self.checked = time.time()
         return models
@@ -137,7 +145,7 @@ class Provider:
                 health = ProviderHealth(False, "unavailable", "无法连接模型服务")
             except ValueError:
                 health = ProviderHealth(False, "unconfigured", "请检查凭证", True)
-        self.probe_requested = False
+            self.probe_requested = False
         self.status = health.status
         return health
 
@@ -264,10 +272,18 @@ class CustomProvidersPlugin(PluginBase):
         )
         return ActionResult(True, "刷新完成")
 
+    async def _probe_provider(self, pid):
+        provider = self.instances[pid]
+        provider.probe_requested = True
+        health = await self.ctx.refresh_runtime_provider(pid)
+        if provider.entry["protocol"] == "codex-cli-profile" and provider.probe_requested:
+            # The registry may have joined a refresh already probing the old adapter.
+            health = await self.ctx.refresh_runtime_provider(pid)
+        return health
+
     async def health_check_all(self):
-        for p in self.instances.values():
-            p.probe_requested = True
-        return await self.refresh_all_models()
+        await asyncio.gather(*(self._probe_provider(pid) for pid in self.instances))
+        return ActionResult(True, "刷新完成")
 
     def rows(self):
         return [
@@ -289,9 +305,12 @@ class CustomProvidersPlugin(PluginBase):
             pid = args["id"]
             if pid not in self.instances:
                 return {"ok": False}
-            self.instances[pid].probe_requested = True
-            health = await self.ctx.refresh_runtime_provider(pid)
-            return {"ok": health.available, "status": health.status}
+            health = await self._probe_provider(pid)
+            return {
+                "ok": health.available,
+                "status": health.status,
+                "detail": redact_secrets(redact(health.detail)),
+            }
         async with self.lock:
             entries = dict(self.entries)
             if name == "custom_provider_upsert":

@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-custom-providers",
   "name": "接入自定义 AI 模型",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "将 OpenAI 或 Anthropic 兼容服务、本机运行的模型或独立 Codex 配置，添加到 Neko 的模型选择器。",
   "author": {
     "name": "Neko contributors"

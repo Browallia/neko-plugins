@@ -20,6 +20,7 @@
   - [3. 独立工作台隔离与 `HostBridge v1`](#3-独立工作台隔离与-hostbridge-v1)
   - [4. 其余能力速查规范](#4-其余能力速查规范)
 - [本地测试与发布闭环](#本地测试与发布闭环)
+- [PR 红线与提 PR 前自我评审清单](#pr-红线与提-pr-前自我评审清单)
 
 ---
 
@@ -265,3 +266,39 @@ python3 scripts/build_registry.py --check
 2. **生成归档与索引**：运行 `python3 scripts/build_registry.py`（自动排除 `ui_src/`、`node_modules/`、`__pycache__/` 与隐藏目录）并用 `--check` 复核。
 3. **全量回归**：跑通 `ruff`、`pytest`、`npm run test:ui` 与 `npm run test:layout`，确认 `test_sdk_boundary.py` 0 违规。
 4. **宿主核验**：在 Neko 插件详情页更新或通过单插件目录/`registry.json` 安装（若开发仓执行过 `npm ci`，本地目录安装请填单个插件目录 `plugins/<plugin-id>`，切勿填含 `node_modules/` 的仓库根目录），核对 SHA-256 与功能正常。
+
+---
+
+## PR 红线与提 PR 前自我评审清单
+
+向本仓库提交新增插件、功能升级或协议改动 PR 前，请结合以下四条硬红线完成一次完整自我评审（并与 [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) 逐项对应）：
+
+### 1. 宿主版本与清单红线
+
+- **`min_pa_version` 与已发布宿主能力严格对齐**：`plugin.json` 中声明的所有 `capabilities`、`permissions`、事件模式、SDK 接口与宿主回调，必须在 `min_pa_version` 对应的**已发布**宿主版本中真实存在。**严禁**超前声明宿主尚未合入或未升 `VERSION` 的新权限与新特性（跨仓联动须先在 `neko-agent` 定稿合入并升级宿主版本，再提交插件仓 PR）。
+- **最小权限与工具命名约束**：仅声明插件真实使用的最小能力与最小权限集合（拒绝无依据的通配符放权）；所有对话工具强制声明 `"exposure": "secondary"`，且全名 `plugin__<plugin-id>__<tool-name>` 严格 **≤ 64 字符**。
+
+### 2. 事件总线与进程安全红线
+
+- **严禁破坏事件防环因果链**：插件内**严禁**通过创建空 `contextvars.Context()`（例如 `contextvars.Context().run(...)`）等方式清空或重置上下文，以绕过宿主事件总线的因果链与防环保护。
+- **严守 SDK 与进程/数据边界**：所有宿主交互必须通过 `neko_plugin_sdk` 公开端口完成，**严禁**导入 `backend.*`、裸用 HTTP 客户端、私自拉起阻塞或不受托管的子进程（白名单二进制仅可通过 `ctx.services` 启动），亦**严禁**绕过宿主授权直接读写宿主或其他外部应用的敏感数据库、密钥库或越权目录。
+
+### 3. 打包与 `dist/` 不可变纪律
+
+- **三处版本号严格一致**：仓库根 `README.md`（官方插件一览表）、`plugins/<plugin-id>/plugin.json`、`registry.json` 三处的 `version` 与 `min_pa_version` 必须完全一致。
+- **`dist/` 仅保留正式发布归档**：历史版本 `.tar.gz` 一经发布即不可删除或覆写；同时**严禁在 `dist/` 中混入 PR 迭代期未发布的中间 `.tar.gz` 废包**（同一 PR 反复修订时应保持单一目标版本，合入前清理掉迭代期残余的中间版本归档）。
+- **全绿验证门禁**：每次改动提交前，必须本地完整通过 `python3 scripts/build_registry.py`（及 `--check`）、`ruff check plugins scripts tests` 与 `pytest -q`（含 `tests/test_sdk_boundary.py`）；若改动前端工作台，同步通过 `npm run build:ui` 与 `npm run test:ui`。
+
+### 4. 配置页与文档纪律
+
+- **配置页保持极简**：默认展开区只保留主路径必填项，低频与进阶参数折叠进 `advanced` / `x-collapsed`；禁止在表单 `description` 或辅助文案中堆砌长篇教程、大段 JSON 示例或源码。
+- **文档分离与配图合规**：用户图文教程放在 `plugins/<plugin-id>/docs/`，开发者接入与维护说明放在 `plugins/<plugin-id>/README.md`；**严禁**携带占位图、SVG 或未脱敏隐私截图上架，配图必须使用 ASCII 文件名且满足体积限制（单图 ≤ 1 MiB、单插件配图总计 ≤ 6 MiB）。
+
+### 提 PR 前快速自审清单
+
+- [ ] `min_pa_version` 与已发布宿主版本真实能力对齐，未提前声明未发布权限或宿主接口。
+- [ ] 清单坚持最小权限原则，工具全部为 `"exposure": "secondary"` 且全名 ≤ 64 字符。
+- [ ] 未清空 `contextvars.Context()` 绕过事件防环，未越过 SDK 边界私拉阻塞子进程或读写敏感外部库。
+- [ ] `README.md`、`plugin.json`、`registry.json` 三处版本号一致，`dist/` 无历史篡改、无 PR 中间废包。
+- [ ] `scripts/build_registry.py --check`、`ruff`、`pytest`（及前端 `build:ui`/`test:ui`）全部通过。
+- [ ] 配置页极简无长教程/源码；用户教程与开发文档分离，无占位图/SVG，配图满足 ASCII 命名与体积限制。
