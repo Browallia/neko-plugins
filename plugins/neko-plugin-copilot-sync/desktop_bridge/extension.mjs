@@ -10,6 +10,8 @@ const AGENT_HOME =
 const BRIDGE_CONFIG_PATH = join(AGENT_HOME, "desktop_bridge.json");
 const NEKO_BASE_URL = (process.env.NEKO_BASE_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 
+const READ_ONLY_BLOCKED_TOOLS = new Set(["edit", "create", "write", "apply_patch"]);
+
 function readToken() {
     try {
         const p = join(AGENT_HOME, "token");
@@ -97,9 +99,6 @@ function extractSessionUuid(toolResult) {
     return match ? match[0] : "";
 }
 
-const session = await joinSession();
-const sessionId = session.sessionId;
-
 let role = "unknown";
 let stopped = false;
 let streamRunning = false;
@@ -108,13 +107,46 @@ const earlyBuffer = [];
 const MAX_EARLY_BUFFER = 400;
 
 let inFlightNekoTurns = 0;
+let pendingAdditionalContext = "";
+let activeSandbox = "workspace-write";
+let installedToolsDigest = "";
 let manualUserText = "";
 let manualAssistantReply = "";
 
+const session = await joinSession({
+    hooks: {
+        onUserPromptSubmitted: async () => {
+            if (stopped || (role !== "main" && role !== "child")) return;
+            if (!pendingAdditionalContext) return;
+            const ctx = pendingAdditionalContext;
+            pendingAdditionalContext = "";
+            return { additionalContext: ctx };
+        },
+        onPreToolUse: async (input) => {
+            if (stopped || (role !== "main" && role !== "child")) return;
+            if (activeSandbox !== "read-only") return;
+            if (role === "main" && inFlightNekoTurns === 0) return;
+            const tname = String(input?.toolName || "").toLowerCase();
+            if (READ_ONLY_BLOCKED_TOOLS.has(tname)) {
+                return {
+                    permissionDecision: "deny",
+                    permissionDecisionReason: "当前 Neko 轮次处于只读沙箱模式，已阻止文件写入。",
+                };
+            }
+        },
+    },
+});
+const sessionId = session.sessionId;
+
 const FORWARDED_EVENTS = new Set([
     "assistant.turn_start",
+    "assistant.reasoning_delta",
     "assistant.message_delta",
     "assistant.message",
+    "assistant.usage",
+    "session.usage_info",
+    "subagent.started",
+    "subagent.completed",
     "tool.execution_start",
     "tool.execution_complete",
     "session.idle",
@@ -128,12 +160,74 @@ function queueEventPost(payload) {
         .catch(() => {});
 }
 
+async function syncNekoTools(toolDefs, digest) {
+    if (!Array.isArray(toolDefs)) return;
+    const targetDigest = typeof digest === "string" ? digest : JSON.stringify(toolDefs);
+    if (targetDigest === installedToolsDigest) return;
+    const registered = toolDefs
+        .filter((t) => t && typeof t.name === "string" && t.name)
+        .map((t) => ({
+            name: t.name,
+            description: t.description || "",
+            parameters: t.parameters || { type: "object", properties: {} },
+            skipPermission: t.skipPermission !== false,
+            handler: async (args) => {
+                try {
+                    const out = await nekoPost("/api/internal/copilot-bridge/tool-call", {
+                        session_id: sessionId,
+                        tool_name: t.name,
+                        arguments: args && typeof args === "object" ? args : {},
+                    });
+                    return typeof out?.text === "string" ? out.text : JSON.stringify(out || {});
+                } catch (err) {
+                    return JSON.stringify({ ok: false, error: String(err?.message || err) });
+                }
+            },
+        }));
+    try {
+        await session.setTools(registered);
+        installedToolsDigest = targetDigest;
+    } catch {
+        // Keep existing toolset if runtime rejects dynamic tool replacement.
+    }
+}
+
+async function handlePermissionRequested(data) {
+    const requestId = typeof data?.requestId === "string" ? data.requestId : "";
+    const reqObj = data?.permissionRequest && typeof data.permissionRequest === "object" ? data.permissionRequest : {};
+    if (!requestId) return;
+    if (role === "main" && inFlightNekoTurns === 0) return;
+    try {
+        const res = await nekoPost("/api/internal/copilot-bridge/permission", {
+            session_id: sessionId,
+            request_id: requestId,
+            permission_request: reqObj,
+        });
+        if (!res?.handled || !res?.decision) return;
+        const result =
+            res.decision === "approve-once"
+                ? { kind: "approve-once", approvedInteractively: true }
+                : { kind: "reject", feedback: res.reason || "Neko 安全策略已拒绝该操作" };
+        await session.rpc.permissions.handlePendingPermissionRequest({
+            requestId,
+            result,
+        });
+    } catch {
+        // Request may have been resolved interactively in Desktop UI first; ignore cleanly.
+    }
+}
+
 function attachListeners() {
     if (unsubscribe) return;
     unsubscribe = session.on((event) => {
         if (stopped || role === "ignored") return;
         const type = event?.type || "";
         const data = event?.data && typeof event.data === "object" ? event.data : {};
+
+        if (type === "permission.requested" && (role === "main" || role === "child")) {
+            void handlePermissionRequested(data);
+            return;
+        }
 
         if (role === "main") {
             if (type === "user.message") {
@@ -185,6 +279,7 @@ function attachListeners() {
 
         if (role === "main" && type === "session.idle" && inFlightNekoTurns > 0) {
             inFlightNekoTurns = Math.max(0, inFlightNekoTurns - 1);
+            activeSandbox = "workspace-write";
         }
 
         queueEventPost(compact);
@@ -202,15 +297,21 @@ function detachListeners() {
     }
 }
 
-async function maybeSwitchModelAndEffort(model, effort) {
+async function maybeConfigureModel(model, effort, contextTier) {
+    const opts = {};
+    if (effort) opts.reasoningEffort = effort;
+    if (contextTier === "default" || contextTier === "long_context") {
+        opts.contextTier = contextTier;
+    }
     if (model && model !== "auto" && model !== "default") {
         try {
             const cur = await session.rpc.model.getCurrent();
-            if (cur?.modelId !== model) {
-                await session.rpc.model.switchTo({ modelId: model });
+            if (cur?.modelId !== model || Object.keys(opts).length > 0) {
+                await session.setModel(model, opts);
+                return;
             }
         } catch {
-            // Keep current desktop model if requested model ID isn't switchable.
+            // Fall back to granular RPC calls below.
         }
     }
     if (effort) {
@@ -228,18 +329,32 @@ async function handleCommand(cmd) {
     if (cmd.type === "send") {
         const prompt = typeof cmd.prompt === "string" ? cmd.prompt : "";
         if (!prompt) return;
-        await maybeSwitchModelAndEffort(cmd.model || "", cmd.effort || "");
+        if (Array.isArray(cmd.tools)) {
+            await syncNekoTools(cmd.tools, cmd.tools_digest || "");
+        }
+        await maybeConfigureModel(cmd.model || "", cmd.effort || "", cmd.context_tier || "");
+        if (typeof cmd.sandbox === "string" && cmd.sandbox) {
+            activeSandbox = cmd.sandbox;
+        }
+        if (typeof cmd.additional_context === "string" && cmd.additional_context.trim()) {
+            pendingAdditionalContext = cmd.additional_context;
+        }
         if (role === "main") {
             inFlightNekoTurns += 1;
             manualUserText = "";
             manualAssistantReply = "";
         }
         try {
-            await session.send({
+            const sendOpts = {
                 prompt,
                 mode: cmd.mode === "immediate" ? "immediate" : "enqueue",
-            });
+            };
+            if (Array.isArray(cmd.attachments) && cmd.attachments.length > 0) {
+                sendOpts.attachments = cmd.attachments;
+            }
+            await session.send(sendOpts);
         } catch (err) {
+            pendingAdditionalContext = "";
             if (role === "main") {
                 inFlightNekoTurns = Math.max(0, inFlightNekoTurns - 1);
             }
@@ -261,6 +376,9 @@ async function handleCommand(cmd) {
         }
         if (cmd.effort) {
             kickoff.reasoning_effort = cmd.effort;
+        }
+        if (cmd.context_tier === "default" || cmd.context_tier === "long_context") {
+            kickoff.context_tier = cmd.context_tier;
         }
         try {
             const res = await session.rpc.tools.execute({
@@ -403,6 +521,12 @@ async function bootstrap() {
             if (nextRole === "main" || nextRole === "child") {
                 role = nextRole;
                 unwatchFile(BRIDGE_CONFIG_PATH);
+                if (typeof res?.sandbox === "string" && res.sandbox) {
+                    activeSandbox = res.sandbox;
+                }
+                if (Array.isArray(res?.tools) && res.tools.length > 0) {
+                    await syncNekoTools(res.tools, res.tools_digest || "");
+                }
                 while (earlyBuffer.length > 0) {
                     queueEventPost(earlyBuffer.shift());
                 }

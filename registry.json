@@ -35,7 +35,7 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-copilot-sync-0.2.0.tar.gz",
-      "sha256": "3c2abe449f42049fbdee4ea73edf2a9eafd2860366a4ae9fa529b131132dc25e"
+      "sha256": "9525be92188539e8e310f3bf3c0ac8e887fbf80c2c83aa1d5d7169bbd129c5a4"
     },
     {
       "id": "neko-plugin-custom-providers",
