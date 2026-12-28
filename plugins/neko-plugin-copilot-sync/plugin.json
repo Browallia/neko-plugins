@@ -1,0 +1,107 @@
+{
+  "schema_version": "2.0",
+  "id": "neko-plugin-copilot-sync",
+  "name": "Copilot Desktop 会话同步",
+  "version": "0.1.0",
+  "description": "汇总 Neko 隔离目录中的 GitHub Copilot 会话与用量，一键安装 Copilot Desktop 官方 Canvases 同步面板并按需转正导出会话。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "1.5.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:CopilotSyncPlugin",
+    "timeout_sec": 15
+  },
+  "capabilities": [
+    "tools",
+    "ui_slots"
+  ],
+  "permissions": [
+    "storage:own",
+    "host:info"
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "copilot_home_override": {
+        "type": "string",
+        "title": "隔离 Copilot 目录（可选）",
+        "description": "留空时自动读取 Neko 默认的隔离目录，避免污染桌面端原会话列表。",
+        "default": "",
+        "maxLength": 512,
+        "x-group": "同步目录",
+        "x-tier": "advanced"
+      },
+      "desktop_extensions_dir": {
+        "type": "string",
+        "title": "桌面端扩展目录（可选）",
+        "description": "留空时默认安装到当前用户目录的 .copilot/extensions/neko-copilot-sync。",
+        "default": "",
+        "maxLength": 512,
+        "x-group": "同步目录",
+        "x-tier": "advanced"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "sync_status",
+      "description": "查看 Neko 隔离目录内的 Copilot 会话数量、累计用量及 Copilot Desktop 官方 Canvas 扩展安装状态。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "export_session",
+      "description": "将指定的 Neko 隔离 Copilot 会话按需转正导出到用户目录，供 Copilot Desktop 原生 --resume 接管。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "要导出的 Neko 隔离 Copilot 会话 ID",
+            "minLength": 8,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "mode": "status_panel"
+    },
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "check_sync_status",
+          "label": "检测同步状态",
+          "style": "secondary",
+          "tier": "primary",
+          "requires_configured": false
+        },
+        {
+          "id": "install_canvas_extension",
+          "label": "安装或更新 Desktop Canvas 扩展",
+          "style": "primary",
+          "tier": "primary",
+          "requires_configured": false
+        }
+      ]
+    }
+  ]
+}

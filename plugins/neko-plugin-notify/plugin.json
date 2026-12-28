@@ -1,0 +1,429 @@
+{
+  "schema_version": "2.0",
+  "id": "neko-plugin-notify",
+  "name": "通用安卓多通道推送",
+  "version": "0.1.0",
+  "description": "面向安卓手机（深度适配小米 HyperOS 自动化与 Tasker）的多通道提醒插件，支持飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 与通用 Webhook。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "1.5.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:NotifyPlugin",
+    "timeout_sec": 15
+  },
+  "capabilities": [
+    "channel",
+    "hooks",
+    "tools",
+    "ui_slots"
+  ],
+  "permissions": [
+    "network:loopback",
+    "network:private",
+    "network:outbound:*",
+    "secrets:own",
+    "storage:own",
+    "events:subscribe:subtask.*",
+    "events:subscribe:approval.required",
+    "events:subscribe:decision.required",
+    "events:subscribe:todo.due",
+    "events:subscribe:echo.due",
+    "events:subscribe:dreaming.report_ready"
+  ],
+  "config_schema": {
+    "type": "object",
+    "required": [
+      "enabled_channels"
+    ],
+    "properties": {
+      "enabled_channels": {
+        "type": "array",
+        "title": "启用的推送通道",
+        "description": "可勾选一个或多个通道。小米国行推荐飞书、企业微信或钉钉以复用系统级通道，纯自建可选 ntfy 或 Gotify。",
+        "default": [
+          "feishu"
+        ],
+        "uniqueItems": true,
+        "x-widget": "multiselect",
+        "x-group": "推送通道",
+        "x-tier": "primary",
+        "items": {
+          "type": "string",
+          "enum": [
+            "feishu",
+            "wecom",
+            "dingtalk",
+            "serverchan",
+            "pushdeer",
+            "ntfy",
+            "gotify",
+            "webhook"
+          ],
+          "x-enum-labels": {
+            "feishu": "飞书群机器人（小米系统级直达）",
+            "wecom": "企业微信机器人（小米系统级直达）",
+            "dingtalk": "钉钉群机器人（小米系统级直达）",
+            "serverchan": "Server酱推送",
+            "pushdeer": "PushDeer 推送",
+            "ntfy": "ntfy 私有自建推送",
+            "gotify": "Gotify 私有自建推送",
+            "webhook": "通用结构化 Webhook"
+          }
+        }
+      },
+      "feishu_webhook_url": {
+        "type": "string",
+        "title": "飞书机器人地址",
+        "description": "在飞书群自定义机器人页面复制完整的 HTTPS 回调地址。",
+        "maxLength": 512,
+        "x-secret": true,
+        "x-group": "飞书配置",
+        "x-tier": "primary"
+      },
+      "feishu_sign_secret": {
+        "type": "string",
+        "title": "飞书签名密钥（可选）",
+        "description": "若在飞书机器人安全设置中勾选了签名校验，请在此填入密钥。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "飞书配置",
+        "x-tier": "advanced"
+      },
+      "wecom_webhook_url": {
+        "type": "string",
+        "title": "企业微信机器人地址",
+        "description": "在企业微信群机器人页面复制完整的 HTTPS 回调地址。",
+        "maxLength": 512,
+        "x-secret": true,
+        "x-group": "企业微信配置"
+      },
+      "dingtalk_webhook_url": {
+        "type": "string",
+        "title": "钉钉机器人地址",
+        "description": "在钉钉群自定义机器人页面复制完整的 HTTPS 回调地址。",
+        "maxLength": 512,
+        "x-secret": true,
+        "x-group": "钉钉配置"
+      },
+      "dingtalk_sign_secret": {
+        "type": "string",
+        "title": "钉钉加签密钥（可选）",
+        "description": "若钉钉机器人启用了加签安全设置，请在此填入加签密钥。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "钉钉配置",
+        "x-tier": "advanced"
+      },
+      "serverchan_sendkey": {
+        "type": "string",
+        "title": "Server酱发送密钥",
+        "description": "填入 Server酱控制台提供的发送密钥。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "Server酱 / PushDeer"
+      },
+      "pushdeer_endpoint": {
+        "type": "string",
+        "title": "PushDeer 服务地址",
+        "description": "默认使用官方地址，也可替换为自建 HTTPS 地址。",
+        "default": "https://api2.pushdeer.com",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-group": "Server酱 / PushDeer"
+      },
+      "pushdeer_key": {
+        "type": "string",
+        "title": "PushDeer 推送密钥",
+        "description": "在 PushDeer 应用中创建设备后复制推送密钥。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "Server酱 / PushDeer"
+      },
+      "ntfy_server_url": {
+        "type": "string",
+        "title": "ntfy 服务地址",
+        "description": "填自建 ntfy 的 HTTPS 或本机地址，默认 https://ntfy.sh。",
+        "default": "https://ntfy.sh",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-group": "ntfy / Gotify 自建"
+      },
+      "ntfy_topic": {
+        "type": "string",
+        "title": "ntfy 主题名",
+        "description": "建议使用足够随机的主题名称以防止他人猜测订阅。",
+        "default": "",
+        "maxLength": 128,
+        "x-group": "ntfy / Gotify 自建"
+      },
+      "ntfy_token": {
+        "type": "string",
+        "title": "ntfy 访问令牌（可选）",
+        "description": "如果 ntfy 服务端开启了访问控制，请填写访问令牌。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "ntfy / Gotify 自建"
+      },
+      "gotify_server_url": {
+        "type": "string",
+        "title": "Gotify 服务地址",
+        "description": "填自建 Gotify 服务器的 HTTPS 或局域网地址。",
+        "default": "",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-group": "ntfy / Gotify 自建"
+      },
+      "gotify_token": {
+        "type": "string",
+        "title": "Gotify 应用令牌",
+        "description": "在 Gotify 后台新增应用后复制应用令牌。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "ntfy / Gotify 自建"
+      },
+      "generic_webhook_url": {
+        "type": "string",
+        "title": "通用 Webhook 地址",
+        "description": "接收结构化 JSON 通知载荷的 HTTPS 或本机回调地址。",
+        "default": "",
+        "maxLength": 512,
+        "x-widget": "url",
+        "x-group": "通用 Webhook"
+      },
+      "generic_webhook_token": {
+        "type": "string",
+        "title": "通用 Webhook 令牌（可选）",
+        "description": "填写后将作为 Bearer 授权头附带在请求中。",
+        "maxLength": 256,
+        "x-secret": true,
+        "x-group": "通用 Webhook"
+      },
+      "structured_tag_prefix": {
+        "type": "boolean",
+        "title": "启用结构化前缀标签（适配 HyperOS / Tasker）",
+        "description": "在标题前附加 [Neko|Approval]、[Neko|Subtask|Done] 等标签，便于手机自动化规则按类别播报或区分震动。",
+        "default": true,
+        "x-group": "通知格式与手机联动",
+        "x-tier": "primary"
+      },
+      "tag_namespace": {
+        "type": "string",
+        "title": "前缀命名空间",
+        "description": "结构化标签的第一段标识，默认为 Neko。",
+        "default": "Neko",
+        "maxLength": 24,
+        "x-group": "通知格式与手机联动",
+        "x-tier": "advanced"
+      },
+      "neko_web_base_url": {
+        "type": "string",
+        "title": "Neko 手机访问地址（可选）",
+        "description": "填写手机可打开的 Neko 网页地址（如局域网或隧道地址），点击通知可直接回到 Neko。",
+        "default": "",
+        "maxLength": 512,
+        "x-widget": "url",
+        "x-group": "通知格式与手机联动",
+        "x-tier": "primary"
+      },
+      "quiet_hours_enabled": {
+        "type": "boolean",
+        "title": "启用夜间免打扰",
+        "description": "开启后在免打扰时段内跳过普通通知，紧急安全审批默认可穿透。",
+        "default": true,
+        "x-group": "触发规则与免打扰",
+        "x-collapsed": true
+      },
+      "quiet_hours_start": {
+        "type": "string",
+        "title": "免打扰开始时间",
+        "description": "采用 24 小时制，例如 23:00。",
+        "default": "23:00",
+        "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+        "x-widget": "time",
+        "x-group": "触发规则与免打扰"
+      },
+      "quiet_hours_end": {
+        "type": "string",
+        "title": "免打扰结束时间",
+        "description": "采用 24 小时制，例如 08:00。",
+        "default": "08:00",
+        "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+        "x-widget": "time",
+        "x-group": "触发规则与免打扰"
+      },
+      "approval_bypass_quiet": {
+        "type": "boolean",
+        "title": "高危安全审批穿透免打扰",
+        "description": "开启后，需要人工拍板的高危审批通知会忽略免打扰时段立即送达。",
+        "default": true,
+        "x-group": "触发规则与免打扰"
+      },
+      "min_subtask_duration_sec": {
+        "type": "integer",
+        "title": "子任务耗时达到多少秒才提醒",
+        "description": "避免几秒钟就结束的短任务频繁推送；失败或需要确认时仍会立即提醒。",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3600,
+        "x-group": "触发规则与免打扰"
+      },
+      "subscribed_events": {
+        "type": "array",
+        "title": "自动推送的事件类型",
+        "description": "按需选择哪些宿主事件自动推送到手机。",
+        "default": [
+          "subtask.completed",
+          "subtask.failed",
+          "approval.required",
+          "decision.required",
+          "todo.due",
+          "echo.due"
+        ],
+        "uniqueItems": true,
+        "x-widget": "multiselect",
+        "x-group": "触发规则与免打扰",
+        "items": {
+          "type": "string",
+          "enum": [
+            "subtask.completed",
+            "subtask.failed",
+            "subtask.stalled",
+            "approval.required",
+            "decision.required",
+            "todo.due",
+            "echo.due",
+            "dreaming.report_ready"
+          ],
+          "x-enum-labels": {
+            "subtask.completed": "后台子任务完成",
+            "subtask.failed": "后台子任务失败",
+            "subtask.stalled": "后台子任务卡住",
+            "approval.required": "高危安全审批",
+            "decision.required": "交互确认卡",
+            "todo.due": "待办到期提醒",
+            "echo.due": "复盘提醒",
+            "dreaming.report_ready": "晨报 / 梦境整理完成"
+          }
+        }
+      }
+    }
+  },
+  "channels": [
+    {
+      "id": "android_multi_notify",
+      "name": "通用安卓多通道推送",
+      "supports_test": true
+    }
+  ],
+  "hooks": [
+    {
+      "event": "subtask.completed",
+      "handler": "on_event"
+    },
+    {
+      "event": "subtask.failed",
+      "handler": "on_event"
+    },
+    {
+      "event": "subtask.stalled",
+      "handler": "on_event"
+    },
+    {
+      "event": "approval.required",
+      "handler": "on_event"
+    },
+    {
+      "event": "decision.required",
+      "handler": "on_event"
+    },
+    {
+      "event": "todo.due",
+      "handler": "on_event"
+    },
+    {
+      "event": "echo.due",
+      "handler": "on_event"
+    },
+    {
+      "event": "dreaming.report_ready",
+      "handler": "on_event"
+    }
+  ],
+  "tools": [
+    {
+      "name": "send_android_notification",
+      "description": "通过已启用的安卓推送通道向手机发送结构化提醒，支持 HyperOS 自动化与 Tasker 标签前缀。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "uses_network": true,
+      "side_effect": "external_write",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "通知标题（≤ 80 字）",
+            "maxLength": 80
+          },
+          "body": {
+            "type": "string",
+            "description": "通知正文（≤ 1000 字）",
+            "maxLength": 1000
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "subtask",
+              "approval",
+              "decision",
+              "todo",
+              "briefing",
+              "manual"
+            ],
+            "description": "消息分类，用于生成结构化标签前缀"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "normal",
+              "warning",
+              "urgent"
+            ],
+            "description": "紧急程度，urgent 可穿透免打扰"
+          },
+          "url": {
+            "type": "string",
+            "description": "可选点击直达链接",
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "mode": "status_panel"
+    },
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "test_connection",
+          "label": "发送多通道测试推送",
+          "style": "primary",
+          "tier": "primary"
+        }
+      ]
+    }
+  ]
+}

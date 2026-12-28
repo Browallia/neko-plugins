@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "initialization": "module",
+  "canvases": [
+    {
+      "id": "neko-copilot-sync",
+      "displayName": "Neko 会话同步",
+      "description": "Live sync panel for local Neko main chat, Copilot subtasks (Queue/Steer), safety approvals, and session export.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "nekoUrl": {
+            "type": "string",
+            "description": "Loopback URL of the local Neko server (defaults to http://127.0.0.1:8000)."
+          },
+          "agentHome": {
+            "type": "string",
+            "description": "Optional Neko PERSONAL_AGENT_HOME path for reading token and exporting isolated Copilot sessions."
+          },
+          "tab": {
+            "type": "string",
+            "enum": ["subtasks", "chat", "approvals"],
+            "description": "Initial active tab in the Neko sync panel."
+          }
+        },
+        "additionalProperties": false
+      },
+      "actions": [
+        {
+          "name": "refresh",
+          "description": "Fetch the latest Neko health, subtasks, main chat messages, and pending approvals.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "send_subtask_message",
+          "description": "Queue or immediately steer an active or recent Neko subtask.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["subtaskId", "content", "mode"],
+            "properties": {
+              "subtaskId": { "type": "integer", "minimum": 1 },
+              "content": { "type": "string", "minLength": 1 },
+              "mode": { "type": "string", "enum": ["queue", "steer"] }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "resolve_approval",
+          "description": "Approve or deny a pending Neko safety approval request.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["approvalId", "decision"],
+            "properties": {
+              "approvalId": { "type": "string", "minLength": 1 },
+              "decision": { "type": "string", "enum": ["once", "session", "rule", "deny"] },
+              "reason": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "export_session",
+          "description": "Promote/export one isolated Neko Copilot session directory into ~/.copilot/session-state for native `copilot --resume`.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["sessionId"],
+            "properties": {
+              "sessionId": { "type": "string", "minLength": 8 }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}

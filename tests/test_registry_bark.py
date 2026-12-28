@@ -26,10 +26,16 @@ from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
+COPILOT_SYNC = "neko-plugin-copilot-sync"
+NOTIFY = "neko-plugin-notify"
+HEALTH_CONNECT = "neko-plugin-health-connect"
 CONTRACT_VERSIONS = {
     APPLE: ("2.0", "1.4.0"),
     BARK: ("1.0", "1.3.0"),
+    COPILOT_SYNC: ("2.0", "1.5.0"),
     DEV_PROJECTS: ("2.0", "1.4.0"),
+    HEALTH_CONNECT: ("2.0", "1.5.0"),
+    NOTIFY: ("2.0", "1.5.0"),
     TUNNEL: ("1.0", "1.3.0"),
     CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
