@@ -36,7 +36,7 @@ CONTRACT_VERSIONS = {
     DEV_PROJECTS: ("2.0", "1.4.0"),
     HEALTH_CONNECT: ("2.0", "1.5.0"),
     NOTIFY: ("2.0", "1.5.0"),
-    TUNNEL: ("1.0", "1.3.0"),
+    TUNNEL: ("1.0", "1.5.0"),
     CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
 }

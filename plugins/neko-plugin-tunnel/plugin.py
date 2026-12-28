@@ -69,10 +69,25 @@ class TunnelPlugin(PluginBase):
         self.ctx.notify_state_changed()
 
     def update(self, state):
-        if self.state.public_url != state.public_url:
+        prev_url = self.state.public_url
+        if prev_url != state.public_url:
             self.checks = []
         self.state = state
         self.ctx.notify_state_changed()
+        if (
+            state.phase == "running"
+            and state.public_url
+            and state.public_url != prev_url
+            and hasattr(self.ctx, "emit_domain_event")
+        ):
+            self.ctx.emit_domain_event(
+                "tunnel.online",
+                {
+                    "public_url": state.public_url,
+                    "mode": state.mode,
+                    "ephemeral": bool(state.ephemeral),
+                },
+            )
 
     def make_driver(self, config):
         mode = config["mode"]

@@ -8,7 +8,7 @@
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.3.0",
+  "min_pa_version": "1.5.0",
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:TunnelPlugin",
@@ -27,7 +27,8 @@
     "host:info",
     "network:outbound:*",
     "process:spawn:cloudflared",
-    "process:spawn:tailscale"
+    "process:spawn:tailscale",
+    "events:publish:tunnel.online"
   ],
   "config_schema": {
     "type": "object",

@@ -95,7 +95,7 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-notify-0.1.0.tar.gz",
-      "sha256": "be33063b0d75a2dd4aa68a8df4245c9f1d6c361e1521a64e351e32afcfaca946"
+      "sha256": "cf176247f67eff328832cdcf93baa2f28c340f1b0def8cf06b46e23af9ac1f2b"
     },
     {
       "id": "neko-plugin-tunnel",
@@ -104,10 +104,10 @@
       "author": "Neko PA contributors",
       "license": "MIT",
       "latest_version": "0.2.2",
-      "min_pa_version": "1.3.0",
+      "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-tunnel-0.2.2.tar.gz",
-      "sha256": "76ba4499c82af471ee282ce24626a41765b19301937a4224a74a26d5ae15d3f7"
+      "sha256": "9383a7e8c9af60dd521dca4a88c23dd2661d2ed4b3ba83c96914acb49f5dc255"
     }
   ]
 }

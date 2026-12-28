@@ -25,6 +25,7 @@ EVENT_TAGS = {
     "todo.due": ("Todo", "todo", "normal"),
     "echo.due": ("Echo", "todo", "normal"),
     "dreaming.report_ready": ("Briefing", "briefing", "info"),
+    "tunnel.online": ("Tunnel|Online", "tunnel", "info"),
 }
 
 
@@ -257,6 +258,24 @@ class NotifyPlugin(PluginBase):
                 severity="normal",
                 dedup_key=key,
                 metadata={"event_name": event, "message_id": data.get("message_id")},
+            )
+        elif event == "tunnel.online":
+            public_url = str(data.get("public_url") or "").strip()
+            if not public_url:
+                return None
+            ephemeral = bool(data.get("ephemeral"))
+            mode_label = "临时地址（重启已更新）" if ephemeral else "固定地址"
+            title = "家庭主机 Neko 远程隧道已上线"
+            body = f"最新外网地址：{public_url}\n模式：{mode_label}"
+            msg = NotificationMessage(
+                title=title,
+                body=body[:500],
+                category="tunnel",
+                severity="info",
+                bypass_quiet_hours=ephemeral,
+                url=public_url,
+                dedup_key=f"tunnel:online:{public_url}",
+                metadata={"event_name": event, "ephemeral": ephemeral},
             )
         elif event in ("todo.due", "echo.due"):
             title = str(data.get("title") or ("待办到期提醒" if event == "todo.due" else "复盘提醒"))

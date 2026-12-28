@@ -31,7 +31,8 @@
     "events:subscribe:decision.required",
     "events:subscribe:todo.due",
     "events:subscribe:echo.due",
-    "events:subscribe:dreaming.report_ready"
+    "events:subscribe:dreaming.report_ready",
+    "events:subscribe:tunnel.online"
   ],
   "config_schema": {
     "type": "object",
@@ -280,7 +281,8 @@
           "approval.required",
           "decision.required",
           "todo.due",
-          "echo.due"
+          "echo.due",
+          "tunnel.online"
         ],
         "uniqueItems": true,
         "x-widget": "multiselect",
@@ -295,7 +297,8 @@
             "decision.required",
             "todo.due",
             "echo.due",
-            "dreaming.report_ready"
+            "dreaming.report_ready",
+            "tunnel.online"
           ],
           "x-enum-labels": {
             "subtask.completed": "后台子任务完成",
@@ -305,7 +308,8 @@
             "decision.required": "交互确认卡",
             "todo.due": "待办到期提醒",
             "echo.due": "复盘提醒",
-            "dreaming.report_ready": "晨报 / 梦境整理完成"
+            "dreaming.report_ready": "晨报 / 梦境整理完成",
+            "tunnel.online": "远程隧道上线/换址通知"
           }
         }
       }
@@ -349,6 +353,10 @@
     },
     {
       "event": "dreaming.report_ready",
+      "handler": "on_event"
+    },
+    {
+      "event": "tunnel.online",
       "handler": "on_event"
     }
   ],

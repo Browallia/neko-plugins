@@ -85,6 +85,23 @@ def test_notify_feishu_ntfy_and_hyperos_tags(root, monkeypatch):
             ntfy_urgent_body = json.loads(ntfy_urgent[2].decode("utf-8"))
             assert ntfy_urgent_body["priority"] == 5
             assert ntfy_urgent_body["title"].startswith("[Neko|Approval]")
+
+            # Ephemeral tunnel URL change pushes new HTTPS URL even during quiet hours
+            captured.clear()
+            tun_res = await plugin.on_event(
+                "tunnel.online",
+                {
+                    "public_url": "https://reboot-demo.trycloudflare.com",
+                    "mode": "cloudflare_quick",
+                    "ephemeral": True,
+                },
+            )
+            assert tun_res is not None and tun_res.ok is True
+            assert len(captured) == 2
+            ntfy_tun = next(c for c in captured if "ntfy.sh" in c[0])
+            ntfy_tun_body = json.loads(ntfy_tun[2].decode("utf-8"))
+            assert ntfy_tun_body["click"] == "https://reboot-demo.trycloudflare.com"
+            assert ntfy_tun_body["title"].startswith("[Neko|Tunnel|Online]")
         finally:
             await host.close()
 
