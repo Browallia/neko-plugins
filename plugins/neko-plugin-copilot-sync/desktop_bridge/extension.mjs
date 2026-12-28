@@ -270,7 +270,7 @@ function attachListeners() {
         if (!FORWARDED_EVENTS.has(type)) return;
 
         const compact = { type, data };
-        if (role === "unknown" || role === "pending_child") {
+        if (role === "unknown" || role === "pending_child" || role === "pending_main") {
             if (earlyBuffer.length < MAX_EARLY_BUFFER) {
                 earlyBuffer.push(compact);
             }
@@ -366,6 +366,53 @@ async function handleCommand(cmd) {
         return;
     }
 
+    if (cmd.type === "spawn_main") {
+        const kickoff = {
+            prompt: String(cmd.prompt || ""),
+            mode: "autopilot",
+        };
+        if (cmd.model && cmd.model !== "auto" && cmd.model !== "default") {
+            kickoff.model = cmd.model;
+        }
+        if (cmd.effort) {
+            kickoff.reasoning_effort = cmd.effort;
+        }
+        if (cmd.context_tier === "default" || cmd.context_tier === "long_context") {
+            kickoff.context_tier = cmd.context_tier;
+        }
+        try {
+            const res = await session.rpc.tools.execute({
+                name: "create_session",
+                arguments: {
+                    session_kind: "chat",
+                    detached: true,
+                    name: String(cmd.title || "Neko 主会话").slice(0, 40),
+                    kickoff,
+                },
+            });
+            const mainSid = extractSessionUuid(res);
+            await nekoPost("/api/internal/copilot-bridge/bind-main", {
+                command_id: cmd.command_id || "",
+                main_session_id: mainSid,
+                error: mainSid ? "" : "create_session returned no UUID",
+            });
+        } catch (err) {
+            await nekoPost("/api/internal/copilot-bridge/bind-main", {
+                command_id: cmd.command_id || "",
+                main_session_id: "",
+                error: String(err?.message || err),
+            }).catch(() => {});
+        }
+        return;
+    }
+
+    if (cmd.type === "retire_spawner") {
+        role = "ignored";
+        earlyBuffer.length = 0;
+        detachListeners();
+        return;
+    }
+
     if (cmd.type === "spawn_child") {
         const kickoff = {
             prompt: String(cmd.prompt || ""),
@@ -436,14 +483,14 @@ async function handleCommand(cmd) {
     }
 }
 
-async function consumeCommandStream() {
+async function consumeCommandStream(streamRole = "session") {
     if (streamRunning) return;
     streamRunning = true;
     try {
-        while (!stopped) {
+        while (!stopped && role !== "ignored") {
             try {
                 const res = await fetch(
-                    `${NEKO_BASE_URL}/api/internal/copilot-bridge/stream?session_id=${encodeURIComponent(sessionId)}`,
+                    `${NEKO_BASE_URL}/api/internal/copilot-bridge/stream?session_id=${encodeURIComponent(sessionId)}&role=${encodeURIComponent(streamRole)}`,
                     { headers: authHeaders({ Accept: "text/event-stream" }) },
                 );
                 if (!res.ok || !res.body) {
@@ -455,7 +502,7 @@ async function consumeCommandStream() {
                 let buf = "";
                 let currentEvent = "message";
 
-                while (!stopped) {
+                while (!stopped && role !== "ignored") {
                     const { value, done } = await reader.read();
                     if (done) break;
                     buf += decoder.decode(value, { stream: true });
@@ -486,7 +533,7 @@ async function consumeCommandStream() {
             } catch {
                 // Neko restarted or temporarily unavailable; reconnect quietly.
             }
-            if (!stopped) {
+            if (!stopped && role !== "ignored") {
                 await new Promise((r) => setTimeout(r, 2500));
             }
         }
@@ -530,11 +577,20 @@ async function bootstrap() {
                 while (earlyBuffer.length > 0) {
                     queueEventPost(earlyBuffer.shift());
                 }
-                await consumeCommandStream();
+                await consumeCommandStream("session");
                 return;
             }
-            if (nextRole === "pending_child" && pendingAttempts < 45) {
-                role = "pending_child";
+            if (nextRole === "spawner") {
+                // Standby mode while no Neko main session exists yet: zero hooks, zero tools, zero listeners.
+                role = "spawner";
+                earlyBuffer.length = 0;
+                detachListeners();
+                await consumeCommandStream("spawner");
+                watchForLateBinding();
+                return;
+            }
+            if ((nextRole === "pending_child" || nextRole === "pending_main") && pendingAttempts < 45) {
+                role = nextRole;
                 pendingAttempts += 1;
                 const delay = Number(res?.retry_ms) || 250;
                 await new Promise((r) => setTimeout(r, delay));
