@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "id": "neko-plugin-tunnel",
   "name": "家庭主机远程连接",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "让你外出时也能用手机访问家里的 Neko。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
   "author": {
     "name": "Neko PA contributors"
