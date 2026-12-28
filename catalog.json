@@ -309,7 +309,7 @@
       "official": true,
       "version": "2.1.0",
       "min_pa_version": "1.7.0",
-      "sha256": "88ccfdead72624b7968c02860e1fb284f25b508ce093b0372e09ed507b5df125",
+      "sha256": "8c3df9fe396ddc7d425ac6ef2869af6945c2a1580503702797e4c3d1b6b80036",
       "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.0.tar.gz",
       "permissions_summary": [
         "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
@@ -340,7 +340,7 @@
           "official": true,
           "version": "2.1.0",
           "min_pa_version": "1.7.0",
-          "sha256": "88ccfdead72624b7968c02860e1fb284f25b508ce093b0372e09ed507b5df125",
+          "sha256": "8c3df9fe396ddc7d425ac6ef2869af6945c2a1580503702797e4c3d1b6b80036",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.0.tar.gz",
           "permissions_summary": [
             "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
@@ -372,7 +372,7 @@
           "official": true,
           "version": "2.1.0",
           "min_pa_version": "1.7.0",
-          "sha256": "88ccfdead72624b7968c02860e1fb284f25b508ce093b0372e09ed507b5df125",
+          "sha256": "8c3df9fe396ddc7d425ac6ef2869af6945c2a1580503702797e4c3d1b6b80036",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.0.tar.gz",
           "permissions_summary": [
             "network:loopback — Allows HTTP and HTTPS requests to loopback services through the managed HTTP interface.",

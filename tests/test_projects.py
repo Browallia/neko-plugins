@@ -810,7 +810,7 @@ def test_owner_api_and_migration(project, owner):
     assert first["revision"] == 0 and first["mode"] == "global"
     assert first["resolved"] == owner.default and owner.calls == [{}]
     assert client.get("/projects/owner-models").json()["items"] == first["items"]
-    assert {r["provider"] for r in first["items"]} == {"codex"}
+    assert {r["provider"] for r in first["items"]} == {"codex", "unknown-plugin"}
     other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
     before = store.read(pid)
     for invalid in [{}, {"route": dict(OWNER_PAIR, effort="high")},
@@ -1097,3 +1097,34 @@ def test_seen_receipt_ack_keeps_thread_and_no_second_answer(project, owner, monk
             assert db.execute("SELECT thread_id FROM project_threads WHERE project_id=?", (pid,)).fetchone()[0] == sid
 
     asyncio.run(run())
+
+
+def test_owner_catalog_isolates_bad_entries_and_accepts_custom_provider(project, owner):
+    owner.routes.update({"broken": None, "bad": "model", "": ["x"],
+                         "custom": ["chat", None, "  ", {}, "chat", "x" * 1025]})
+    owner.routes["codex"].append(None)
+    pair = {"provider": "custom", "model": "chat"}
+    status = project.api.owner_route(owner.pid)
+    assert [(item["provider"], item["model"]) for item in status["items"]] == [
+        ("codex", "default"), ("codex", OWNER_PAIR["model"]), ("unknown-plugin", "x"), ("custom", "chat")
+    ]
+    change = project.models.OwnerRouteChange(expected_revision=0, route=pair)
+    assert project.api.set_owner_route(owner.pid, change)["override"] == pair
+    assert project.api.owner_routes.resolve_turn(project.store.read_preference(owner.pid)) == dict(pair, effort="high")
+
+
+@pytest.mark.parametrize("failure,code", [
+    (ValueError(SECRET), 422), (KeyError(SECRET), 422), (HTTPException(404, SECRET), 422),
+    (TimeoutError(SECRET), 503), (ConnectionError(SECRET), 503), (HTTPException(503, SECRET), 503),
+    (RuntimeError(SECRET), 500),
+])
+def test_owner_resolution_error_keeps_preference(project, owner, monkeypatch, failure, code):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(RuntimeExecutionPort, "resolve_route", fail)
+    change = project.models.OwnerRouteChange(expected_revision=0, route=OWNER_PAIR)
+    with pytest.raises(HTTPException) as exc:
+        project.api.set_owner_route(owner.pid, change)
+    assert exc.value.status_code == code and SECRET not in exc.value.detail
+    assert project.store.read_preference(owner.pid) == dict(override=None, revision=0)
