@@ -1,64 +1,70 @@
-"""Each loaded package has its own module namespace and host ports."""
+"""Each loaded plugin has a private module namespace and database."""
 
 import sqlite3
 from contextlib import closing, contextmanager
 
 from neko_plugin_sdk import PluginContext
 
-from .schema import ensure_schema
-
 ctx: PluginContext
+DATABASE = "projects-v2.sqlite3"
+
+
+@contextmanager
+def database(write=False):
+    path = ctx.data_dir / DATABASE
+    if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("数据库路径禁止符号链接")
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        if write:
+            db.execute("BEGIN IMMEDIATE")
+        yield db
 
 
 def initialize(context):
     global ctx
     ctx = context
-    root = ctx.data_dir
-    if root.parent.is_symlink() or root.is_symlink() or (root / "projects.sqlite3").is_symlink():
+    if ctx.data_dir.parent.is_symlink() or ctx.data_dir.is_symlink():
         raise ValueError("数据库路径禁止符号链接")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    legacy = None
-    if ctx.config.get("import_legacy_database"):
-        candidate = root.parent / "dev-projects" / "projects.sqlite3"
-        if candidate.parent.is_symlink() or candidate.is_symlink():
-            raise ValueError("旧版数据库路径禁止符号链接")
-        if candidate.is_file():
-            legacy = candidate
-    with database(legacy) as db:
-        ensure_schema(db)
-        # A previous gateway may have stopped mid-stream. Never replay its input.
+    ctx.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with database() as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY, create_id TEXT NOT NULL UNIQUE,
+                fingerprint TEXT NOT NULL, revision INTEGER NOT NULL,
+                status TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL,
+                watches TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS project_follows (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id), muted INTEGER NOT NULL,
+                after_revision INTEGER NOT NULL, wait_ref TEXT
+            );
+            CREATE TABLE IF NOT EXISTS project_announcements (
+                project_id TEXT NOT NULL REFERENCES projects(id), revision INTEGER NOT NULL,
+                kind TEXT NOT NULL, summary TEXT NOT NULL,
+                PRIMARY KEY(project_id, revision)
+            );
+            CREATE TABLE IF NOT EXISTS project_messages (
+                id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                request_id TEXT NOT NULL, source TEXT NOT NULL, role TEXT NOT NULL,
+                text TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
+                forge TEXT, batch_id TEXT,
+                UNIQUE(project_id, request_id, role)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS project_inbox
+                ON project_messages(project_id, request_id) WHERE role != 'assistant';
+            CREATE INDEX IF NOT EXISTS project_feed ON project_messages(project_id, id);
+            CREATE INDEX IF NOT EXISTS project_batch ON project_messages(project_id, batch_id);
+            CREATE TABLE IF NOT EXISTS desktop_threads (
+                id TEXT PRIMARY KEY, model TEXT NOT NULL, cwd TEXT NOT NULL,
+                preview TEXT NOT NULL DEFAULT '', session_id TEXT,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS desktop_turns (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES desktop_threads(id),
+                prompt TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id);
+        """)
         db.execute("UPDATE desktop_turns SET status='failed' WHERE status='inProgress'")
-        if legacy is None or db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
-            return
-        tables = {
-            r[0]
-            for r in db.execute(
-                "SELECT name FROM legacy.sqlite_master WHERE type='table'"
-            )
-        }
-        for table in ("projects", "project_messages", "project_tombstones"):
-            if table not in tables:
-                continue
-            source = {r[1] for r in db.execute(f"PRAGMA legacy.table_info({table})")}
-            columns = ",".join(
-                r[1]
-                for r in db.execute(f"PRAGMA main.table_info({table})")
-                if r[1] in source
-            )
-            db.execute(
-                f"INSERT INTO main.{table}({columns}) SELECT {columns} FROM legacy.{table}"
-            )
-
-
-@contextmanager
-def database(legacy=None):
-    with (
-        closing(sqlite3.connect(ctx.data_dir / "projects.sqlite3", timeout=15, uri=True)) as db,
-        db,
-    ):
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        if legacy is not None:
-            db.execute("ATTACH DATABASE ? AS legacy", (legacy.as_uri() + "?mode=ro",))
-            db.execute("BEGIN IMMEDIATE")
-        yield db

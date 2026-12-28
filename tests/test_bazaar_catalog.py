@@ -83,7 +83,8 @@ def test_registry_metadata_and_published_archive_guard(registry, tmp_path, monke
 
 def test_catalog_locales_use_manifest_permissions_and_published_release(catalog):
     plugins = catalog.collect_plugins()
-    assert len(plugins) == 6
+    manifests = sorted(p.parent.name for p in (REPO / "plugins").glob("*/plugin.json"))
+    assert manifests and sorted(entry["id"] for entry in plugins) == manifests
     for entry in plugins:
         package = REPO / "plugins" / entry["id"]
         manifest = json.loads((package / "plugin.json").read_text())

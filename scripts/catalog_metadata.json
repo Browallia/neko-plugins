@@ -54,12 +54,23 @@
     "neko-plugin-dev-projects": {
       "category": "models-dev",
       "zh-CN": {
-        "name": "研发项目与桌面伴侣",
-        "summary": "汇总多仓库进度、待决策事项与验收结果，同步 Codex 桌面任务并可将进展写入简报。"
+        "name": "研发项目",
+        "summary": "用一句话创建项目。项目负责人在独立会话中协调跨仓任务，汇报进展并整理验收依据，也能接手本机 Codex 会话里的工作。"
       },
       "en": {
-        "name": "Dev Projects & Companion",
-        "summary": "Aggregates multi-repository progress, pending decisions, and verification results, syncs Codex desktop tasks, and can include progress in briefs."
+        "name": "Development Projects",
+        "summary": "Describe a goal to start a project. A dedicated agent coordinates work across repositories, reports progress, and gathers evidence for review. It can also pick up work from local Codex sessions."
+      }
+    },
+    "neko-plugin-forge-collab": {
+      "category": "models-dev",
+      "zh-CN": {
+        "name": "Git 协作",
+        "summary": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。"
+      },
+      "en": {
+        "name": "Git Collaboration",
+        "summary": "Track issues, pull and merge requests, reviews, and checks on GitHub and GitLab. After a merge, get a notification or ask Neko to inspect the changes."
       }
     },
     "neko-plugin-tunnel": {

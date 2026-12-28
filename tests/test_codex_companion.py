@@ -36,7 +36,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PERSONAL_AGENT_CODEX_HOME", str(tmp_path))
-    monkeypatch.setenv("NEKO_CODEX_SQUADS_DIR", str(tmp_path / "squads"))
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     (tmp_path / "models.json").write_text(
         json.dumps(
@@ -181,7 +180,7 @@ def gateway(home):
 def test_lifecycle(home, gateway, monkeypatch):
     monkeypatch.setattr(config, "AGY_BIN", "")
     monkeypatch.setattr(config, "CLAUDE_BIN", "")
-    assert load_manifest(PACKAGE)["name"] == "研发项目与桌面伴侣"
+    assert load_manifest(PACKAGE)["name"] == "研发项目"
     app = home / "ChatGPT.app"
     (app / "Contents").mkdir(parents=True)
     (app / "Contents/Info.plist").write_bytes(
@@ -206,8 +205,10 @@ def test_lifecycle(home, gateway, monkeypatch):
             await host.enable(ID, True)
             panel = host.get(ID).instance.get_status_panel()
             assert "1.23" in panel["summary"] and "待检测" in panel["summary"]
-            for action in ("probe_desktop", "sync_copilot_bridge", "sync_codex_squads"):
+            for action in ("probe_desktop", "sync_copilot_bridge"):
                 assert (await host.action(ID, action))["ok"]
+            summary = host.get(ID).instance.get_status_panel()["summary"]
+            assert "本次检查没有更改 Neko 使用的模型" in summary and "宿主" not in summary
             assert not codex_catalog.provider_for(MODEL)
             registry = home / "runtime/codex_provider.json"
             assert not registry.exists()
@@ -282,11 +283,12 @@ def test_bridge_rejects_non_loopback_before_network(home, monkeypatch, url):
 
     plugin.ctx.http = SimpleNamespace(get=forbidden)
     plugin.ctx.runtime = RuntimeExecutionPort()
-    assert not asyncio.run(plugin.sync_copilot_bridge()).ok
+    result = asyncio.run(plugin.sync_copilot_bridge())
+    assert not result.ok and "本机 Copilot 服务" in result.error and "地址" in result.error
     assert not (home / "runtime/codex_provider.json").exists()
 
 
-def test_node_to_projects(home, gateway):
+def test_node_to_projects(home, gateway, monkeypatch):
     import httpx
 
     plugin = f"{gateway}/api/plugins/{ID}"
@@ -294,25 +296,14 @@ def test_node_to_projects(home, gateway):
         plugin + "/config", json={"config": {"copilot_bridge_enabled": False}}
     ).raise_for_status()
     assert httpx.post(plugin + "/enable").json()["status"] == "active"
-    repo = home / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-qm",
-            "base",
-        ],
-        cwd=repo,
-        check=True,
-    )
+    # Never let the project created by the integration test execute a real CLI.
+    from backend.runtime import runners
+    from neko_plugin_sdk import RunnerResult
+
+    async def reply(*args, **kwargs):
+        return RunnerResult("已收到")
+
+    monkeypatch.setattr(runners, "run_subtask", reply)
 
     def rpc(*calls):
         frames = [
@@ -329,50 +320,33 @@ def test_node_to_projects(home, gateway):
         return [json.loads(line)["result"] for line in output.splitlines()]
 
     def call(tool, **args):
-        return "tools/call", dict(name="neko_projects.squad_" + tool, arguments=args)
+        return "tools/call", dict(name=tool, arguments=args)
 
-    init, listing, created = rpc(
-        ("initialize", {}),
-        ("tools/list", {}),
-        call("init", title="Test", repo_path=str(repo)),
+    key = "12345678-0000-4000-8000-123456789abc"
+    init, listing, created, replay = rpc(
+        ("initialize", {}), ("tools/list", {}),
+        call("create_project", goal="核对版本", request_id=key),
+        call("create_project", goal="核对版本", request_id=key),
     )
     assert init["serverInfo"]["name"] == ID
-    names = {t["name"] for t in listing["tools"]}
-    assert all(
-        "neko_projects.squad_" + name in names
-        for name in (
-            "init",
-            "state",
-            "dispatch",
-            "status",
-            "integrate",
-            "inspect",
-            "close",
-            "by_thread",
-            "messages",
-            "steer",
-            "message",
-            "list",
-            "delete",
-            "sync",
-            "import",
-            "candidates",
-            "desktop_sidebar",
-        )
-    )
+    assert {t["name"] for t in listing["tools"]} == {
+        "create_project", "list_projects", "inspect_project", "send_project_message",
+        "control_project", "update_project", "follow_git",
+    }
     assert not created["isError"], created
-    pid = created["structuredContent"]["summary"]["id"]
+    pid = created["structuredContent"]["id"]
+    assert replay["structuredContent"]["id"] == pid
     updated, conflict, read, invalid, closed, active = rpc(
-        call("state", project_id=pid, expected_revision=1, patch={"intent": "test"}),
-        call("state", project_id=pid, expected_revision=1, patch={"intent": "stale"}),
-        call("status", project_id=pid),
-        call("status", project_id="../settings"),
-        call("close", project_id=pid, expected_revision=2),
-        call("list"),
+        call("update_project", project_id=pid, expected_revision=1, summary="test"),
+        call("update_project", project_id=pid, expected_revision=1, summary="stale"),
+        call("inspect_project", project_id=pid),
+        call("inspect_project", project_id="../settings"),
+        call("control_project", project_id=pid, action="archive", expected_revision=2),
+        call("list_projects", include_archived=False),
     )
-    assert not updated["isError"]
+    assert not updated["isError"], updated
     assert conflict["isError"] and "409" in str(conflict)
-    assert read["structuredContent"]["state"]["intent"] == "test"
+    assert read["structuredContent"]["summary"] == "test"
     assert invalid["isError"] and not closed["isError"]
     assert active["structuredContent"]["items"] == []
 
@@ -404,7 +378,7 @@ def test_desktop_stdio_through_plugin_gateway(home, gateway, monkeypatch):
         await callbacks["on_delta"]("第二行")
         return runners.RunnerResult("第一行\n第二行")
 
-    manager.host().get(ID).instance.ctx.runtime.executor = execute
+    monkeypatch.setattr(runners, "run_subtask", execute)
     script = """
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -464,22 +438,3 @@ try {
     assert call[0]["target_provider"] == "ollama"
     assert call[0]["target_model"] == "tiny"
     assert call[1] == [dict(role="user", content="消息")]
-
-
-@pytest.mark.parametrize("override", [True, False])
-def test_squad_sources_in_clean_home(home, gateway, monkeypatch, override):
-    import httpx
-
-    plugin = f"{gateway}/api/plugins/{ID}"
-    httpx.patch(
-        plugin + "/config", json={"config": {"copilot_bridge_enabled": False}}
-    ).raise_for_status()
-    httpx.post(plugin + "/enable").raise_for_status()
-    default = home / ".codex/squads-v2"
-    default.mkdir(parents=True)
-    explicit = home / "squads"
-    explicit.mkdir()
-    if not override:
-        monkeypatch.delenv("NEKO_CODEX_SQUADS_DIR")
-    response = httpx.get(plugin + "/api/projects/codex-candidates")
-    assert response.json()["source_dir"] == str(explicit if override else default)

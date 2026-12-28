@@ -1,0 +1,212 @@
+"""Host integration with only the model response replaced. No external CLI or service."""
+
+import asyncio
+import json
+from uuid import uuid4
+
+import pytest
+from conftest import DEV_PROJECTS, enable, new_host
+
+from backend.agent import tools
+from backend.core import config, storage
+from backend.plugins import manager
+from backend.plugins.manifest import version_key
+from backend.runtime import runners, subtasks
+from backend.safety.policy import SafetyContext, safety_context
+from backend.version import VERSION
+from neko_plugin_sdk import RunnerResult
+
+pytestmark = pytest.mark.skipif(
+    version_key(VERSION) < version_key("1.7.0"), reason="需要 Neko 1.7.0 的独立会话任务接口"
+)
+
+
+def test_two_projects_recover_results_only_in_the_correct_conversation(root, monkeypatch):
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    from backend.runtime import owned_tasks
+
+    monkeypatch.setattr(owned_tasks, "_POLL", 0.05)
+    calls = {}
+    outcomes = []
+
+    async def model(task, messages, progress, cancel, **kwargs):
+        lead = task["_lead"]
+        history = calls.setdefault(lead.subject, [])
+        history.append(str(messages))
+        if len(history) == 1:
+            response = await lead.invoke("dispatch_subtask", {
+                "target_provider": "ollama", "prompt": "检查项目资料", "task_mode": "review",
+            }, "inspect")
+        else:
+            response = await lead.invoke("update_project", {
+                "expected_revision": 1, "summary": "已经收到任务结果",
+            }, "report")
+        outcomes.append(response)
+        return RunnerResult("已处理")
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+
+    async def run():
+        prior = manager.host()
+        host = await new_host(root)
+        manager.set_host(host)
+
+        async def main(name, **args):
+            with safety_context(SafetyContext(message_id=1, user_message_id=1)):
+                result = await asyncio.to_thread(
+                    tools.execute_tool, f"plugin__{DEV_PROJECTS}__{name}", args, {"id": 1},
+                    request_approval=lambda *_: None,
+                )
+            assert result[0], result[1]
+            return result[1]
+
+        async def until_settled(pid, *, pending=False):
+            async with asyncio.timeout(5):
+                while True:
+                    data = await host.invoke(tool, {"project_id": pid}, host.binding(tool))
+                    assert data["ok"], data
+                    # An idle lead can have queued work. The project card must
+                    # reflect that work even while the owner is offline.
+                    if pending and data["tasks"] and len(outcomes) >= 2:
+                        assert data["tasks"][0]["status"] == "queued"
+                        assert data["status"] == "running"
+                        return data
+                    if data["status"] != "running":
+                        assert data["status"] == "idle", (data, outcomes)
+                        return data
+                    await asyncio.sleep(0.03)
+
+        tool = f"plugin__{DEV_PROJECTS}__inspect_project"
+        try:
+            with storage.database() as db:
+                db.execute("INSERT INTO messages(id,content,reply,created_at,archived) VALUES(1,'开始','好','old',0)")
+            await enable(host, DEV_PROJECTS)
+            a, b = [(await main("create_project", goal=goal, request_id=str(uuid4())))["id"]
+                    for goal in ("跟踪前端改版", "评估后端升级")]
+            created = (a, b)
+            first, second = await asyncio.gather(until_settled(a, pending=True), until_settled(b, pending=True))
+            assert all(o["ok"] for o in outcomes), outcomes
+            assert len(first["tasks"]) == len(second["tasks"]) == 1
+            assert "前端改版" not in calls[b][0] and "后端升级" not in calls[a][0]
+            if first["tasks"][0]["id"] > second["tasks"][0]["id"]:
+                a, b, first, second = b, a, second, first
+            tid = first["tasks"][0]["id"]
+            await host.close()
+            # Finish while the receiver is offline. Its own SQLite inbox is still on disk.
+            claimed = subtasks.claim()
+            assert claimed["id"] == tid
+            subtasks.finish(tid, claimed["attempt"], "done", result="已核对前端兼容性")
+            host = await new_host(root)
+            manager.set_host(host)
+            async with asyncio.timeout(7):
+                while len(calls[a]) < 2:
+                    await asyncio.sleep(0.05)
+            assert (await until_settled(a))["summary"] == "已经收到任务结果", outcomes
+            assert (await until_settled(b, pending=True))["summary"] == ""
+            assert len(calls[b]) == 1
+            with storage.database() as db:
+                assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+                row = db.execute("SELECT owner,payload FROM owned_outbox").fetchone()
+            # Losing an acknowledgement must not cause another lead turn.
+            receipt = await host.deliver_task(row["owner"], json.loads(row["payload"]))
+            assert receipt == {"accepted": True, "status": "done"}
+            assert len(calls[a]) == 2
+            with storage.database() as db:
+                cards = storage.fetch_turn(db, 1)["ui_cards"]
+                assert [c["deep_link"] for c in cards] == ["#projects/" + pid for pid in created]
+        finally:
+            manager.set_host(prior)
+            await host.close()
+
+    asyncio.run(run())
+
+
+def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from backend.runtime import subtask_workspaces
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    parent = root.resolve() / "MixCode"
+    repos = [parent / "web", root.resolve() / "sdk"]
+    bases = {}
+    for repo in repos:
+        repo.mkdir(parents=True)
+
+        def git(*args, repo=repo):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgSign=false", *args], cwd=repo, text=True,
+            ).strip()
+
+        git("init", "-b", "main")
+        (repo / "app").write_text(repo.name)
+        git("add", "app")
+        git("commit", "-m", "initial")
+        git("branch", "develop")
+        bases[repo] = git("rev-parse", "develop")
+        (repo / "app").write_text("main only")
+        git("commit", "-am", "advance main")
+        (repo / "app").write_text("local edits")
+    tasks = [*repos, repos[0]]  # Two concurrent writes to web, one to sdk.
+    results = []
+    finished = asyncio.Event()
+
+    async def model(task, messages, progress, cancel, **kwargs):
+        lead = task["_lead"]
+        try:
+            for i, repo in enumerate(tasks):
+                results.append(await lead.invoke("inspect_project", {
+                    "workdir": str(parent if i == 0 else repo),
+                }, f"inspect-{i}"))
+                results.append(await lead.invoke("dispatch_subtask", {
+                    "prompt": "开发", "task_kind": "code", "workdir": str(repo),
+                    "base_ref": "develop", "target_provider": "ollama",
+                }, f"dev-{i}"))
+        finally:
+            finished.set()
+        return RunnerResult("已派发")
+
+    monkeypatch.setattr(runners, "run_subtask", model)
+
+    async def run():
+        prior = manager.host()
+        host = await new_host(root)
+        manager.set_host(host)
+        try:
+            await enable(host, DEV_PROJECTS)
+            # The second repo is outside the only configured directory.
+            with safety_context(SafetyContext(message_id=1, user_message_id=1)):
+                ok, created, _, _ = await asyncio.to_thread(
+                    tools.execute_tool, f"plugin__{DEV_PROJECTS}__create_project",
+                    {"goal": "跨仓开发", "workdirs": [str(parent)]}, {"id": 1},
+                    request_approval=lambda *_: None,
+                )
+            assert ok, created
+            await asyncio.wait_for(finished.wait(), timeout=10)
+            assert len(results) == 2 * len(tasks) and all(r["ok"] for r in results), results
+            trees = set()
+            for i, repo in enumerate(tasks):
+                info = results[i * 2]["data"]["repositories"][0]
+                assert info["workdir"] == str(repo) and info["dirty"] and info["branch"] == "main"
+                if i:
+                    assert "develop" in info["branches"]
+                tid = results[i * 2 + 1]["data"]["subtask_id"]
+                row = subtasks.claim()
+                assert row["id"] == tid
+                binding = subtask_workspaces.activate(row, lambda *a: None)
+                tree = Path(row["workdir"])
+                assert tree != repo and (tree / "app").read_text() == repo.name
+                assert binding["base_sha"] == bases[repo] != info["head"]
+                (tree / "app").write_text(f"task {tid}")
+                assert (repo / "app").read_text() == "local edits"
+                trees.add(tree)
+            assert len(trees) == len(tasks)
+        finally:
+            manager.set_host(prior)
+            await host.close()
+
+    asyncio.run(run())

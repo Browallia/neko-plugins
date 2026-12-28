@@ -40,49 +40,39 @@ def test_project_digest_facts_and_attention_dedup(root, monkeypatch):
             store = importlib.import_module(
                 f"{package.modules.namespace}.projects.store"
             )
+            models = importlib.import_module(
+                f"{package.modules.namespace}.projects.models"
+            )
             now = datetime(2026, 12, 24, tzinfo=UTC)
             day = now.date().isoformat()
             request = DigestRequest("daily", day, day, day, include_facts=True)
             offline = replace(request, scope="dreaming")
             assert await plugin.collect_digest(offline) is None
 
-            def project(pid, *, gate=None, blockers=(), active=False, archived=False):
-                return dict(
-                    id=pid,
-                    slug=pid,
-                    title="内部项目",
-                    repo_path="/private/repo",
-                    archived_at=day if archived else None,
-                    run_state="running" if active else "idle",
-                    slots=[],
-                    state=dict(
-                        revision=1,
-                        active_gate=gate,
-                        open_blockers=list(blockers),
-                        criteria=[{"verified_at": None}],
+            def project(**fields):
+                item = store.create(models.Create(goal="内部项目"), "user")
+                store.update(
+                    item["id"],
+                    models.Update(
+                        expected_revision=1,
+                        criteria=[{"text": "私有验收条件"}],
+                        **fields,
                     ),
                 )
+                return item["id"]
 
-            with store.database(write=True) as db:
-                store.save(db, project("in-progress", active=True))
-                store.save(
-                    db,
-                    project(
-                        "blocked-gate", gate={"status": "open", "title": "私有门禁理由"}
-                    ),
-                )
-                store.save(
-                    db, project("with-exception", blockers=[{"summary": "缺验收证据"}])
-                )
-                store.save(db, project("archived", archived=True))
+            project()
+            waiting = project(blocker="私有问题")
+            project(action="pause")
+            project(action="archive")
             for scope in ("daily", "weekly", "dreaming"):
                 scoped = replace(request, scope=scope)
                 result = await plugin.collect_digest(scoped)
                 assert isinstance(result, DigestItem)
                 assert {fact.fact_id for fact in result.facts} == {
                     "active-projects",
-                    "blocking-gates",
-                    "sprint-load",
+                    "waiting",
+                    "criteria",
                 }
                 assert (
                     sum(len(fact.text) for fact in result.facts)
@@ -102,10 +92,10 @@ def test_project_digest_facts_and_attention_dedup(root, monkeypatch):
                     )
                     assert datetime.fromisoformat(fact.as_of).tzinfo is not None
                 assert "3 个未归档项目" in result.facts[1].text
-                assert "1 个项目有待拍板门禁" in result.facts[0].text
+                assert "1 个项目等待确认" in result.facts[0].text
                 assert "3 项待验收" in result.facts[2].text
                 if scope != "dreaming":
-                    assert result.deep_link == "#projects/blocked-gate"
+                    assert result.deep_link == f"#projects/{waiting}"
                     assert result.dedup_keys == ("*",)
 
             for include_facts in (False, True):

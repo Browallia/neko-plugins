@@ -14,10 +14,12 @@ DYNAMIC_IMPORTS = {
     "importlib.import_module",
     "importlib.util.find_spec",
 }
-DIRECT_PORTS = {"httpx", "http.client", "urllib.request", "aiohttp", "requests"}
+DIRECT_PORTS = {"subprocess", "httpx", "http.client", "urllib.request", "aiohttp", "requests"}
 DIRECT_CALLS = {
     "socket.create_connection",
     "asyncio.create_subprocess_exec",
+    "asyncio.create_subprocess_shell",
+    "asyncio.subprocess.create_subprocess_shell",
     "asyncio.subprocess.create_subprocess_exec",
 }
 
@@ -120,6 +122,9 @@ def test_official_plugins_use_only_public_sdk_and_managed_http():
         "from urllib import request",
         "import socket as s\ns.create_connection(('localhost', 80))",
         "from asyncio import create_subprocess_exec as run",
+        "from asyncio import create_subprocess_shell",
+        "import subprocess as child",
+        "from subprocess import check_output as inspect",
     ],
 )
 def test_boundary_detects_import_and_call_forms(source):

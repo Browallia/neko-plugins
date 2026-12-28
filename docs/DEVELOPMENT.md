@@ -247,6 +247,8 @@ export PA_HOST=/path/to/neko-agent   # 指向已安装依赖的 Neko 1.4.0+ 宿�
 npm ci
 npm run build:ui
 npm run test:ui
+# 使用主仓的 Playwright 和本机 Chrome。可选 NEKO_PREVIEW_DIR 指向已有目录，保存桌面和手机截图
+PLAYWRIGHT_CHANNEL=chrome npm run test:layout
 
 # 打包一致性、静态规范与全量插件集成测试（含 SDK AST 边界检测）
 python3 scripts/build_registry.py --check
@@ -255,13 +257,15 @@ python3 scripts/build_catalog.py --check
 "$PA_HOST/.venv/bin/pytest" -q
 ```
 
+改动提醒、摘要或图表时，用同一组数据对照主会话和插件页。提醒说清变化和是否要处理，概览保留现状，明细按需展开。状态要能追溯到记录，缺失值不能当作零或成功。可参考 `tests/summary-layout.browser.mts`，用真实组件补充普通数据、异常数据、长文本和空值样例。自动检查链接、交互和溢出，发布前再看截图核对层次、单位、图例和可读性。
+
 ### 2. 发布步骤与历史归档保护红线
 
 > **历史归档保护红线**：`dist/<plugin-id>-<version>.tar.gz` 一经发布即不可变。`scripts/build_registry.py` 会拒绝覆盖内容变化的已有归档，**严禁删除或覆写 `dist/` 中的历史版本包**。
 
 1. **递增版本**：修改 `plugins/<plugin-id>/plugin.json` 的 `version`（SemVer）；如改了工作台源码，先执行 `npm run build:ui`。
 2. **生成归档与索引**：运行 `python3 scripts/build_registry.py`（自动排除 `ui_src/`、`node_modules/`、`__pycache__/` 与隐藏目录），再运行 `python3 scripts/build_catalog.py` 更新展示目录。两者均用 `--check` 复核；新增权限时补齐中英文权限说明。
-3. **全量回归**：跑通 `ruff`、`pytest` 与 `npm run test:ui`，确认 `test_sdk_boundary.py` 0 违规。
+3. **全量回归**：跑通 `ruff`、`pytest`、`npm run test:ui` 与 `npm run test:layout`，确认 `test_sdk_boundary.py` 0 违规。
 4. **宿主核验**：在 Neko 插件详情页更新或通过单插件目录/`registry.json` 安装（若开发仓执行过 `npm ci`，本地目录安装请填单个插件目录 `plugins/<plugin-id>`，切勿填含 `node_modules/` 的仓库根目录），核对 SHA-256 与功能正常。
 
 ---
