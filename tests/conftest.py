@@ -79,7 +79,8 @@ def mock_outbound(monkeypatch, http, handler, *, dns=None):
     monkeypatch.setattr(http, "_transport", httpx.MockTransport(handler))
     if dns is not None:
 
-        async def lookup(host, port, **kwargs):
+        async def lookup(self, host, port, **kwargs):
             return [(0, 0, 0, "", (address, port)) for address in dns[host]]
 
-        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+        # The synchronous bridge runs on a separate worker loop.
+        monkeypatch.setattr(type(asyncio.get_running_loop()), "getaddrinfo", lookup)

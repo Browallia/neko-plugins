@@ -1,0 +1,391 @@
+{
+  "schema_version": "2.0",
+  "id": "neko-plugin-forge-collab",
+  "name": "Git 协作",
+  "version": "0.3.5",
+  "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
+  "author": {
+    "name": "Neko PA contributors"
+  },
+  "license": "MIT",
+  "min_pa_version": "1.7.0",
+  "repository": "https://github.com/Browallia/neko-plugins",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:ForgeCollabPlugin",
+    "timeout_sec": 30
+  },
+  "capabilities": [
+    "api",
+    "attention",
+    "hooks",
+    "tools",
+    "skills",
+    "digest",
+    "ui_slots"
+  ],
+  "permissions": [
+    "storage:own",
+    "secrets:own",
+    "attention:publish",
+    "events:publish:forge_collab.batch_ready",
+    "events:publish:forge_collab.watches_updated",
+    "events:subscribe:dev_projects.delivery_settled",
+    "events:subscribe:dev_projects.branch_watch_requested",
+    "events:subscribe:dev_projects.watch_requested",
+    "events:subscribe:dev_projects.unwatch_requested",
+    "network:outbound:*",
+    "network:private",
+    "continuation:signal"
+  ],
+  "hooks": [
+    {
+      "event": "dev_projects.branch_watch_requested",
+      "handler": "on_branch_watch_requested"
+    },
+    {
+      "event": "dev_projects.delivery_settled",
+      "handler": "on_delivery_settled",
+      "receipt_for": [
+        "forge_collab.batch_ready"
+      ]
+    },
+    {
+      "event": "dev_projects.watch_requested",
+      "handler": "on_watch_requested"
+    },
+    {
+      "event": "dev_projects.unwatch_requested",
+      "handler": "on_unwatch_requested"
+    }
+  ],
+  "docs": {
+    "entry": "docs/guide.md",
+    "title": "快速上手与协作约定"
+  },
+  "bundled_skills": [
+    {
+      "slug": "forge-collab",
+      "path": "skills/forge-collab.md"
+    }
+  ],
+  "digest": {
+    "domain": "dev",
+    "scopes": {
+      "daily": {
+        "enabled_by_default": true,
+        "title": "Git 协作",
+        "icon": "git-merge",
+        "supports_history": false,
+        "target_offset_days": 0
+      },
+      "weekly": {
+        "enabled_by_default": true,
+        "title": "Git 协作",
+        "icon": "git-merge",
+        "supports_history": false
+      }
+    }
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "gitlab_enabled": {
+        "type": "boolean",
+        "title": "连接 GitLab",
+        "description": "保存后可以手动检查动态。要自动获取更新，请再开启「后台检查新动态」。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "GitLab"
+      },
+      "gitlab_base_url": {
+        "type": "string",
+        "title": "GitLab 网站地址",
+        "description": "使用公司自建的 GitLab 时，填写以 HTTPS 开头的网站根地址。",
+        "x-placeholder": "https://gitlab.com",
+        "default": "https://gitlab.com",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-tier": "primary",
+        "x-group": "GitLab",
+        "x-visible-when": {
+          "gitlab_enabled": [
+            true
+          ]
+        }
+      },
+      "gitlab_access_token": {
+        "type": "string",
+        "title": "GitLab 访问令牌",
+        "description": "请使用有权读取相关项目的只读令牌（read_api）。令牌单独保存在本机。",
+        "x-placeholder": "glpat-...",
+        "x-secret": true,
+        "maxLength": 512,
+        "x-tier": "primary",
+        "x-group": "GitLab",
+        "x-visible-when": {
+          "gitlab_enabled": [
+            true
+          ]
+        }
+      },
+      "gitlab_username": {
+        "type": "string",
+        "title": "我的 GitLab 用户名（可选）",
+        "description": "留空时尝试自动识别，用于忽略自己发出的评论。",
+        "x-placeholder": "留空自动识别",
+        "default": "",
+        "maxLength": 128,
+        "x-tier": "advanced",
+        "x-group": "GitLab",
+        "x-visible-when": {
+          "gitlab_enabled": [
+            true
+          ]
+        }
+      },
+      "github_enabled": {
+        "type": "boolean",
+        "title": "连接 GitHub",
+        "description": "保存后可以手动检查动态。要自动获取更新，请再开启「后台检查新动态」。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "GitHub"
+      },
+      "github_base_url": {
+        "type": "string",
+        "title": "GitHub API 地址",
+        "description": "使用 github.com 时保留默认值。自建 GitHub 请填写服务提供的 API 地址。",
+        "x-placeholder": "https://api.github.com",
+        "default": "https://api.github.com",
+        "maxLength": 256,
+        "x-widget": "url",
+        "x-tier": "advanced",
+        "x-group": "GitHub",
+        "x-visible-when": {
+          "github_enabled": [
+            true
+          ]
+        }
+      },
+      "github_access_token": {
+        "type": "string",
+        "title": "GitHub 访问令牌",
+        "description": "使用能读取通知、相关仓库、拉取请求和检查结果的令牌。令牌单独保存在本机。",
+        "x-placeholder": "github_pat_...",
+        "x-secret": true,
+        "maxLength": 512,
+        "x-tier": "primary",
+        "x-group": "GitHub",
+        "x-visible-when": {
+          "github_enabled": [
+            true
+          ]
+        }
+      },
+      "github_username": {
+        "type": "string",
+        "title": "我的 GitHub 用户名（可选）",
+        "description": "留空时尝试自动识别，用于忽略自己发出的评论。",
+        "x-placeholder": "留空自动识别",
+        "default": "",
+        "maxLength": 128,
+        "x-tier": "advanced",
+        "x-group": "GitHub",
+        "x-visible-when": {
+          "github_enabled": [
+            true
+          ]
+        }
+      },
+      "ignored_bots": {
+        "type": "string",
+        "title": "忽略这些机器人的普通评论",
+        "description": "账号之间用英文逗号分隔。代码行评审和 CI 失败仍会提醒。",
+        "x-placeholder": "dependabot[bot], renovate[bot]",
+        "default": "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]",
+        "maxLength": 2048,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "poll_enabled": {
+        "type": "boolean",
+        "title": "后台检查新动态",
+        "description": "默认关闭，可手动检查。开启后通常每 3 分钟检查一次，发现更新后按已有安排提醒或继续处理。",
+        "default": false,
+        "x-tier": "primary",
+        "x-group": "同步与提醒"
+      },
+      "poll_interval_sec": {
+        "type": "integer",
+        "title": "后台检查间隔（秒）",
+        "description": "默认 180 秒，可设置为 30 到 3600 秒。连接失败时会延后重试。",
+        "default": 180,
+        "minimum": 30,
+        "maximum": 3600,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒",
+        "x-visible-when": {
+          "poll_enabled": [
+            true
+          ]
+        }
+      },
+      "min_wakeup_interval_sec": {
+        "type": "integer",
+        "title": "同一会话接收动态的最短间隔（秒）",
+        "description": "默认 300 秒。间隔内的动态会在后续检查时合并发送。设为 0 可取消间隔。",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 3600,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "max_delivery_attempts": {
+        "type": "integer",
+        "title": "每批动态最多发送几次",
+        "description": "包括第一次发送。默认最多发送 2 次。达到上限后，如果发送失败或等待确认超时，会提醒你处理。",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 5,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
+      },
+      "peer_presence_enabled": {
+        "type": "boolean",
+        "title": "读取团队看板的任务状态",
+        "description": "仅在团队使用兼容的看板服务时开启。用于判断同事是否已在处理，减少重复提醒。",
+        "default": false,
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-collapsed": true
+      },
+      "peer_presence_url": {
+        "type": "string",
+        "title": "看板服务地址",
+        "description": "填写团队提供的 HTTPS 服务地址。请勿粘贴普通看板页面链接或带令牌的地址。",
+        "x-placeholder": "https://tasks.example.com/board",
+        "default": "",
+        "maxLength": 512,
+        "x-widget": "url",
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-visible-when": {
+          "peer_presence_enabled": [
+            true
+          ]
+        }
+      },
+      "peer_presence_key": {
+        "type": "string",
+        "title": "看板访问令牌（可选）",
+        "description": "仅在看板要求登录验证时填写。令牌单独保存在本机。",
+        "x-placeholder": "可选，留空表示无需令牌",
+        "x-secret": true,
+        "maxLength": 256,
+        "x-tier": "advanced",
+        "x-group": "外部任务看板（可选）",
+        "x-visible-when": {
+          "peer_presence_enabled": [
+            true
+          ]
+        }
+      }
+    }
+  },
+  "ui_slots": [
+    {
+      "slot": "settings.status_card",
+      "mode": "status_panel",
+      "actions": [
+        {
+          "id": "sync_now",
+          "label": "立即检查动态",
+          "tier": "primary"
+        },
+        {
+          "id": "test_connection",
+          "label": "测试账号连接",
+          "tier": "secondary"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "poll_external",
+      "description": "立即检查已有关注的 Git 动态。用 follow_git 添加或取消关注。",
+      "risk_level": "L1",
+      "exposure": "secondary",
+      "uses_network": true,
+      "side_effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "follow_git",
+      "description": "关注 PR、MR 或议题。默认一次性等待 PR 合入或议题动态。持续跟进用 mode=continuous，默认接收相关动态。只等下一批动态用 when=activity。仅单条一次性关注且用户明确授权后续动作时填 continue_with。list 查看，remove 取消。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "list",
+              "remove"
+            ]
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "when": {
+            "type": "string",
+            "enum": [
+              "merged",
+              "activity"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "once",
+              "continuous"
+            ]
+          },
+          "continue_with": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "uses_network": true
+    }
+  ],
+  "event_labels": {
+    "dev_projects.delivery_settled": "项目接收动态的结果",
+    "dev_projects.branch_watch_requested": "项目请求关注开发分支",
+    "dev_projects.unwatch_requested": "项目请求取消 Git 关注",
+    "dev_projects.watch_requested": "项目请求关注 Git 动态",
+    "forge_collab.watches_updated": "Git 关注状态更新",
+    "forge_collab.batch_ready": "Git 协作新动态"
+  }
+}

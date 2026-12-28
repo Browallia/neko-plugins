@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build:ui": "node scripts/build_dev_projects_ui.mjs",
+    "test:layout": "node --test tests/*.browser.mts",
     "test:ui": "node --test tests/*.test.mts tests/*.test.mjs"
   },
   "devDependencies": {

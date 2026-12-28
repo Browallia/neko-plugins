@@ -1,284 +1,217 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, SlidersHorizontal, X } from "lucide-react";
+import { useCallback, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MessageCircle } from "lucide-react";
+import { CatThinking, Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
+import { PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
+import { GitChanges } from "./project-git";
+import { type ProjectEvents, Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
 import type { HostBridge } from "./workbench-bridge";
-import type { Quote } from "./host-types";
-import {
-  CatThinking, cleanStreamingDecisionText, Markdown, QuoteBlock, QuoteButton, ToolChips,
-} from "@neko/host-ui";
-import {
-  createOptimisticMessage, messageKey, readProjectDraft, reconcileMessages, saveProjectDraft,
-  type FeedMessage, type OptimisticMessage, type ProjectEvent, type ProjectFeedPage, type ProjectsClient,
-} from "./projects-client";
-import { errorText, Notice, useProjectEvents, type ProjectEvents } from "./project-shared";
 
 type ChatProps = {
   client: ProjectsClient;
-  id: string;
-  subscribeEvents: ProjectEvents;
-  archived: boolean | undefined;
+  project: Project;
   bridge?: HostBridge;
-  showSquad: () => void;
+  version: number;
+  refresh: () => void;
+  selected: boolean;
+  subscribe: ProjectEvents;
+  onRecent: (rows: ProjectMessage[]) => void;
+  linkSession: (sid: string) => void;
 };
 
-type Delta = Extract<ProjectEvent, { type: "project_message_delta" }>;
-type Feed = {
-  messages: FeedMessage[];
-  pending: Map<number, Delta>;
-  runState?: ProjectFeedPage["run_state"];
-  cursor?: string | null;
-  latestId?: number;
-};
-type Action =
-  | { type: "page"; page: ProjectFeedPage; before?: string }
-  | { type: "sync" }
-  | { type: "message"; message: FeedMessage }
-  | Delta
-  | Extract<ProjectEvent, { type: "project_turn_done" }>;
+const author = { user: "我", assistant: "项目负责人", system: "项目动态" };
+const messageStates = new Map([
+  ["queued", "排队中"], ["running", "处理中"], ["failed", "处理失败"], ["stopped", "已停止"], ["archived", "已归档"],
+]);
 
-function inChat(messages: FeedMessage[], event: Delta) {
-  return messages.some(m => m.id === event.message_id || m.request_id === event.request_id);
-}
-
-function reduceFeed(feed: Feed, action: Action): Feed {
-  const { messages } = feed;
-  if (action.type === "sync") return { ...feed, pending: new Map() };
-  if (action.type === "message") return { ...feed, messages: reconcileMessages(messages, action.message) };
-  if (action.type === "project_message_delta" && inChat(messages, action)) {
-    return { ...feed, messages: reconcileMessages(messages, action), runState: "running" };
-  }
-  // An anchor delta can beat its user message during the initial load.
-  const pending = new Map(feed.pending);
-  if (action.type === "project_message_delta") {
-    const previous = pending.get(action.message_id);
-    if (previous && action.seq <= previous.seq) return feed;
-    pending.set(action.message_id, { ...action, delta: (previous?.delta ?? "") + action.delta,
-      activities: action.activities ?? previous?.activities });
-    return { ...feed, pending };
-  }
-  if (action.type === "project_turn_done") {
-    pending.delete(action.message_id);
-    const finished = messages.map(m => m.id === action.message_id && m.status === "running"
-      ? { ...m, status: action.status } : m);
-    return { ...feed, pending, messages: finished };
-  }
-  const { page, before } = action;
-  const older = before !== undefined;
-  if (older && before !== feed.cursor) return feed;
-  // IDs are shared with slots, so arithmetic on adjacent IDs cannot detect
-  // gaps. Compare pages against the last confirmed snapshot, not live echoes.
-  const first = page.messages.at(0)?.id;
-  const gap = !older && first !== undefined && feed.latestId !== undefined && first > feed.latestId;
-  const prepend = older || feed.cursor === undefined || gap;
-  const kept = gap ? messages.filter(m => typeof m.id === "string" || m.id >= first) : messages;
-  let merged = reconcileMessages(kept, page.messages);
-  if (prepend) {
-    // Deltas and local sends may have beaten the initial server page.
-    const order = new Map(page.messages.map((m, i) => [messageKey(m), i]));
-    merged.sort((a, b) => (order.get(messageKey(a)) ?? order.size) - (order.get(messageKey(b)) ?? order.size));
-  }
-  for (const [id, event] of pending) {
-    if (!inChat(merged, event)) continue;
-    const snapshot = merged.find(m => m.id === id)?.text;
-    const delta = snapshot && event.delta.startsWith(snapshot) ? event.delta.slice(snapshot.length) : event.delta;
-    merged = reconcileMessages(merged, { ...event, delta });
-    pending.delete(id);
-  }
-  return {
-    messages: merged, pending,
-    runState: older ? feed.runState : page.run_state,
-    cursor: prepend ? page.next_cursor : feed.cursor,
-    latestId: older ? feed.latestId : (page.messages.at(-1)?.id ?? 0),
-  };
-}
-
-const MessageBody = memo(function MessageBody({ message, readOnly, onQuote }: {
-  message: FeedMessage;
-  readOnly: boolean;
-  onQuote: (value: Quote) => void;
+type Quote = { quoted_role: "assistant" | "user"; quoted_text: string; reply_to: number };
+const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
+  message: ProjectMessage; quote?: (value: Quote) => void; retry?: (value: string) => void;
 }) {
-  const { role, id, text, activities } = message;
-  const streaming = role === "assistant" && message.status === "running";
-  const display = streaming ? cleanStreamingDecisionText(text).display : text;
-  const tools = activities.map(step => ({
-    id: step.id,
-    name: step.name || step.kind,
-    summary: step.summary || step.title,
-    pending: step.pending ?? step.status === "running",
-    ok: step.ok ?? step.status !== "failed",
-  }));
-  return <>
-    <div className="pr-bubble">
-      {role !== "user" && <small>{role === "system" ? "系统" : "主会话"}</small>}
-      <QuoteBlock value={message} />
-      <ToolChips items={tools} />
-      {role === "user" ? <div className="text"><Markdown text={text} inline /></div>
-        : <Markdown text={display} collapsibleCodeThreshold={25} />}
-      {streaming && <div className="pr-stream">
-        <CatThinking liveStatus={tools.find(step => step.pending)?.summary} />
-        <span className="pr-cursor" aria-label="生成中" />
-      </div>}
+  const [copied, setCopied] = useState("");
+  const { role, status, text, changes } = message;
+  const git = !!changes?.length;
+  if (message.initial && text.length > 160) return <details className="pr-message pr-original">
+    <summary>创建时的完整要求 · {messageStates.get(status) || "已接收"}</summary>
+    <p>{text}</p>
+  </details>;
+  return <article className="pr-message" data-role={role}>
+    <div className="pr-meta">
+      {git ? "Git 协作动态" : author[role]}<Timestamp value={message.created_at} />
+      <span className={status === "failed" ? "pr-warn" : undefined}>{git && status === "done" ? "本轮处理结束" : messageStates.get(status)}</span>
     </div>
-    {!readOnly && typeof id === "number" && role !== "system" && !streaming && text.trim() &&
-      <div className="pr-quote-action">
-        <QuoteButton quote={{ reply_to: id, quoted_role: role, quoted_text: text }} onQuote={onQuote} />
-      </div>}
-  </>;
+    {git ? <GitChanges changes={changes} /> : status === "failed" && role === "assistant"
+      ? <details className="pr-warn"><summary>这次回复未完成 · 查看原因</summary><p>{text}</p></details>
+      : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
+    {!git && role !== "system" && <div className="pr-msg-tools">
+      <button type="button" onClick={async () => {
+        try { await navigator.clipboard.writeText(text); setCopied("已复制"); }
+        catch { setCopied("请手动复制"); }
+      }}>{copied || "复制"}</button>
+      {quote && status === "done" && <QuoteButton onQuote={quote}
+        quote={{ quoted_role: role, quoted_text: text.slice(0, 500), reply_to: Number(message.id) }} />}
+      {retry && role === "user" && (status === "failed" || status === "stopped") &&
+        <button type="button" onClick={() => retry(text)}>重新编辑</button>}
+    </div>}
+  </article>;
 });
 
-export function ProjectChat({ client, id, subscribeEvents, archived, bridge, showSquad }: ChatProps) {
-  const [feed, dispatch] = useReducer(reduceFeed, { messages: [], pending: new Map() });
-  const [version, refresh] = useReducer(v => v + 1, 0);
+export function ProjectChat({ client, project, bridge, version, refresh, selected, subscribe, linkSession, onRecent }: ChatProps) {
+  const { id, status } = project;
+  type Page = { items: ProjectMessage[]; has_more?: boolean };
+  const latest = useRef<Page | undefined>(undefined);
+  const [before, setBefore] = useState<number>();
+  const [navigation, setNavigation] = useState(0);
+  const pending = (row: ProjectMessage) => row.status === "running" || row.status === "queued";
+  const { data: page, error } = useSnapshot(version + navigation, async signal => {
+    const old = latest.current;
+    // Only settled pages are append-only. Re-read in-flight rows to reflect receipts and cancellations.
+    const after = !before && old?.has_more !== undefined && !old.items.some(pending)
+      ? Number(old.items.at(-1)?.id) : undefined;
+    const next = await client.messages(id, signal, before, after);
+    if (after && old && !next.has_more) {
+      const rows = [...old.items, ...next.items];
+      next.items = rows.slice(-40);
+      next.has_more = old.has_more || rows.length > 40;
+    }
+    if (!signal.aborted && !before) latest.current = next;
+    return next;
+  }, value => !before && (status === "running" || value?.items.some(pending)) ? 3000 : 15000);
+  const messages = page?.items;
+  useEffect(() => {
+    if (page && !before && page === latest.current) {
+      onRecent(page.items.filter(m => m.role === "assistant" && m.status === "done" && m.text.trim()).slice(-3).reverse());
+    }
+  }, [page, before, onRecent]);
+  function navigate(cursor?: number) {
+    follow.current = true;
+    setBefore(cursor);
+    setNavigation(n => n + 1);
+  }
+  const [quoted, setQuoted] = useState<Quote>();
+  const [stopping, setStopping] = useState<number>();
+  const [failedStop, setFailedStop] = useState<number>();
+  const [stream, setStream] = useState<{ id: number; text: string }>();
+  const current = status === "running" && !before ? project.active : null;
+  useEffect(() => subscribe(event => {
+    if (event.type === "offline" || event.type === "sync" || event.type === "server_restarting") {
+      setStream(undefined);
+    } else if (current && event.type === "plugin_event" && event.plugin_id === PROJECT_PLUGIN_ID &&
+      event.event === "project_preview" && event.payload.project_id === id &&
+      event.payload.message_id === current.message_id && typeof event.payload.preview === "string") {
+      setStream({ id: current.message_id, text: event.payload.preview });
+    }
+  }), [subscribe, id, current?.message_id]);
+  async function stop() {
+    if (!current || stopping === current.message_id) return;
+    setStopping(current.message_id);
+    setFailedStop(undefined);
+    try {
+      await client.stop(id, current.message_id);
+    } catch {
+      setStopping(undefined);
+      setFailedStop(current.message_id);
+    } finally { refresh(); }
+  }
+  const preview = current && (stream?.id === current.message_id ? stream.text : current.preview);
   const [draft, setDraft] = useState("");
-  const draftRevision = useRef(0);
-  const draftStorage = bridge?.storage;
-  const [quote, setQuote] = useState<Quote>();
+  const candidate = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.exec(draft)?.[0].toLowerCase();
+  const [saved, setSaved] = useState(true);
+  const edits = useRef(0);
+  const storage = bridge?.storage;
+  const send = useSubmission();
+  const locked = status === "paused" || status === "archived";
+  const log = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
-  const selectQuote = useCallback((value: Quote) => {
-    setQuote(value);
-    input.current?.focus({ preventScroll: true });
+
+  const quote = useCallback((value: Quote) => {
+    setQuoted(value);
+    input.current?.focus();
   }, []);
-  const [draftSaved, setDraftSaved] = useState(true);
   useEffect(() => {
     let active = true;
-    // A slow read must not replace a draft the user has already edited.
-    readProjectDraft(id, draftStorage).then(value => {
-      if (active && draftRevision.current === 0) setDraft(value);
+    readProjectDraft(id, storage).then(value => {
+      if (active && !edits.current) setDraft(value);
     }, () => {
-      if (active && draftRevision.current === 0) setDraftSaved(false);
+      if (active && !edits.current) setSaved(false);
     });
     return () => { active = false; };
-  }, [id, draftStorage]);
-  const [error, setError] = useState("");
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [atEnd, setAtEnd] = useState(true);
-  const scroll = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  const anchor = useRef<number | null>(null);
-  const readOnly = archived !== false;
-
-  useProjectEvents(subscribeEvents, event => {
-    if (event.type === "sync") {
-      dispatch(event);
-      return refresh();
-    }
-    if (event.project_id !== id || event.slot_id || event.type === "project_updated") return;
-    if (event.type !== "project_turn_started") dispatch(event);
-    if (event.type !== "project_message_delta") refresh();
-  });
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    client.messages(id, null, signal).then(page => {
-      if (signal.aborted) return;
-      dispatch({ type: "page", page });
-      setError("");
-    }, e => {
-      if (!signal.aborted) setError(errorText(e));
-    });
-    return () => controller.abort();
-  }, [id, client, version]);
-
-  useLayoutEffect(() => {
-    const node = scroll.current!;
-    if (anchor.current !== null) {
-      node.scrollTop = node.scrollHeight - anchor.current;
-      anchor.current = null;
-    } else if (follow.current) node.scrollTop = node.scrollHeight;
-  }, [feed.messages]);
-
-  async function loadOlder() {
-    if (!feed.cursor || loadingOlder) return;
-    setLoadingOlder(true);
-    try {
-      const page = await client.messages(id, feed.cursor);
-      const node = scroll.current;
-      if (!node) return;
-      anchor.current = node.scrollHeight - node.scrollTop;
-      dispatch({ type: "page", page, before: feed.cursor });
-      setError("");
-    } catch (e) { setError(errorText(e)); }
-    finally { setLoadingOlder(false); }
-  }
+  }, [id, storage]);
 
   function edit(text: string) {
     setDraft(text);
-    const revision = ++draftRevision.current;
-    saveProjectDraft(id, text, draftStorage).then(() => {
-      if (draftRevision.current === revision) setDraftSaved(true);
+    const revision = ++edits.current;
+    saveProjectDraft(id, text, storage).then(() => {
+      if (revision === edits.current) setSaved(true);
     }, () => {
-      if (draftRevision.current !== revision) return;
-      setDraftSaved(false);
-      void bridge?.ui.toast("无法保存项目草稿，当前输入仍在。", "warn").catch(() => {});
+      if (revision === edits.current) setSaved(false);
     });
   }
-  async function send(local: OptimisticMessage) {
-    follow.current = true;
-    setAtEnd(true);
-    dispatch({ type: "message", message: { ...local, status: "sending", error: undefined } });
-    try {
-      const { text, request_id, reply_to, quoted_role, quoted_text } = local;
-      const { message } = await client.send(id, { text, request_id, reply_to, quoted_role, quoted_text });
-      dispatch({ type: "message", message });
-    } catch (e) {
-      dispatch({ type: "message", message: { ...local, status: "failed", error: errorText(e) } });
-    }
-  }
+
+  useLayoutEffect(() => {
+    const node = log.current;
+    if (node && follow.current) node.scrollTop = node.scrollHeight;
+  }, [messages, selected, preview]);
+
   function submit() {
-    if (readOnly || !draft.trim()) return;
-    void send(createOptimisticMessage(draft.trim(), undefined, quote));
-    setQuote(undefined);
-    edit("");
+    if (locked || !draft.trim() || send.busy) return;
+    const text = quoted
+      ? "> " + (quoted.quoted_role === "user" ? "我" : "项目负责人") + "（引用）\n> " +
+        quoted.quoted_text.replace(/\n/g, "\n> ") + "\n\n" + draft.trim()
+      : draft.trim();
+    void send.submit(text, async requestId => {
+      await client.send(id, text, requestId);
+      if (!log.current) return;
+      if (before) navigate();
+      follow.current = true;
+      setQuoted(undefined);
+      edit("");
+      refresh();
+      input.current?.focus();
+    });
   }
-  return <>
-    <div ref={scroll} className="pr-feed" role="log" aria-label="项目主聊" onScroll={e => {
-      const node = e.currentTarget;
+
+  return <section className="pr-chat" aria-label="项目会话">
+    <h3><MessageCircle aria-hidden />项目会话</h3>
+    <div ref={log} className="pr-log" role="log" onScroll={event => {
+      const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
-      setAtEnd(follow.current);
     }}>
-      <div className="pr-column">
-        {feed.cursor && <button className="pr-older" onClick={loadOlder} disabled={loadingOlder}>
-          {loadingOlder ? "读取中…" : "查看更早的消息"}
-        </button>}
-        {!feed.messages.length && !error && <div className="pr-empty">
-          {feed.cursor === undefined ? "读取主聊中…" : archived ? "暂无消息" : "说说下一步想推进的事"}
-        </div>}
-        {feed.messages.map(message => <article key={messageKey(message)} className="pr-message" data-role={message.role}>
-          <MessageBody message={message} readOnly={readOnly} onQuote={selectQuote} />
-          {message.status === "sending" && <small>发送中…</small>}
-          {message.status === "queued" && <small>排队中</small>}
-          {message.status === "failed" && ("error" in message
-            ? <div className="pr-notice" role="alert">{message.error}
-              <button disabled={readOnly} onClick={() => void send(message)}>重发</button>
-            </div> : <small>本轮执行失败</small>)}
-        </article>)}
-      </div>
-    </div>
-    <div className="pr-column pr-bottom">
-      {!atEnd && <button className="pr-jump" aria-label="回到最新消息" onClick={() => {
-        const node = scroll.current!;
-        node.scrollTop = node.scrollHeight;
-      }}><ArrowDown aria-hidden /></button>}
-      {error && <Notice text={error} retry={refresh} />}
-      {!draftSaved && <small role="alert">浏览器无法保存草稿</small>}
-      {feed.runState === "waiting_approval" && <small>主会话等待审批</small>}
-      {quote && <div className="quote-preview">
-        <QuoteBlock value={quote} />
-        <button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X aria-hidden /></button>
+      {(page?.has_more || before) && <div className="pr-history">
+        {page?.has_more && <button onClick={() => navigate(Number(messages?.[0]?.id))}>查看更早消息</button>}
+        {before && <button onClick={() => navigate()}>返回最新消息</button>}
       </div>}
-      <form className="pr-compose" onSubmit={e => { e.preventDefault(); submit(); }}>
-        <button type="button" disabled={archived === undefined} onClick={showSquad} aria-label="打开小队详情"><SlidersHorizontal aria-hidden /></button>
-        <textarea ref={input} value={draft} rows={1} disabled={readOnly} aria-label="主聊消息"
-          placeholder={archived === undefined ? "正在读取项目…" : readOnly ? "已归档，恢复后可继续" : "发消息给主会话…"}
-          onChange={e => edit(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && window.matchMedia("(pointer: fine)").matches) {
-              e.preventDefault();
-              submit();
-            }
-          }} />
-        <button className="pr-primary" disabled={!draft.trim() || readOnly} aria-label="发送"><ArrowUp aria-hidden /></button>
-      </form>
+      {!messages && !error && <p role="status">正在读取会话…</p>}
+      {messages?.length === 0 && <p className="pr-empty">{locked ? "暂无消息" : "可以在这里给项目负责人补充要求。"}</p>}
+      {messages?.map(message => <ChatMessage key={message.id} message={message}
+        quote={locked || send.busy ? undefined : quote}
+        retry={locked || send.busy || draft ? undefined : edit} />)}
+      {current && <article className="pr-message pr-live" aria-live="off">
+        <CatThinking key={current.message_id} since={current.started_at} liveStatus={current.title}
+          stop={stop} stopping={stopping === current.message_id} />
+        {preview && <p>{preview}</p>}
+      </article>}
     </div>
-  </>;
+    <div className="pr-bottom">
+      {error && <Notice text={error} retry={refresh} />}
+      {current && failedStop === current.message_id && <Notice text="无法停止这次回复，请核对最新进展。" />}
+      {send.error && <Notice text={send.error} />}
+      {!saved && <small role="alert">未能保存草稿，离开前请复制需要的内容。</small>}
+      {locked ? <p className="pr-muted">{status === "paused"
+        ? "项目已暂停，恢复后可继续会话。已开始的任务可能仍在运行。" : "项目已归档，仅供查阅。"}</p>
+        : !ChatInput || !SendButton ? <Notice text="请先更新 Neko，再使用新版项目会话。" /> : <>
+          {candidate && /codex|gpt|会话/i.test(draft) && !project.codex_sessions?.includes(candidate) &&
+            <button type="button" disabled={send.busy} onClick={() => linkSession(candidate)}>
+              关联此 Codex 会话 · {candidate.slice(0, 8)}…
+            </button>}
+          {quoted && <div className="pr-quoted"><QuoteBlock value={quoted} />
+            <button disabled={send.busy} onClick={() => setQuoted(undefined)}>取消引用</button></div>}
+          <div className="pr-compose">
+            <ChatInput input={input} aria-label="项目消息" placeholder="给项目负责人发消息…"
+              draft={draft} submit={submit} readOnly={send.busy} onChange={e => edit(e.target.value)} />
+            <SendButton className="pr-primary" disabled={send.busy || !draft.trim()} onClick={submit} />
+          </div>
+        </>}
+    </div>
+  </section>;
 }

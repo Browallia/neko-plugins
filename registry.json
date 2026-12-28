@@ -11,7 +11,22 @@
       "min_pa_version": "1.4.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-apple-health-0.7.3.tar.gz",
-      "sha256": "d87290c45545042df81ea6606c286ac238c1ec9a9a1632db0922b80925396482"
+      "sha256": "d87290c45545042df81ea6606c286ac238c1ec9a9a1632db0922b80925396482",
+      "permissions": [
+        "secrets:own",
+        "storage:own",
+        "host:info",
+        "http:webhook",
+        "network:outbound:*"
+      ],
+      "capabilities": [
+        "webhooks",
+        "tools",
+        "ui_slots",
+        "skills",
+        "views",
+        "digest"
+      ]
     },
     {
       "id": "neko-plugin-bark",
@@ -23,7 +38,26 @@
       "min_pa_version": "1.3.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-bark-0.2.1.tar.gz",
-      "sha256": "6099e53d3f89e6d76dfac6200b0628113cae7626647e0dec2bac7e4e0c051787"
+      "sha256": "6099e53d3f89e6d76dfac6200b0628113cae7626647e0dec2bac7e4e0c051787",
+      "permissions": [
+        "network:loopback",
+        "network:private",
+        "network:outbound:*",
+        "secrets:own",
+        "storage:own",
+        "events:subscribe:subtask.*",
+        "events:subscribe:decision.required",
+        "events:subscribe:echo.due",
+        "events:subscribe:todo.due",
+        "events:subscribe:approval.required",
+        "events:subscribe:dreaming.report_ready"
+      ],
+      "capabilities": [
+        "channel",
+        "hooks",
+        "tools",
+        "ui_slots"
+      ]
     },
     {
       "id": "neko-plugin-copilot-sync",
@@ -35,7 +69,15 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-copilot-sync-0.2.0.tar.gz",
-      "sha256": "00d9b51bec3042feed7d9439d059a858c6f18c353385cfb855560b859deb24b8"
+      "sha256": "00d9b51bec3042feed7d9439d059a858c6f18c353385cfb855560b859deb24b8",
+      "permissions": [
+        "storage:own",
+        "host:info"
+      ],
+      "capabilities": [
+        "tools",
+        "ui_slots"
+      ]
     },
     {
       "id": "neko-plugin-custom-providers",
@@ -47,7 +89,22 @@
       "min_pa_version": "1.3.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-custom-providers-0.2.2.tar.gz",
-      "sha256": "cfa66abe9627607b94034b34980e295c56cf3d57ae8dbaa7d0d5ddd10d6ba6be"
+      "sha256": "cfa66abe9627607b94034b34980e295c56cf3d57ae8dbaa7d0d5ddd10d6ba6be",
+      "permissions": [
+        "network:loopback",
+        "network:private",
+        "runtime:provider",
+        "runtime:codex_profile",
+        "network:outbound:*",
+        "storage:own",
+        "secrets:own"
+      ],
+      "capabilities": [
+        "runtime_provider",
+        "tools",
+        "ui_slots",
+        "views"
+      ]
     },
     {
       "id": "neko-plugin-custom-theme",
@@ -59,19 +116,84 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "static_theme",
       "download_url": "dist/neko-plugin-custom-theme-1.0.0.tar.gz",
-      "sha256": "349b5da0cd9bb33ae6762fb4fcc7d46b610904d1421ea69d51c2aeb4f26717b0"
+      "sha256": "349b5da0cd9bb33ae6762fb4fcc7d46b610904d1421ea69d51c2aeb4f26717b0",
+      "permissions": [],
+      "capabilities": [
+        "theme"
+      ]
     },
     {
       "id": "neko-plugin-dev-projects",
-      "name": "研发项目与桌面伴侣",
-      "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",
+      "name": "研发项目",
+      "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "1.2.1",
-      "min_pa_version": "1.4.0",
+      "latest_version": "2.0.7",
+      "min_pa_version": "1.7.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-1.2.1.tar.gz",
-      "sha256": "e7bc9907515a1c85f0d9ec024b65cba0c199402fce6f926542003cf077e6aee2"
+      "download_url": "dist/neko-plugin-dev-projects-2.0.7.tar.gz",
+      "sha256": "b924285045a7c1d614ebfc230288a402897b781c19312431d22a9d56295c2f96",
+      "permissions": [
+        "network:loopback",
+        "storage:own",
+        "runtime:invoke",
+        "runtime:owner",
+        "runtime:repository",
+        "runtime:codex_history",
+        "attention:publish",
+        "events:subscribe:forge_collab.batch_ready",
+        "events:subscribe:forge_collab.watches_updated",
+        "events:publish:dev_projects.delivery_settled",
+        "events:publish:dev_projects.watch_requested",
+        "events:publish:dev_projects.branch_watch_requested",
+        "events:publish:dev_projects.unwatch_requested",
+        "continuation:signal"
+      ],
+      "capabilities": [
+        "api",
+        "attention",
+        "hooks",
+        "ui_slots",
+        "views",
+        "tools",
+        "skills",
+        "digest"
+      ]
+    },
+    {
+      "id": "neko-plugin-forge-collab",
+      "name": "Git 协作",
+      "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "0.3.5",
+      "min_pa_version": "1.7.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-forge-collab-0.3.5.tar.gz",
+      "sha256": "6b786f289e8b486535145f5e948033c1a826d962151b38219314add4d82fa850",
+      "permissions": [
+        "storage:own",
+        "secrets:own",
+        "attention:publish",
+        "events:publish:forge_collab.batch_ready",
+        "events:publish:forge_collab.watches_updated",
+        "events:subscribe:dev_projects.delivery_settled",
+        "events:subscribe:dev_projects.branch_watch_requested",
+        "events:subscribe:dev_projects.watch_requested",
+        "events:subscribe:dev_projects.unwatch_requested",
+        "network:outbound:*",
+        "network:private",
+        "continuation:signal"
+      ],
+      "capabilities": [
+        "api",
+        "attention",
+        "hooks",
+        "tools",
+        "skills",
+        "digest",
+        "ui_slots"
+      ]
     },
     {
       "id": "neko-plugin-health-connect",
@@ -83,7 +205,22 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-health-connect-0.1.0.tar.gz",
-      "sha256": "182229e06d8e1b61f5092d214a615a6981ff1a78cad0de333892c36858edf3a3"
+      "sha256": "182229e06d8e1b61f5092d214a615a6981ff1a78cad0de333892c36858edf3a3",
+      "permissions": [
+        "secrets:own",
+        "storage:own",
+        "host:info",
+        "http:webhook",
+        "network:outbound:*"
+      ],
+      "capabilities": [
+        "webhooks",
+        "tools",
+        "ui_slots",
+        "skills",
+        "views",
+        "digest"
+      ]
     },
     {
       "id": "neko-plugin-notify",
@@ -95,7 +232,27 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-notify-0.1.0.tar.gz",
-      "sha256": "cf176247f67eff328832cdcf93baa2f28c340f1b0def8cf06b46e23af9ac1f2b"
+      "sha256": "cf176247f67eff328832cdcf93baa2f28c340f1b0def8cf06b46e23af9ac1f2b",
+      "permissions": [
+        "network:loopback",
+        "network:private",
+        "network:outbound:*",
+        "secrets:own",
+        "storage:own",
+        "events:subscribe:subtask.*",
+        "events:subscribe:approval.required",
+        "events:subscribe:decision.required",
+        "events:subscribe:todo.due",
+        "events:subscribe:echo.due",
+        "events:subscribe:dreaming.report_ready",
+        "events:subscribe:tunnel.online"
+      ],
+      "capabilities": [
+        "channel",
+        "hooks",
+        "tools",
+        "ui_slots"
+      ]
     },
     {
       "id": "neko-plugin-tunnel",
@@ -107,7 +264,23 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-tunnel-0.2.2.tar.gz",
-      "sha256": "9383a7e8c9af60dd521dca4a88c23dd2661d2ed4b3ba83c96914acb49f5dc255"
+      "sha256": "9383a7e8c9af60dd521dca4a88c23dd2661d2ed4b3ba83c96914acb49f5dc255",
+      "permissions": [
+        "network:loopback",
+        "network:private",
+        "secrets:own",
+        "storage:own",
+        "host:info",
+        "network:outbound:*",
+        "process:spawn:cloudflared",
+        "process:spawn:tailscale",
+        "events:publish:tunnel.online"
+      ],
+      "capabilities": [
+        "service",
+        "tools",
+        "ui_slots"
+      ]
     }
   ]
 }

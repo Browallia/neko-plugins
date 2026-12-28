@@ -1,14 +1,14 @@
-"""Project routes inherit the gateway's normal authentication dependencies."""
+"""Both the workbench and Neko operate on the same documents and inboxes."""
 
 import asyncio
-from typing import Annotated
+from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import briefs, codex_sync, desktop, git_workspace, host, models, runtime, store
+from . import codex_history, desktop, forge, host, models, runtime, store, workdirs
 
 
 class ProjectRoute(APIRoute):
@@ -29,22 +29,18 @@ router = APIRouter(prefix="/projects", route_class=ProjectRoute)
 
 
 @router.get("")
-def projects(include_archived: bool = False):
-    if host.ctx.config["codex_desktop_sync"]:
-        codex_sync.auto_sync()
-    return {"items": [store.summary(p) for p in store.projects(include_archived)]}
+def projects(include_archived: bool = True):
+    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)]}
 
 
 @router.post("", status_code=201)
-def create(body: models.Create):
-    return store.create(body)
+async def create(body: models.Create):
+    return await runtime.create(body)
 
 
 @router.get("/desktop-sidebar")
-def sidebar(sync: bool = False):
-    if sync and host.ctx.config["codex_desktop_sync"]:
-        codex_sync.auto_sync()
-    return store.desktop_sidebar()
+def sidebar():
+    return {"hidden_thread_ids": []}
 
 
 @router.get("/desktop-models")
@@ -70,100 +66,199 @@ def desktop_read(thread_id: str):
 @router.post("/desktop-turns")
 def desktop_turn(body: desktop.NewTurn):
     turn = desktop.begin(body)
-    return StreamingResponse(desktop.stream(body, turn), media_type="application/x-ndjson")
+    return StreamingResponse(
+        desktop.stream(body, turn), media_type="application/x-ndjson"
+    )
 
 
-@router.get("/codex-candidates")
-def candidates():
-    return codex_sync.candidates()
+def detail(project_id: str):
+    return store.detail(store.read(project_id))
 
 
-@router.post("/codex-import")
-def import_squads(body: models.CodexImport):
-    return codex_sync.import_squads(body)
-
-
-@router.post("/codex-sync")
-def sync_squads(body: models.CodexSync | None = None):
-    return {
-        "ok": True,
-        "synced_ids": codex_sync.sync_squads(body.squad_ids if body else None),
-    }
-
-
-@router.get("/by-thread/{thread_id}")
-def by_thread(thread_id: str):
-    return briefs.by_thread(thread_id)
+def linked_history(pid, sid, before=None):
+    sid = codex_history.identifier(sid)
+    if sid not in store.read(pid)["codex_sessions"]:
+        raise HTTPException(403, "请先在项目中关联这条 Codex 会话")
+    result = codex_history.read(sid, before)
+    if sid not in store.read(pid)["codex_sessions"]:
+        raise HTTPException(403, "这条会话已解除关联")
+    return result
 
 
 @router.get("/{project_id}")
-def detail(project_id: str, refresh: bool = True):
-    if not refresh:
-        return store.detail(store.read(project_id))
-    return store.refresh(project_id)
+def room(project_id: str, workdir: str | None = None, codex_session_id: str | None = None,
+         before: int | None = None):
+    if codex_session_id is not None:
+        return linked_history(project_id, codex_session_id, before)
+    if workdir is not None:
+        return workdirs.inspect(project_id, workdir)
+    # Live observations are UI-only. They never revise the document or wake the owner.
+    with host.database() as db:
+        row = store.load(db, project_id)
+        queued = db.execute("""SELECT COUNT(*) FROM project_messages
+            WHERE project_id=? AND status='queued'""", (project_id,)).fetchone()[0]
+        active = runtime.activity(project_id) if row["status"] == "running" else None
+        if active and not db.execute(
+            "SELECT 1 FROM project_messages WHERE project_id=? AND id=? AND status='running'",
+            (project_id, active["message_id"]),
+        ).fetchone():
+            active = None
+    monitor = forge.projection(row)
+    return dict(store.detail(store.snapshot(row)), monitoring=monitor, watch_status=store.watch_status(monitor),
+                queued=queued, active=active)
 
 
-@router.delete("/{project_id}")
-def delete(project_id: str):
-    return store.delete(project_id)
-
-
-@router.patch("/{project_id}/state")
+@router.patch("/{project_id}")
 async def update(project_id: str, body: models.Update):
-    room = await asyncio.to_thread(store.update, project_id, body)
-    if body.accept_slots:
-        runtime.resume_waiting(room, host.ctx.runtime.run_turn)
-    return room
-
-
-@router.post("/{project_id}/slots")
-async def dispatch(project_id: str, body: models.Dispatch):
-    room = await asyncio.to_thread(runtime.dispatch, project_id, body)
-    for slot in body.slots:
-        runtime.start(project_id, slot.slot_id, host.ctx.runtime.run_turn)
-    return room
-
-
-@router.post("/{project_id}/slots/{slot_id}/integrate")
-async def integrate(project_id: str, slot_id: str, body: models.Integrate):
-    result = await asyncio.to_thread(store.integrate, project_id, slot_id, body)
-    runtime.resume_waiting(result["project"], host.ctx.runtime.run_turn)
-    return result
-
-
-@router.get("/{project_id}/slots/{slot_id}/diff")
-def diff(project_id: str, slot_id: str, path: str):
-    p = store.read(project_id)
-    return git_workspace.diff(p, store.slot_for(p, slot_id), path)
+    return await runtime.update(project_id, body)
 
 
 @router.get("/{project_id}/messages")
-def messages(
-    project_id: str,
-    cursor: Annotated[int, Query(gt=0, lt=2**63)] | None = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 12,
-):
-    codex_sync.sync(project_id)
-    return runtime.feed(project_id, cursor, limit)
+def messages(project_id: str, before: int | None = None, after: int = 0):
+    return store.message_page(project_id, before, after)
 
 
-async def send(project_id, slot_id, body):
-    result = await asyncio.to_thread(runtime.enqueue_message, project_id, slot_id, body)
-    if not result["deduplicated"]:
-        runtime.start(
-            project_id,
-            slot_id,
-            host.ctx.runtime.run_turn,
-            steer=(body.mode or ("steer" if slot_id else "queue")) == "steer",
-        )
-    return result
+@router.post("/{project_id}/messages/{message_id}/stop")
+async def stop(project_id: str, message_id: int):
+    # Cancellation and worker activation run on the same event loop.
+    return runtime.stop_reply(project_id, message_id)
 
 
 @router.post("/{project_id}/messages")
 async def message(project_id: str, body: models.Send):
-    return await send(project_id, "", body)
+    return await runtime.send(project_id, body.request_id, "user", body.text)
 
 
-@router.post("/{project_id}/slots/{slot_id}/steer")
-async def steer(project_id: str, slot_id: str, body: models.Send):
-    return await send(project_id, slot_id, body)
+@router.get("/{project_id}/external-watches")
+def external_watches(project_id: str):
+    return {"ok": True, "watches": forge.watches(project_id)}
+
+
+_watch_receipts = {}
+
+
+def confirm_watch(pid, data):
+    waiter = _watch_receipts.get((pid, data.get("request_id")))
+    if waiter and not waiter.done() and isinstance(data.get("result"), dict):
+        waiter.set_result(data["result"])
+
+
+async def watch(pid, body, remove=False):
+    project = await asyncio.to_thread(store.read, pid)
+    if project["status"] == "archived":
+        raise HTTPException(409, "项目已归档")
+    request_id = uuid4().hex
+    data = dict(target_id="project:" + pid, urls=body.urls, request_id=request_id)
+    if not remove:
+        data.update(mode="explicit", follow_mode=body.mode, when=body.when)
+    event = "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
+    key = (pid, request_id)
+    waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
+    try:
+        if not host.ctx.emit_domain_event(event, data):
+            raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
+        try:
+            return await asyncio.wait_for(waiter, timeout=20)
+        except TimeoutError:
+            return {"ok": False, "skipped": "pending", "status": "pending", "error": "已提交，尚未确认。可在项目中查看结果。"}
+    finally:
+        _watch_receipts.pop(key, None)
+
+
+@router.post("/{project_id}/watch-external")
+async def watch_external(project_id: str, body: models.WatchExternal):
+    return await watch(project_id, body)
+
+
+@router.post("/{project_id}/unwatch-external")
+async def unwatch_external(project_id: str, body: models.ExternalUrls):
+    return await watch(project_id, body, remove=True)
+
+
+def authorize(caller, name, pid):
+    owner = caller not in (None, "main")
+    if owner and (
+        name not in {"inspect_project", "update_project", "follow_git"}
+        or not isinstance(pid, str)
+        or caller != f"{host.ctx.plugin_id}/{pid}"
+    ):
+        raise HTTPException(403, "负责人只能查看和更新自己的项目")
+    return owner
+
+
+async def command(name, args):
+    pid = args.pop("project_id", None)
+    owner = authorize(host.ctx.runtime.caller_owner(), name, pid)
+    if name == "read_codex_session":
+        sid = args.pop("codex_session_id")
+        before = args.pop("before", None)
+        revision = args.pop("expected_revision", None)
+        if args or (pid is None) != (revision is None) or (pid is not None and before is not None):
+            raise HTTPException(422, "只读时仅提供会话 ID 和可选的分页位置，关联时请同时提供项目和版本")
+        result = await asyncio.to_thread(codex_history.read, sid, before)
+        if pid is not None:
+            project = await asyncio.to_thread(store.read, pid)
+            links = project["codex_sessions"]
+            if result["codex_session_id"] not in links:
+                project = await runtime.update(pid, models.Update(
+                    expected_revision=revision, codex_sessions=[*links, result["codex_session_id"]]
+                ))
+            result.update(project_id=pid, revision=project["revision"], linked=True)
+        return result
+    if name == "follow_project":
+        return await asyncio.to_thread(store.follow, pid, **args)
+    if name == "create_project" and pid is None:
+        return await runtime.create(models.Create(**args), "neko")
+    if name == "list_projects" and pid is None and set(args) <= {"include_archived"}:
+        if not isinstance(args.get("include_archived", True), bool):
+            raise ValueError
+        listing = await asyncio.to_thread(projects, **args)
+        return {"items": [store.summary(item) for item in listing["items"]]}
+    if not isinstance(pid, str) or not pid:
+        raise ValueError
+    if name == "follow_git":
+        if not owner:
+            raise HTTPException(403, "仅项目负责人可使用本项目的关注工具")
+        action = args.pop("action")
+        if action == "list" and not args:
+            return await asyncio.to_thread(external_watches, pid)
+        if action not in {"add", "remove"}:
+            raise ValueError
+        body = models.WatchExternal(**args) if action == "add" else models.ExternalUrls(**args)
+        return await watch(pid, body, remove=action == "remove")
+    if name == "inspect_project" and "codex_session_id" in args and set(args) <= {"codex_session_id", "before"}:
+        return await asyncio.to_thread(linked_history, pid, args["codex_session_id"], args.get("before"))
+    if name == "inspect_project" and set(args) == {"workdir"}:
+        return await asyncio.to_thread(workdirs.inspect, pid, args["workdir"])
+    if name == "inspect_project" and not args:
+        project = await asyncio.to_thread(detail, pid)
+        tasks = project["tasks"]
+        if not project.get("stale"):
+            project["task_count"] = len(tasks)
+        project["tasks"] = [
+            {
+                key: task[key]
+                for key in ("id", "title", "status", "delivery_status", "attempt")
+                if key in task
+            }
+            for task in tasks[:20]
+        ]
+        def watch_summary():
+            with host.database() as db:
+                return forge.projection(store.load(db, pid))
+
+        tracking = await asyncio.to_thread(watch_summary)
+        project["watch_count"] = tracking["total"]
+        project["watch_status"] = store.watch_status(tracking)
+        if tracking["total"] and tracking.get("automatic") is False:
+            project["notice"] = "Git 后台检查已关闭，需要手动检查动态。"
+        project["watches"] = tracking["items"][:10]
+        return project
+    if name == "send_project_message":
+        body = models.Send(**args)
+        return await runtime.send(pid, body.request_id, "neko", body.text)
+    if name == "control_project" and set(args) == {"expected_revision", "action"}:
+        return await runtime.update(pid, models.Update(**args))
+    if name == "update_project" and not {"action", "codex_sessions"}.intersection(args):
+        return await runtime.update(pid, models.Update(**args), owner=owner)
+    raise ValueError

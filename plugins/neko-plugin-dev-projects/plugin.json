@@ -1,14 +1,14 @@
 {
   "schema_version": "2.0",
   "id": "neko-plugin-dev-projects",
-  "name": "研发项目与桌面伴侣",
-  "description": "集中查看项目进度、协作成员与验收结果，也能同步 Codex 桌面小队、检查 Copilot 连接。",
-  "version": "1.2.1",
+  "name": "研发项目",
+  "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
+  "version": "2.0.7",
   "author": {
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.4.0",
+  "min_pa_version": "1.7.0",
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
@@ -18,7 +18,9 @@
   "capabilities": [
     "api",
     "attention",
+    "hooks",
     "ui_slots",
+    "views",
     "tools",
     "skills",
     "digest"
@@ -27,7 +29,32 @@
     "network:loopback",
     "storage:own",
     "runtime:invoke",
-    "attention:publish"
+    "runtime:owner",
+    "runtime:repository",
+    "runtime:codex_history",
+    "attention:publish",
+    "events:subscribe:forge_collab.batch_ready",
+    "events:subscribe:forge_collab.watches_updated",
+    "events:publish:dev_projects.delivery_settled",
+    "events:publish:dev_projects.watch_requested",
+    "events:publish:dev_projects.branch_watch_requested",
+    "events:publish:dev_projects.unwatch_requested",
+    "continuation:signal"
+  ],
+  "hooks": [
+    {
+      "event": "forge_collab.batch_ready",
+      "handler": "on_forge_batch"
+    },
+    {
+      "event": "forge_collab.watches_updated",
+      "handler": "on_forge_watches_updated",
+      "receipt_for": [
+        "dev_projects.branch_watch_requested",
+        "dev_projects.watch_requested",
+        "dev_projects.unwatch_requested"
+      ]
+    }
   ],
   "docs": {
     "entry": "docs/guide.md",
@@ -36,65 +63,61 @@
   "config_schema": {
     "type": "object",
     "properties": {
-      "import_legacy_database": {
+      "codex_desktop_sync": {
         "type": "boolean",
-        "title": "从旧版插件只读导入",
-        "description": "开启后仅在项目表为空时从旧版研发项目插件迁入数据。",
-        "default": false,
-        "x-tier": "advanced"
+        "title": "自动读取 ChatGPT 版本",
+        "default": true,
+        "x-tier": "advanced",
+        "description": "启用插件或保存设置时，读取这台 Mac 上安装的 ChatGPT 版本。关闭后仍可使用项目。",
+        "x-group": "桌面应用与连接检查"
       },
       "app_path": {
         "type": "string",
-        "title": "ChatGPT.app 路径",
+        "title": "ChatGPT 应用位置",
         "default": "/Applications/ChatGPT.app",
         "x-tier": "advanced",
         "x-visible-when": {
           "codex_desktop_sync": [
             true
           ]
-        }
+        },
+        "description": "只有应用安装在其他位置时才需要修改。",
+        "x-group": "桌面应用与连接检查"
+      },
+      "copilot_bridge_enabled": {
+        "type": "boolean",
+        "title": "显示 Copilot 连接检查",
+        "default": false,
+        "x-tier": "advanced",
+        "description": "使用本机 Copilot 服务时再开启。点击「检查 Copilot 连接」后才会检测，不会切换 Neko 使用的模型。",
+        "x-group": "桌面应用与连接检查"
       },
       "copilot_base_url": {
         "type": "string",
-        "title": "Copilot 本机连接地址",
-        "description": "只能填写这台电脑的地址（例如 localhost）；不会自动跳转到别的地址。",
+        "title": "本机 Copilot 服务地址",
+        "description": "一般保留默认地址。只支持这台电脑上运行的服务。",
         "default": "http://127.0.0.1:22690",
         "x-tier": "advanced",
         "x-visible-when": {
           "copilot_bridge_enabled": [
             true
           ]
-        }
+        },
+        "x-group": "桌面应用与连接检查"
       },
       "copilot_model_catalog_json": {
         "type": "string",
-        "title": "模型目录文件",
+        "title": "Copilot 模型列表文件",
         "default": "",
         "x-tier": "advanced",
         "x-visible-when": {
           "copilot_bridge_enabled": [
             true
           ]
-        }
-      },
-      "codex_squads_dir": {
-        "type": "string",
-        "title": "桌面小队目录",
-        "default": "",
-        "x-tier": "advanced"
-      },
-      "codex_desktop_sync": {
-        "type": "boolean",
-        "title": "自动同步桌面小队",
-        "default": true,
-        "x-tier": "primary"
-      },
-      "copilot_bridge_enabled": {
-        "type": "boolean",
-        "title": "启用 Copilot 连接检查",
-        "default": false,
-        "x-tier": "primary",
-        "description": "仅检查本机 Copilot 连接和模型列表，不会更改 Neko 使用的模型。"
+        },
+        "description": "留空时使用默认文件。只在文件位置有变化时填写完整路径。",
+        "x-group": "桌面应用与连接检查",
+        "x-placeholder": "~/.codex-copilot/models.json"
       }
     }
   },
@@ -116,7 +139,7 @@
       "actions": [
         {
           "id": "probe_desktop",
-          "label": "检测桌面端",
+          "label": "查看 ChatGPT 版本",
           "tier": "secondary",
           "x-visible-when": {
             "codex_desktop_sync": [
@@ -133,13 +156,34 @@
               true
             ]
           }
-        },
-        {
-          "id": "sync_codex_squads",
-          "label": "同步桌面小队",
-          "tier": "primary"
         }
       ]
+    }
+  ],
+  "views": [
+    {
+      "id": "project_progress",
+      "title": "项目进展",
+      "description": "查看当前状态、最近进展和下一步。",
+      "mode": "declarative",
+      "surfaces": [
+        "chat_card"
+      ],
+      "default_live_render": true,
+      "quick_entry": false,
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "pattern": "^proj-[0-9a-f]{32}$"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "additionalProperties": false
+      }
     }
   ],
   "bundled_skills": [
@@ -172,8 +216,48 @@
   },
   "tools": [
     {
+      "name": "create_project",
+      "description": "按用户目标创建项目并启动独立会话。只需目标；可选请求编号须为 UUID，重试沿用原编号。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "goal": {
+            "type": "string",
+            "minLength": 1
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "workdirs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 16,
+            "description": "可选的本机工作起点，首项为默认目录，不限制临时选仓。仅主会话可按用户要求设置或整体替换，空数组移除全部关联。"
+          },
+          "document": {
+            "type": "string",
+            "description": "可选 Markdown 背景、已有决策、约束和来源链接。goal 只填一句目标，不复制历史。"
+          }
+        },
+        "required": [
+          "goal"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "side_effect": "write",
+      "exposure": "secondary"
+    },
+    {
       "name": "list_projects",
-      "description": "列出项目进度与待拍板事项",
+      "description": "列出项目、进展和待确认事项。默认包含已归档项目。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -189,12 +273,27 @@
     },
     {
       "name": "inspect_project",
-      "description": "读取项目当前版本、Gate 选项、阻塞、验收证据和成员回执",
+      "description": "查看项目版本、文档、验收依据和最近 20 项任务的简要状态。任务暂不可读时不要推断结果。 指定 codex_session_id 只返回该项目关联的会话片段。",
       "parameters": {
         "type": "object",
         "properties": {
           "project_id": {
             "type": "string"
+          },
+          "workdir": {
+            "type": "string",
+            "minLength": 1,
+            "description": "可选。在用户交办范围内指定本机目录的绝对路径时，只返回该层目录和 Git 仓库概况。指定仓库根目录可查最近的本地分支。"
+          },
+          "codex_session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "本机原生 Codex 会话完整 ID，项目内只读已关联会话。"
+          },
+          "before": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "仅在需要更早消息时传上页的 next_before。"
           }
         },
         "required": [
@@ -203,11 +302,43 @@
         "additionalProperties": false
       },
       "risk_level": "L0",
+      "exposure": "secondary",
+      "owner_binding": {
+        "id": "project_id"
+      }
+    },
+    {
+      "name": "send_project_message",
+      "description": "向指定项目负责人转达用户要求。每次生成 UUID，重试同一消息复用原编号。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "project_id",
+          "request_id",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "side_effect": "write",
       "exposure": "secondary"
     },
     {
-      "name": "watch_project",
-      "description": "按用户要求设置关注级别，off 静默，decisions 仅提醒待拍板事项，milestones 还提醒全部验收完成。普通异常保留在项目页",
+      "name": "control_project",
+      "description": "仅按用户明确要求暂停、恢复或归档项目。归档后只可查阅。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -218,32 +349,86 @@
             "type": "integer",
             "minimum": 1
           },
-          "watch_level": {
+          "action": {
             "type": "string",
             "enum": [
-              "off",
-              "decisions",
-              "milestones"
+              "pause",
+              "resume",
+              "archive"
             ]
-          },
-          "origin_message_id": {
-            "type": "integer",
-            "minimum": 1
           }
         },
         "required": [
           "project_id",
           "expected_revision",
-          "watch_level"
+          "action"
         ],
         "additionalProperties": false
       },
       "risk_level": "L1",
+      "side_effect": "write",
       "exposure": "secondary"
     },
     {
-      "name": "resolve_project_gate",
-      "description": "仅按用户明确决定处理当前 Gate，冲突请重新获取状态并询问用户",
+      "name": "follow_git",
+      "description": "跟进本项目的 PR、MR 或议题。默认持续跟进评论、评审、CI 等动态。只等合入用 when=merged，只等一次用 mode=once。list 查看，remove 取消。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "list",
+              "remove"
+            ]
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "when": {
+            "type": "string",
+            "enum": [
+              "merged",
+              "activity"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "once",
+              "continuous"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "scope": "owner",
+      "uses_network": true,
+      "owner_binding": {
+        "id": "project_id"
+      }
+    },
+    {
+      "name": "update_project",
+      "description": "按读取到的版本更新文档和进展；数组整体替换。blocker 填需用户决定的问题，解决后清空。验收通过须附非空依据，可用合并请求、评审或人工验证记录。明确引用“任务 #12”时要求本项目该任务已交付通过；单独的 #141 不表示项目任务。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -254,33 +439,192 @@
             "type": "integer",
             "minimum": 1
           },
-          "gate_id": {
+          "title": {
             "type": "string"
           },
-          "status": {
+          "goal": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "description": "首句概括共同进展，必要时补充影响。工作线只补充差异与依据，省略重复状态。"
+          },
+          "announce": {
             "type": "string",
             "enum": [
-              "approved",
-              "changes_requested"
-            ]
+              "milestone",
+              "coordination",
+              "ready_for_review"
+            ],
+            "description": "仅随新摘要同步重要阶段成果、需要跨项目协调或可交付验收。普通更新省略。"
           },
-          "option_id": {
+          "announcement_text": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "仅随 announce 发送。首行用简短标题说明本次变化，可换行补充影响和 [来源](链接)。省略时沿用进展摘要。"
+          },
+          "next_step": {
+            "type": "string",
+            "description": "只写最近一个动作和触发条件。"
+          },
+          "blocker": {
             "type": "string"
           },
-          "resolution_text": {
+          "document": {
             "type": "string"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "refs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "task_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "string"
+                },
+                "verified": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "workdirs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 16,
+            "description": "可选的本机工作起点，首项为默认目录，不限制临时选仓。仅主会话可按用户要求设置或整体替换，空数组移除全部关联。"
           }
         },
         "required": [
           "project_id",
-          "expected_revision",
-          "gate_id",
-          "status"
+          "expected_revision"
         ],
         "additionalProperties": false
       },
       "risk_level": "L1",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "owner_binding": {
+        "id": "project_id",
+        "omit": [
+          "workdirs"
+        ]
+      }
+    },
+    {
+      "name": "follow_project",
+      "description": "在主会话查看或取消项目的重要进展提醒。默认提醒，用户明确要求可验收后执行独立动作才填 continue_with。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "list",
+              "remove"
+            ]
+          },
+          "project_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "continue_with": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L1",
+      "side_effect": "write",
       "exposure": "secondary"
+    },
+    {
+      "name": "read_codex_session",
+      "description": "仅主会话按用户明确给出的 ID 查阅本机 Codex 用户消息和最终回复。只有用户要求关联项目时才附 project_id 和 expected_revision。不会续写或导入历史。",
+      "risk_level": "L2",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "codex_session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "本机原生 Codex 会话完整 ID，项目内只读已关联会话。"
+          },
+          "before": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "仅在需要更早消息时传上页的 next_before。"
+          },
+          "project_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "codex_session_id"
+        ],
+        "additionalProperties": false
+      }
     }
-  ]
+  ],
+  "event_labels": {
+    "dev_projects.delivery_settled": "项目接收动态的结果",
+    "dev_projects.branch_watch_requested": "项目请求关注开发分支",
+    "dev_projects.unwatch_requested": "项目请求取消 Git 关注",
+    "dev_projects.watch_requested": "项目请求关注 Git 动态",
+    "forge_collab.watches_updated": "Git 关注状态更新",
+    "forge_collab.batch_ready": "Git 协作新动态"
+  }
 }

@@ -74,6 +74,32 @@ def build_archive(package: Path) -> bytes:
     return data.getvalue()
 
 
+def registry_entry(manifest: dict, sha256: str) -> dict:
+    """Describe the archive without changing its legacy install metadata."""
+    author = manifest.get("author")
+    if isinstance(author, dict):
+        author = author.get("name")
+    plugin_id = manifest["id"]
+    version = manifest["version"]
+    entry = {
+        "id": plugin_id,
+        "name": manifest["name"],
+        "description": manifest["description"],
+        "author": author if isinstance(author, str) and author.strip() else "Browallia",
+        "license": manifest["license"],
+        "latest_version": version,
+        "min_pa_version": manifest["min_pa_version"],
+        "runtime_type": manifest["runtime"]["type"],
+        "download_url": f"dist/{plugin_id}-{version}.tar.gz",
+        "sha256": sha256,
+    }
+    # Display hints only; the host must still confirm the packaged manifest.
+    for key in ("permissions", "capabilities"):
+        if key in manifest:
+            entry[key] = manifest[key]
+    return entry
+
+
 def _collect_outputs() -> tuple[dict[str, bytes], str]:
     archives: dict[str, bytes] = {}
     entries = []
@@ -88,20 +114,7 @@ def _collect_outputs() -> tuple[dict[str, bytes], str]:
         archive = build_archive(package.parent)
         filename = f"{plugin_id}-{version}.tar.gz"
         archives[filename] = archive
-        entries.append(
-            {
-                "id": plugin_id,
-                "name": manifest["name"],
-                "description": manifest["description"],
-                "author": manifest["author"]["name"],
-                "license": manifest["license"],
-                "latest_version": version,
-                "min_pa_version": manifest["min_pa_version"],
-                "runtime_type": manifest["runtime"]["type"],
-                "download_url": f"dist/{filename}",
-                "sha256": hashlib.sha256(archive).hexdigest(),
-            }
-        )
+        entries.append(registry_entry(manifest, hashlib.sha256(archive).hexdigest()))
     registry_text = (
         json.dumps(
             {"registry_version": "1.0", "plugins": entries},
