@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-copilot-sync",
   "name": "Copilot Desktop 会话同步",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "汇总 Neko 隔离目录中的 GitHub Copilot 会话与用量，一键安装 Copilot Desktop 官方 Canvases 同步面板并按需转正导出会话。",
   "author": {
     "name": "Neko PA contributors"
