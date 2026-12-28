@@ -1,14 +1,14 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "id": "neko-plugin-tunnel",
   "name": "家庭主机远程连接",
-  "version": "0.2.1",
-  "description": "让你外出时也能用手机访问家里的 Neko。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
+  "version": "0.2.2",
+  "description": "高危：启动外部进程并开放远程访问。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
   "author": {
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.3.0",
+  "min_pa_version": "1.5.0",
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:TunnelPlugin",
@@ -55,8 +55,8 @@
       },
       "auto_start": {
         "type": "boolean",
-        "title": "随 Neko 启动自动建立隧道",
-        "description": "关闭时需手动点击「启动隧道」。",
+        "title": "随 Neko 启动自动建立私网隧道",
+        "description": "仅限 Tailscale 私网。公网模式必须手动确认启动。",
         "default": false,
         "x-group": "连接方式",
         "x-tier": "advanced"
@@ -151,7 +151,7 @@
         "maxLength": 256,
         "x-group": "高级与运维",
         "x-tier": "advanced",
-        "x-placeholder": "/opt/homebrew/bin/cloudflared"
+        "x-placeholder": "/path/to/cloudflared"
       },
       "max_restart_attempts": {
         "type": "integer",
@@ -209,7 +209,7 @@
   "ui_slots": [
     {
       "slot": "settings.status_card",
-      "renderer": "status_panel"
+      "mode": "status_panel"
     },
     {
       "slot": "settings.panel",
@@ -222,7 +222,7 @@
         },
         {
           "id": "start_tunnel",
-          "label": "启动隧道",
+          "label": "确认远程暴露风险并启动隧道",
           "style": "primary",
           "requires_configured": false
         },

@@ -40,6 +40,10 @@ PERMISSIONS = {
         "通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
         "Allows HTTPS requests to any public host through the managed HTTP interface.",
     ),
+    "network:outbound:": (
+        "通过宿主管控 HTTP 接口访问指定公网 HTTPS 主机 {scope}。",
+        "Allows managed HTTPS requests to the specified public host {scope}.",
+    ),
     "network:private": (
         "通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
         "Allows HTTPS requests to private-network services through the managed HTTP interface.",

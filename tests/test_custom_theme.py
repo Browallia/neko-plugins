@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from pathlib import PurePosixPath
 
@@ -59,6 +60,20 @@ def test_requires_neko_1_5(monkeypatch):
     monkeypatch.setattr(manifest, "HOST_VERSION", "1.4.0")
     with pytest.raises(ValueError, match="宿主版本过低"):
         manifest.load_manifest(PACKAGE)
+
+
+@pytest.mark.parametrize(("override", "error"), [
+    ({"permissions": ["storage:own"]}, "仅允许 theme 能力及空权限"),
+    ({"capabilities": ["theme", "tools"]}, "仅允许 theme 能力及空权限"),
+    ({"runtime": {"type": "static_theme", "entry": "plugin:Theme"}}, "禁止声明入口"),
+])
+def test_static_theme_cannot_acquire_python_or_permissions(tmp_path, override, error):
+    metadata = json.loads((PACKAGE / "plugin.json").read_bytes())
+    package = tmp_path / PACKAGE.name
+    package.mkdir()
+    (package / "plugin.json").write_text(json.dumps({**metadata, **override}))
+    with pytest.raises(ValueError, match=error):
+        manifest.load_manifest(package)
 
 
 def test_guide_links_to_real_documentation_images():

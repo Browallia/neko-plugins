@@ -507,7 +507,8 @@ def test_changes_stop_old_driver_and_enforce_new_gate(root, fake_bin):
             pid = int((fake_bin / "pid").read_text())
             await host.configure(TUNNEL, QUICK, [])
             assert plugin.state.phase == "error"
-            assert "足够强" in plugin.state.last_error
+            assert "手动确认" in plugin.state.last_error
+            assert "足够强" in (await host.action(TUNNEL, START))["error"]
             assert "access_url" not in plugin.get_status_panel()
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
@@ -594,3 +595,43 @@ asyncio.run(main())
             await host.close()
 
     asyncio.run(verify())
+
+
+def test_public_tunnel_never_autostarts(root, fake_bin):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            assert plugin.ctx.config["auto_start"] is False
+            await host.configure(TUNNEL, QUICK | {"auto_start": True}, [])
+            await host.reload(TUNNEL)
+            panel = host.public(host.get(TUNNEL))["status_panel"]
+            assert panel["phase"] == "error"
+            assert "手动确认" in str(panel["alerts"]) and "高危" in str(panel["alerts"])
+            assert "口令强度" in panel["summary"]
+            assert not (fake_bin / "calls").exists()
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_missing_token_and_unknown_host_have_distinct_status(root, monkeypatch):
+    async def scenario():
+        host = await new_host(root, "")
+        try:
+            plugin = await enable(host, TUNNEL)
+            assert "口令强度：未配置" in plugin.get_status_panel()["summary"]
+            monkeypatch.setattr(plugin.ctx, "host_info", None)
+            assert "口令强度：未确认" in plugin.get_status_panel()["summary"]
+
+            def forbidden(*args):
+                pytest.fail("automatic public start reached preflight")
+
+            monkeypatch.setattr(plugin, "preflight", forbidden)
+            await host.configure(TUNNEL, QUICK | {"auto_start": True}, [])
+            assert "手动确认" in plugin.state.last_error
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())

@@ -27,6 +27,9 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Check plugin registry and archives
+        run: python scripts/build_registry.py --check
+
       - name: Refresh GitHub Release download counts
         env:
           GITHUB_TOKEN: ${{ github.token }}

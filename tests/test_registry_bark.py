@@ -24,15 +24,16 @@ from backend.core import storage
 from backend.plugins import installer
 from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
+from neko_plugin_sdk import DeliveryResult, NotificationMessage
 
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
 FORGE_COLLAB = "neko-plugin-forge-collab"
 CONTRACT_VERSIONS = {
-    APPLE: ("2.0", "1.4.0"),
-    BARK: ("1.0", "1.3.0"),
-    DEV_PROJECTS: ("2.0", "1.7.0"),
-    TUNNEL: ("1.0", "1.3.0"),
-    CUSTOM_PROVIDERS: ("1.0", "1.3.0"),
+    APPLE: ("2.0", "1.5.0"),
+    BARK: ("2.0", "1.5.0"),
+    DEV_PROJECTS: ("2.0", "1.8.1"),
+    TUNNEL: ("2.0", "1.5.0"),
+    CUSTOM_PROVIDERS: ("2.0", "1.5.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
     FORGE_COLLAB: ("2.0", "1.7.0"),
 }
@@ -98,7 +99,7 @@ def test_projects_registry_archive_installs_and_loads(root):
 
 
 def test_registry_integrity_and_reproducibility(source_registry):
-    assert version_key(HOST_VERSION) >= version_key("1.4.0")
+    assert version_key(HOST_VERSION) >= version_key("1.8.1")
     spec = importlib.util.spec_from_file_location(
         "build_registry", REPO / "scripts/build_registry.py"
     )
@@ -187,9 +188,9 @@ def test_archive_check_rejects_latest_archive_symlink(tmp_path, monkeypatch, cap
     assert "dist/archive.tar.gz" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("plugin_id", [APPLE, DEV_PROJECTS])
-def test_latest_pilot_requires_host_1_4(plugin_id, monkeypatch):
-    monkeypatch.setattr(plugin_manifest, "HOST_VERSION", "1.3.0")
+@pytest.mark.parametrize(("plugin_id", "old_host"), [(APPLE, "1.4.0"), (DEV_PROJECTS, "1.8.0")])
+def test_latest_packages_reject_older_hosts(plugin_id, old_host, monkeypatch):
+    monkeypatch.setattr(plugin_manifest, "HOST_VERSION", old_host)
     with pytest.raises(ValueError, match="宿主版本过低"):
         load_manifest(REPO / "plugins" / plugin_id)
 
@@ -213,8 +214,8 @@ def test_health_registry_archive_installs_and_loads(root):
 def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
-    assert manifest["min_pa_version"] == "1.7.0"
-    assert manifest["version"] == "2.0.7" and manifest["schema_version"] == "2.0"
+    assert manifest["min_pa_version"] == "1.8.1"
+    assert manifest["version"] == "2.0.8" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
@@ -235,6 +236,12 @@ def test_projects_manifest_contract():
         "events:publish:dev_projects.unwatch_requested",
         "events:publish:dev_projects.branch_watch_requested",
     }
+    hooks = {hook["event"]: hook for hook in manifest["hooks"]}
+    assert hooks["forge_collab.batch_ready"]["handler"] == "on_forge_batch"
+    assert hooks["forge_collab.watches_updated"]["handler"] == "on_forge_watches_updated"
+    assert set(hooks["forge_collab.watches_updated"]["receipt_for"]) == {
+        "dev_projects.watch_requested", "dev_projects.unwatch_requested", "dev_projects.branch_watch_requested",
+    }
     assert manifest["runtime"]["timeout_sec"] == 60
     assert manifest["tools"]
     fields = manifest["config_schema"]["properties"]
@@ -243,8 +250,10 @@ def test_projects_manifest_contract():
         action["id"]: action for slot in manifest["ui_slots"] for action in slot.get("actions", [])
     }
     assert set(actions) == {"probe_desktop", "sync_copilot_bridge"}
+    assert "x-visible-when" not in actions["probe_desktop"]
     assert actions["sync_copilot_bridge"]["x-visible-when"] == {"copilot_bridge_enabled": [True]}
     assert not fields["copilot_bridge_enabled"]["default"]
+    assert not fields["codex_desktop_sync"]["default"]
     docs = manifest["docs"]["entry"]
     assert docs == "docs/guide.md" and (package / "README.md").is_file()
     assert "![" not in (package / docs).read_text()  # No verified images shipped in this release.
@@ -520,6 +529,33 @@ def test_bark_todo_dedup_keeps_legacy_and_distinct_due_times(
     asyncio.run(scenario())
 
 
+def test_bark_preserves_host_dedup_keys_and_distinguishes_quiet_hours(bark_delivery_root, monkeypatch):
+    import sys
+
+    async def scenario():
+        host = await new_host(bark_delivery_root)
+        try:
+            bark = await enable(host, BARK)
+            await host.configure(
+                BARK, {"device_key": "test-device-key-9087", "quiet_hours_enabled": True}, [],
+            )
+            module = sys.modules[type(bark).__module__]
+            monkeypatch.setattr(module, "in_quiet_hours", lambda *_: True)
+            message = NotificationMessage("检查", "测试")
+            result = await bark.send(message)
+            assert result.ok and result.status == "quiet_hours_suppressed"
+            assert result.suppressed_by == "plugin"
+            result = module.normalize(DeliveryResult(True, bark.channel_id, skipped_reason="gate:quiet_hours_feed"))
+            assert result.status == "quiet_hours_suppressed" and result.suppressed_by == "host"
+            assert module.event_key("approval.required", {"dedup_key": "  approval-issued:42  "}) == "approval-issued:42"
+            tool, = load_manifest(REPO / "plugins" / BARK)["tools"]
+            assert tool["risk_level"] == "L2" and tool["side_effect"] == "external_write" and tool["uses_network"]
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
 def test_apple_health_tutorial_assets_are_packaged(source_registry):
     import re
     from pathlib import PurePosixPath
@@ -530,7 +566,7 @@ def test_apple_health_tutorial_assets_are_packaged(source_registry):
     archive = (source_registry.parent / entries[APPLE]["download_url"]).read_bytes()
     _, files = installer.pick_package(installer.archive_files(archive), APPLE)
     manifest = json.loads(files["plugin.json"])
-    assert manifest["min_pa_version"] == "1.4.0"
+    assert manifest["min_pa_version"] == "1.5.0"
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
         "health-weekly-review",

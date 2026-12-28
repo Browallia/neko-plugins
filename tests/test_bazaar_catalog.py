@@ -2,6 +2,7 @@ import hashlib
 import importlib
 import io
 import json
+import re
 from pathlib import Path
 from urllib.error import URLError
 
@@ -85,9 +86,18 @@ def test_catalog_locales_use_manifest_permissions_and_published_release(catalog)
     plugins = catalog.collect_plugins()
     manifests = sorted(p.parent.name for p in (REPO / "plugins").glob("*/plugin.json"))
     assert manifests and sorted(entry["id"] for entry in plugins) == manifests
+    readme_releases = {
+        plugin_id: (version, minimum)
+        for plugin_id, version, minimum in re.findall(
+            r"\(plugins/([^/]+)/README\.md\) \| `([^`]+)` \| `([^`]+)` \|",
+            (REPO / "README.md").read_text(),
+        )
+    }
+    assert sorted(readme_releases) == manifests
     for entry in plugins:
         package = REPO / "plugins" / entry["id"]
         manifest = json.loads((package / "plugin.json").read_text())
+        assert readme_releases[entry["id"]] == (manifest["version"], manifest["min_pa_version"])
         assert {k: v for k, v in entry.items() if k not in {"id", "i18n"}} == entry[
             "i18n"
         ]["zh-CN"]

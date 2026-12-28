@@ -1,6 +1,6 @@
 # 接入自定义 AI 模型：配置指南
 
-此插件适用于 Neko 1.3.0 及以上版本，可把 OpenAI / Anthropic 兼容中转站、本地模型网关或独立 Codex Profile 添加为执行器，供主聊和后台子任务使用。请只连接你信任的服务：选中执行器后，它会收到该轮对话或分派给它的任务内容。
+此插件适用于 Neko 1.5.0 及以上版本，可把 OpenAI / Anthropic 兼容中转站、本地模型网关或独立 Codex Profile 添加为执行器，供主聊和后台子任务使用。请只连接你信任的服务：选中执行器后，它会收到该轮对话或分派给它的任务内容。
 
 ## 快速上手
 
@@ -86,7 +86,7 @@
 
 ### 4. 本地 vLLM / Ollama / LiteLLM：无鉴权的 OpenAI 兼容网关
 
-在插件的「高级设置」中勾选「允许本机地址使用未加密连接（HTTP）」；它是插件级设置，不要写进草稿对象。这里假定服务已在 Neko 后端可访问的回环地址 `127.0.0.1:4000` 监听，并提供 `/v1/models` 和 `/v1/chat/completions`。使用其他端口时，替换 `base_url`；Ollama 要用 OpenAI 兼容接口，而不是原生 `/api`。
+在插件的「高级设置」中勾选「允许本机地址使用未加密连接（HTTP）」；它是插件级设置，不要写进草稿对象。这里假定服务已在 Neko 后端可访问的回环地址 `localhost:<port>` 监听，并提供 `/v1/models` 和 `/v1/chat/completions`。保存前将 `<port>` 替换为实际端口；Ollama 要用 OpenAI 兼容接口，而不是原生 `/api`。
 
 ```json
 [
@@ -94,7 +94,7 @@
     "id": "local-gateway",
     "display_name": "本地模型网关",
     "protocol": "openai-chat",
-    "base_url": "http://127.0.0.1:4000/v1",
+    "base_url": "http://localhost:<port>/v1",
     "auth": {"type": "none"},
     "model_discovery": {"mode": "models_endpoint", "endpoint_path": "/models"}
   }
@@ -112,7 +112,7 @@
    }
    ```
 
-3. 把草稿里的 `/path/to/codex-models.json` 换成 Neko 后端可读的实际绝对路径。`catalog_file` 指向的必须是已存在的普通 JSON 文件（不能是符号链接），保存设置时就会校验。这个目录文件的内容不要一起粘贴进草稿。
+3. 将 `<port>` 替换为本地代理的实际端口，把草稿里的 `/path/to/codex-models.json` 换成 Neko 后端可读的实际绝对路径。`catalog_file` 指向的必须是已存在的普通 JSON 文件（不能是符号链接），保存设置时就会校验。这个目录文件的内容不要一起粘贴进草稿。
 
 ```json
 [
@@ -120,7 +120,7 @@
     "id": "local-codex",
     "display_name": "本地 Codex Profile",
     "protocol": "codex-cli-profile",
-    "base_url": "http://127.0.0.1:18765/v1",
+    "base_url": "http://localhost:<port>/v1",
     "auth": {"type": "none"},
     "protocol_options": {"wire_api": "responses"},
     "model_discovery": {"mode": "catalog_file", "catalog_file": "/path/to/codex-models.json"}
@@ -134,3 +134,7 @@
 - **导入后没有模型？** 再点一次「刷新模型」或「检测连通性」，然后查看「已接入的模型服务」页的状态和模型数。自动发现失败时检查基础地址、`/models` 和鉴权；手动列表能显示模型，并不代表上游一定能生成，建议发一条简短消息验证。
 - **出现 401 / 403？** 检查凭证是否有效、权限是否足够，以及表单里的引用是否与草稿中的 `auth.secret_name` 完全一致。确认执行过「应用模型配置」，仅保存设置不会把临时凭证写入执行器的 Vault 引用。
 - **在哪里选择新执行器？** 主聊在输入区的模型选择器中选新执行器和模型；子任务在「新建后台任务」中选「执行器」和「子任务模型」，也可以在「后台执行器」设置中修改默认子任务路由。看不到时，先确认插件和实例已启用、已有可用模型，再检查草稿是否把 `allow_main_chat` 或 `allow_subtasks` 设成了 `false`。
+
+### 后台整理与摘要
+
+向导的独立开关或批量配置中的 `supports_auxiliary` 仅在显式设为 `true` 时授权后台使用，不影响主聊与子任务。模型工具无权修改此项。SDK 1.5 旧宿主仍可能枚举这些路由；插件会在调用 HTTP 或 CLI 前跳过未授权的非流式辅助请求。候选排序和预算扣除仍需宿主按此能力过滤。连续两次健康或发现失败后暂停探测 5–10 分钟，成功后重置。手动检测、刷新模型或更换关联密钥可立即重试。

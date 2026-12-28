@@ -41,7 +41,7 @@ def validate(raw, config):
 def _validate(raw, config):
     e = fields(
         raw,
-        "id enabled display_name tagline badge_color protocol base_url allow_main_chat allow_subtasks timeout_sec auth custom_headers custom_header_secrets model_discovery protocol_options",
+        "id enabled display_name tagline badge_color protocol base_url allow_main_chat allow_subtasks supports_auxiliary timeout_sec auth custom_headers custom_header_secrets model_discovery protocol_options",
     )
     encoded = json.dumps(raw, ensure_ascii=False)
     if redact(encoded) != encoded:
@@ -61,7 +61,7 @@ def _validate(raw, config):
     for k in ("display_name", "tagline"):
         if not isinstance(e.get(k, ""), str) or len(e.get(k, "")) > 160:
             raise ValueError("invalid label")
-    for k in ("enabled", "allow_main_chat", "allow_subtasks"):
+    for k in ("enabled", "allow_main_chat", "allow_subtasks", "supports_auxiliary"):
         if type(e.get(k, True)) is not bool:
             raise ValueError("expected boolean")
     if "badge_color" in e and not re.fullmatch(r"#[0-9a-fA-F]{6}", e["badge_color"]):

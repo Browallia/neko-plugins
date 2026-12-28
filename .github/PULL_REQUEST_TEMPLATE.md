@@ -13,9 +13,11 @@
 > 请在提交 PR 前本地完整执行并如实勾选；命令参考 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#本地测试与发布闭环)。
 
 - [ ] `python3 scripts/build_registry.py --check` 通过
+- [ ] `python3 scripts/build_catalog.py --check` 通过
+- [ ] `python3 scripts/check_pr_redlines.py --base-ref origin/main` 通过
 - [ ] `ruff check plugins scripts tests` 通过
 - [ ] `PA_HOST=/path/to/neko-agent pytest -q` 通过（含 `tests/test_sdk_boundary.py`）
-- [ ] `npm run build:ui && npm run test:ui` 通过（如涉及前端工作台改动 / N/A if no UI changes）
+- [ ] `npm run build:ui && npm run test:ui && npm run test:layout` 通过（如涉及前端工作台改动 / N/A if no UI changes）
 
 ```text
 # 可选：粘贴关键校验输出或测试统计 / Optional: paste verification output
@@ -36,7 +38,7 @@
 - [ ] 严格遵守 `neko_plugin_sdk` 边界，未导入 `backend.*` 或裸 HTTP 客户端，未私拉阻塞/非托管子进程或读写敏感外部库。
 
 ### 3. 打包与 `dist/` 不可变纪律 / Packaging & `dist/` Immutability
-- [ ] 根 `README.md`、`plugins/<id>/plugin.json`、`registry.json` 三处版本号及 `min_pa_version` 严格一致。
+- [ ] 根 `README.md`、`plugins/<id>/plugin.json`、`registry.json` 与 `catalog.json` 的插件版本及最低宿主版本一致。
 - [ ] 未修改或删除 `dist/` 中已有历史归档，且未混入本 PR 迭代期未发布的中间 `.tar.gz` 废包。
 
 ### 4. 配置页与文档纪律 / Settings UI & Documentation

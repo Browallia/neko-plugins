@@ -1,4 +1,4 @@
-"""Contract and behavior tests for neko-plugin-forge-collab (SDK 1.4 + ctx.http)."""
+"""Contract and behavior tests for neko-plugin-forge-collab (SDK 1.5 + ctx.http)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import DEV_PROJECTS, REPO, enable, new_host
+from conftest import DEV_PROJECTS, REPO, approve_project_tool, enable, new_host
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -1277,17 +1277,22 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         assert not (await turn.invoke("follow_git", {
             "project_id": "other", "action": "add", "urls": [ref.web_url],
         }, "foreign"))["ok"]
-        result = await turn.invoke("follow_git", {"action": "add", "urls": [ref.web_url]}, "add")
+        add = {"action": "add", "urls": [ref.web_url]}
+        assert not (await approve_project_tool(turn, "follow_git", add, "deny", scope="deny"))["ok"]
+        assert not git.store.list_watches(target_id=f"project:{pid}")
+        result = await approve_project_tool(turn, "follow_git", add, "add")
         assert result["ok"], result
         assert result["data"]["items"][0]["status"] == "active"
         assert git.store.find_watch(ref.key)["follow_mode"] == "continuous"
         assert not (await git._follow("add", [ref.web_url]))["ok"]
         failed_ref = WorkRef(source.forge, source.host, "mix/backend", "mr", 509)
         source.fail_items.add(failed_ref.key)
-        partial = await turn.invoke("follow_git", {"action": "add", "urls": [ref.web_url, failed_ref.web_url]}, "retry")
+        partial = await approve_project_tool(
+            turn, "follow_git", {"action": "add", "urls": [ref.web_url, failed_ref.web_url]}, "retry",
+        )
         assert not partial["ok"] and [i["status"] for i in partial["data"]["items"]] == ["active", "failed"]
         assert "sk-1234567890" not in str(partial)
-        assert (await turn.invoke("follow_git", {"action": "list"}, "list"))["ok"]
+        assert (await approve_project_tool(turn, "follow_git", {"action": "list"}, "list"))["ok"]
         async with asyncio.timeout(4):
             while not projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
@@ -1304,16 +1309,21 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         assert not prompts
         source.fail_items.clear()
         for n in (1, 2, 3):
+            if n == 1:
+                source.notes[ref.key] = [NoteItem(55, "reviewer", "请补充迁移检查", "2")]
+                source.items[ref.key] = replace(source.items[ref.key], updated_at="2")
             if n == 3:
                 source.items[ref.key] = replace(source.items[ref.key], state="merged")
             else:
                 source.items[ref.key] = replace(source.items[ref.key], pipeline_status="failed", pipeline_id=str(n))
-            assert (await git.sync_now()).data["new_events"] == 1
+            assert (await git.sync_now()).data["new_events"] == (2 if n == 1 else 1)
             async with asyncio.timeout(4):
                 while len(prompts) < n or git.store.counts()["pending"] or projects.store.read(pid)["status"] != "idle":
                     await asyncio.sleep(.02)
             assert (await git.sensor.poll_once())["new_events"] == 0
             assert len(prompts) == n and "Git 更新" in prompts[-1]
+            if n == 1:
+                assert "请补充迁移检查" in prompts[-1]
             cards = [m for m in projects.api.messages(pid)["items"] if m.get("changes")]
             assert len(cards) == n and "event_keys" not in cards[-1]
             assert cards[-1]["changes"][0]["ref"] == ref.key
@@ -1325,7 +1335,7 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         with storage.database() as db:
             assert not db.execute("SELECT 1 FROM continuation_plans").fetchone()
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
-        assert (await turn.invoke("follow_git", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
+        assert (await approve_project_tool(turn, "follow_git", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
         async with asyncio.timeout(4):
             while projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
@@ -1578,8 +1588,8 @@ async def test_project_two_pr_updates_and_repeat_poll(root):
             source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha="abc")
         turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         args = {"action": "add", "urls": [r.web_url for r in refs]}
-        assert (await turn.invoke("follow_git", args, "add"))["ok"]
-        assert (await turn.invoke("follow_git", args, "repeat"))["ok"]
+        assert (await approve_project_tool(turn, "follow_git", args, "add"))["ok"]
+        assert (await approve_project_tool(turn, "follow_git", args, "repeat"))["ok"]
         assert len(git.store.list_watches()) == 2
         assert not (await git._follow(**args))["ok"]
         source.notes[refs[0].key] = [NoteItem(55, "bob", "评审意见", "2")]

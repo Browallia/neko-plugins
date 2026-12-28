@@ -1,20 +1,32 @@
 {
   "categories": {
-    "health-data": {"zh-CN": "健康与数据", "en": "Health & Data"},
-    "static-themes": {"zh-CN": "静态主题", "en": "Static Themes"},
-    "alerts-tunnel": {"zh-CN": "通知与隧道", "en": "Alerts & Tunnel"},
-    "models-dev": {"zh-CN": "模型与研发", "en": "Models & Dev"}
+    "health-data": {
+      "zh-CN": "健康与数据",
+      "en": "Health & Data"
+    },
+    "static-themes": {
+      "zh-CN": "静态主题",
+      "en": "Static Themes"
+    },
+    "alerts-tunnel": {
+      "zh-CN": "通知与隧道",
+      "en": "Alerts & Tunnel"
+    },
+    "models-dev": {
+      "zh-CN": "模型与研发",
+      "en": "Models & Dev"
+    }
   },
   "plugins": {
     "neko-plugin-apple-health": {
       "category": "health-data",
       "zh-CN": {
         "name": "苹果健康同步",
-        "summary": "从 iPhone 与 Apple Watch 同步睡眠、心率和运动记录，支持 WebDAV 拉取和 Webhook 推送，并可生成健康简报。"
+        "summary": "从 iPhone 与 Apple Watch 同步健康记录并生成简报。WebDAV 仅限坚果云，也可切换为 Webhook 直连推送。"
       },
       "en": {
         "name": "Apple Health Sync",
-        "summary": "Syncs sleep, heart rate, and workout records from iPhone and Apple Watch via WebDAV pulls or webhook pushes, and generates health briefs."
+        "summary": "Syncs Apple Health records and generates briefs. Choose Jianguoyun-only WebDAV pulls or direct webhook pushes."
       }
     },
     "neko-plugin-bark": {
@@ -77,11 +89,11 @@
       "category": "alerts-tunnel",
       "zh-CN": {
         "name": "远程连接（跨网隧道）",
-        "summary": "通过 Tailscale 私网或 Cloudflare 隧道访问本机 Neko，支持连接检查和扫码配对。"
+        "summary": "高危：启动外部进程，通过 Tailscale 私网或 Cloudflare 公网开放远程访问。默认不自启，公网启动必须手动确认。"
       },
       "en": {
         "name": "Remote Tunnel",
-        "summary": "Provides remote access to local Neko via a private Tailscale network or a Cloudflare tunnel, with connection checks and QR pairing."
+        "summary": "High risk: launches a process to expose Neko via private Tailscale or public Cloudflare. Auto-start is off by default. Public access requires manual confirmation."
       }
     }
   }

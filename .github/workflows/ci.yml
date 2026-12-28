@@ -23,21 +23,24 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # The PR merge commit and its base parent are sufficient for the archive diff.
-          fetch-depth: 2
+          # A push can contain multiple commits; compare with the previous tip.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Check out the Neko host used by the integration tests
         uses: actions/checkout@v6
         with:
           repository: Browallia/neko-agent
-          ref: ae5af08b0f40a4d88b80dd3eb4b0090173349aa2
+          # Neko v1.8.1
+          ref: 0dc8e090cbbc58b9935e261f8d9caae9ed1c91e5
           path: .ci-host
           persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: .ci-host/requirements.txt
 
       - uses: actions/setup-node@v6
         with:
@@ -55,8 +58,12 @@ jobs:
 
       - name: Check plugin development redlines
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python scripts/check_pr_redlines.py --base-ref "$PR_BASE_SHA"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then
+            BASE_SHA=""
+          fi
+          python scripts/check_pr_redlines.py --base-ref "$BASE_SHA"
 
       - name: Install Python dependencies
         run: python -m pip install -r "$PA_HOST/requirements.txt" ruff pytest
@@ -81,3 +88,8 @@ jobs:
 
       - name: Run Node tests
         run: npm run test:ui
+
+      - name: Run browser layout tests
+        run: |
+          "$PA_HOST/frontend/node_modules/.bin/playwright" install --with-deps chromium
+          npm run test:layout

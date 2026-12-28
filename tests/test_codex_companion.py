@@ -204,10 +204,11 @@ def test_lifecycle(home, gateway, monkeypatch):
             )
             await host.enable(ID, True)
             panel = host.get(ID).instance.get_status_panel()
-            assert "1.23" in panel["summary"] and "待检测" in panel["summary"]
+            assert "1.23" not in panel["summary"] and "待检测" in panel["summary"]
             for action in ("probe_desktop", "sync_copilot_bridge"):
                 assert (await host.action(ID, action))["ok"]
             summary = host.get(ID).instance.get_status_panel()["summary"]
+            assert "1.23" in summary
             assert "本次检查没有更改 Neko 使用的模型" in summary and "宿主" not in summary
             assert not codex_catalog.provider_for(MODEL)
             registry = home / "runtime/codex_provider.json"

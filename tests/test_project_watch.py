@@ -3,7 +3,7 @@ import importlib
 import json
 
 import pytest
-from conftest import DEV_PROJECTS, enable, new_host
+from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
 from fastapi import HTTPException
 
 from backend.core import storage
@@ -142,7 +142,12 @@ async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
             assert (await client.post(plugins.INTERNAL_PLUGIN_PATH, json=req)).status_code == 403
             assert not continuations.listing()
             app.state.chat_execution = ChatExecution(mid, mid, None, emit=lambda event: None)
-            result = await client.post(plugins.INTERNAL_PLUGIN_PATH, json=req)
+            async with asyncio.TaskGroup() as group:
+                request = group.create_task(client.post(plugins.INTERNAL_PLUGIN_PATH, json=req))
+                approval = await wait_for_approval(req["name"], "main")
+                assert approval["risk_level"] == "L1" and not continuations.listing()
+                await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
+                result = await asyncio.wait_for(request, timeout=5)
             assert result.status_code == 200 and result.json()["ok"], result.text
             assert continuations.listing()[0]["next_instruction"] == "独立验收"
             await plugin.invoke_tool("follow_project", dict(action="remove", project_id=pid))

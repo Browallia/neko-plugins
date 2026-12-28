@@ -1,14 +1,20 @@
 # 研发项目
 
-在主会话告诉 Neko “建一个项目，跟进 MixCode 前后端升级，等两个仓库都通过测试后提醒我验收”。也可以打开「项目」，输入目标即可开始。普通对话和子任务无需先建项目。
+在主会话告诉 Neko “建一个项目，跟进网站和 SDK 升级，等两个仓库都通过测试后提醒我验收”。也可以打开「项目」，输入目标即可开始。普通对话和子任务无需先建项目。
 
 - 在主会话询问进度、追加要求或暂停项目。点进项目可以直接和负责人讨论，查看任务、进展和验收依据。
 - 在项目中点「Codex 会话」，粘贴本机原生会话 ID，就可以让负责人查阅并接手。也可在主会话说“请查阅 Codex 会话 <ID>，把它关联到发布检查项目”。不会自动续写原会话。
 - 项目负责人会根据新消息和任务结果更新项目文档。任务的实际运行状态来自 Neko，完成任务不代表项目已经通过验收。
 - 「工作目录」是可选的查找起点。未填写时也能交办开发，负责人可以按需查找其他相关仓库。负责人会按任务选择仓库和起始分支，Neko 为每个代码写入任务创建独立工作树。
-- 项目默认同步重要进展，可在主会话取消提醒。需要独立验收时可以说“等 MixCode 可以验收后，帮我独立核对测试依据”。普通编辑不会唤起主会话。
-- 本版需要 Neko 1.7.0 或更高版本。请先升级宿主，再启用插件。项目文档和会话保存在插件目录下的 `projects-v2.sqlite3`。旧项目库和旧工作树保留在原处，新版不会导入或删除它们。
+- 项目默认同步重要进展，可在主会话取消提醒。需要独立验收时可以说“等发布项目可以验收后，帮我独立核对测试依据”。普通编辑不会唤起主会话。
+- 本版需要 Neko v1.8.1 或更高版本。请先升级宿主，再启用插件。项目文档和会话保存在插件的自有数据目录下的 `projects-v2.sqlite3`。旧项目库和旧工作树保留在原处，新版不会导入或删除它们。
 - 开发时在插件仓库根目录运行 `npm ci && npm run build:ui`。工作台使用 `trusted_esm`，仅安装来源可信的插件。
+
+## 项目审批与 Git 协作
+
+Neko v1.8.1 会对项目负责人发起的文档写入、Git 关注等操作执行宿主审批；拒绝不会应用变更。同一仓库同一基线的代码写任务由宿主排队，不同仓库仍可并行。
+
+启用「Git 协作」后，已有 GitLab / GitHub 关注、合并请求评审反馈、检查结果与合并动态仍进入原项目会话。关注状态和回执通过插件间事件同步，不会把外部评论当作用户授权，也不会因重复轮询重跑同一变化。
 
 ## 本机数据与权限
 
@@ -26,20 +32,20 @@
 ```sh
 export CODEX_CLI_PATH="/absolute/path/plugins/neko-plugin-dev-projects/desktop_app_server.mjs"
 export NEKO_REAL_CODEX_BIN="/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
-export NEKO_AGENT_URL="http://127.0.0.1:8000"
+export NEKO_AGENT_URL="http://127.0.0.1:<Neko 监听端口>"
 # 如果安装器未保留可执行位
 test -x "$CODEX_CLI_PATH" || chmod u+x "$CODEX_CLI_PATH"
 "$CODEX_CLI_PATH" --version
 ```
 
 - 确保桌面进程的 `PATH` 包含 Node。原生 CLI 依次从 `NEKO_REAL_CODEX_BIN`、`PATH`、上述应用内路径寻找，跳过代理自身。宿主的 `CODEX_BIN` 仍须指向真实 CLI。非 `app-server` 命令直接交给原生 CLI。
-- 默认连接本机 8000 端口，仅接受回环源。启用鉴权后通过环境变量 `NEKO_AGENT_TOKEN` 传入 Bearer 令牌，避免写入命令参数或仓库。插件离线时仍可使用原生模型。若启动时未连接，恢复服务后重启桌面应用。外部请求失败会返回错误，避免重复投递或把消息转发给其他引擎。
+- 仅接受回环源。设置 `NEKO_AGENT_URL`，或通过 `PERSONAL_AGENT_HOME` 指向宿主数据目录以读取已记录的监听地址；不会猜测端口或从其他目录读取 `.env`。启用鉴权后通过环境变量 `NEKO_AGENT_TOKEN` 传入 Bearer 令牌，避免写入命令参数或仓库。插件离线时仍可使用原生模型。若启动时未连接，恢复服务后重启桌面应用。外部请求失败会返回错误，避免重复投递或把消息转发给其他引擎。
 - 新建会话时从原生模型列表选择 `neko/<引擎>/<模型>`。草稿选模仅在当前窗口生效，保留原生 `config.toml`。临时标题由原生模型生成。外部会话支持文本输入，调用宿主的只读评审模式，切换引擎请新建会话。
 - 插件 API 位于 `/api/plugins/neko-plugin-dev-projects/api/projects`。通过 `GET /desktop-models` 和 `GET /desktop-sidebar` 获取模型和隐藏线程 ID。用 `POST /desktop-threads` 新建外部会话、`GET /desktop-threads` 列出会话、`GET /desktop-threads/{id}` 读取记录。向 `POST /desktop-turns` 提交 `thread_id` 和 `text`，按行读取 JSON 回执、增量和最终状态。历史记录保存在插件自有 SQLite。
 
 ## 诊断和同步
 
-- **检测桌面端**读取 `/Applications/ChatGPT.app/Contents/Info.plist` 的版本。可在设置修改应用路径。
+- **查看 ChatGPT 版本**读取 `/Applications/ChatGPT.app/Contents/Info.plist` 的版本。自动读取默认关闭，可在设置中主动开启并修改应用路径。
 - **检查 Copilot 连接**（默认关闭）只读本地模型目录（默认 `~/.codex-copilot/models.json`），并请求回环桥的 `GET /health`（默认 `http://127.0.0.1:22690`）。健康响应须包含 `{"bridge":"codex-copilot","status":"ok"}`。检测不注册模型，也不会创建、覆盖或清理宿主的全局模型文件。需要路由到 Copilot 时，由宿主管理员按下节配置。
 
 ## 手动配置
@@ -54,7 +60,7 @@ model_catalog_json = "~/.codex-copilot/models.json"
 http_headers = { "X-Codex-Copilot-Surface" = "codex" }
 ```
 
-仅支持回环 HTTP 或 HTTPS。以上内容会作为公开参数传给 Codex，禁止在路径、URL 或名称中填写密钥。标头可省略，仅允许示例中的公开标头。相对目录文件路径以 AGENT_HOME 为基准。可见模型与原生目录合并，同名时采用自定义模型及其推理强度。路由偏好示例为「写代码用 codex copilot/gemini-pro」，请替换为目录中的实际 slug。
+仅支持回环 HTTP 或 HTTPS。以上内容会作为公开参数传给 Codex，禁止在路径、URL 或名称中填写密钥。标头可省略，仅允许示例中的公开标头。相对目录文件路径以 AGENT_HOME 为基准。可见模型与原生目录合并，同名时采用自定义模型及其推理强度。需要指定模型时，请使用你的目录中列出的标识。
 
 ## MCP stdio
 
@@ -67,7 +73,7 @@ args = ["/absolute/path/plugins/neko-plugin-dev-projects/mcp_bridge.mjs"]
 env_vars = ["NEKO_AGENT_URL", "NEKO_AGENT_TOKEN"]
 ```
 
-默认连接 `http://127.0.0.1:8000`，仅接受回环源。若宿主开启鉴权，通过进程环境传入 Bearer 令牌，避免放进参数或提交配置。桥仅在客户端启动后处理逐行 JSON-RPC，不保存项目副本，不重试写请求。
+与桌面协议桥使用同样的回环地址与令牌配置。桥仅在客户端启动后处理逐行 JSON-RPC，不保存项目副本，不重试写请求。
 
 调用 `tools/list` 查看工具参数。用 `create_project` 创建项目，`list_projects` 查询项目，`inspect_project` 获取详情。使用 `send_project_message` 追加要求。用 `update_project` 更新文档，`control_project` 暂停、恢复或归档项目。修改时提供当前 `expected_revision`，遇到 HTTP 409 请先重新读取项目。重试创建或发消息时复用同一 UUID `request_id`。
 

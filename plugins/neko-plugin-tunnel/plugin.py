@@ -71,6 +71,8 @@ class TunnelPlugin(PluginBase):
     def update(self, state):
         if self.state.public_url != state.public_url:
             self.checks = []
+        if (self.state.mode, self.state.phase) != (state.mode, state.phase):
+            self.add_log(f"{MODES[state.mode]} · {BADGES[state.phase][0]}")
         self.state = state
         self.ctx.notify_state_changed()
 
@@ -107,7 +109,8 @@ class TunnelPlugin(PluginBase):
         if self.ctx.data_dir:
             await asyncio.to_thread(clear_runtime, self.ctx.data_dir)
         if self.ctx.config["auto_start"]:
-            await self.start_tunnel()
+            async with self.lock:
+                await self.start_locked(automatic=True)
 
     async def on_unload(self):
         await self.stop_tunnel()
@@ -128,24 +131,26 @@ class TunnelPlugin(PluginBase):
             active = self.state.phase in {"starting", "running", "reconnecting"}
             if not tunnel_changed:
                 if auto_start_changed and new["auto_start"] and not active:
-                    await self.start_locked()
+                    await self.start_locked(automatic=True)
                 return
             restart = active or new["auto_start"]
             await self.stop_locked()
             self.logs.clear()
             if restart:
-                await self.start_locked()
+                await self.start_locked(automatic=True)
 
     async def start_tunnel(self):
         async with self.lock:
             return await self.start_locked()
 
-    async def start_locked(self):
+    async def start_locked(self, *, automatic=False):
         if self.state.phase in {"starting", "running", "reconnecting"}:
             return ActionResult(True, "隧道已经在运行或启动中")
         config, secrets = self.ctx.config, self.ctx.secrets
         driver = self.make_driver(config)
         try:
+            if automatic and driver.exposes_public_internet:
+                raise ValueError("高危：公网隧道须手动确认启动，请核对域名与访问控制。")
             local_url = self.preflight(driver, config, secrets)
             env = await driver.detect_env()
             if not env.ready:
@@ -192,8 +197,9 @@ class TunnelPlugin(PluginBase):
         )
 
     def alerts(self):
-        alerts = []
         mode = self.state.mode
+        exposure = "私网设备可访问本机服务" if mode == "tailscale_serve" else "本机服务将暴露到公网"
+        alerts = [{"tone": "warning", "text": f"高危：{exposure}。启动前核对口令和访问范围，不用时请停止隧道。"}]
         info = self.ctx.host_info
         if self.state.last_error:
             alerts.append({"tone": "warning", "text": self.state.last_error})
@@ -251,7 +257,9 @@ class TunnelPlugin(PluginBase):
     def get_status_panel(self):
         state = self.state
         label, tone = BADGES[state.phase]
-        summary = MODES[state.mode]
+        strength = self.ctx.host_info.token_strength if self.ctx.host_info else "unknown"
+        auth = {"strong": "强", "weak": "弱", "none": "未配置"}.get(strength, "未确认")
+        summary = f"{MODES[state.mode]} · 口令强度：{auth}"
         if state.restart_count:
             summary += f" · 重连 {state.restart_count} 次"
         current_checks = {item["id"]: item for item in self.checks}

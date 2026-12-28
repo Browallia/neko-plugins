@@ -1,8 +1,8 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-1.4.0-brightgreen)](https://github.com/Browallia/neko-agent)
-[![SDK API](https://img.shields.io/badge/neko__plugin__sdk-1.4-teal)](docs/DEVELOPMENT.md)
+[![Neko Host](https://img.shields.io/badge/Neko-1.8.1-brightgreen)](https://github.com/Browallia/neko-agent)
+[![SDK API](https://img.shields.io/badge/neko__plugin__sdk-1.5-teal)](docs/DEVELOPMENT.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
 这里是 **[Neko](https://github.com/Browallia/neko-agent)** 的官方开源插件仓库，收录经过安全审核的官方插件源码、安装包与插件开发规范。
@@ -26,14 +26,14 @@
 | 插件 | 版本 | 最低 Neko 版本 | 主要用途 |
 | --- | --- | --- | --- |
 | [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
-| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.0.7` | `1.7.0` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
+| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.0.8` | `1.8.1` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
 | [**Git 协作**](plugins/neko-plugin-forge-collab/README.md) | `0.3.5` | `1.7.0` | 跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。 |
-| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.3` | `1.4.0` | 同步 iPhone / Apple Watch 的健康与运动数据，提供趋势看板、恢复分析及每日/每周健康总结 |
-| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.1` | `1.3.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
-| [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.2` | `1.3.0` | 接入 OpenAI / Anthropic 中转站、本地模型网关或独立 Codex 账号，灵活切换模型 |
-| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.1` | `1.3.0` | 用 Cloudflare Tunnel 或 Tailscale 一键把家里的 Neko 映射到公网 HTTPS，手机扫码就能连 |
+| [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.4` | `1.5.0` | 同步 iPhone / Apple Watch 的健康记录并生成简报；WebDAV 仅限坚果云，也可使用 Webhook |
+| [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.2` | `1.5.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
+| [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.3` | `1.5.0` | 接入兼容 API、本地模型网关或独立 Codex 账号；辅助模型路由须单独开启 |
+| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.2` | `1.5.0` | 支持 Tailscale 私网和 Cloudflare 公网连接，默认不自启，公网启动须手动确认 |
 
-安装「研发项目」或「Git 协作」前，请先将 Neko 升级到 1.7.0 或更高版本。
+本仓使用 **Neko v1.8.1** 验证全部插件；「研发项目」2.0.8 至少需要 v1.8.1。其他插件的最低宿主版本如表所示。升级时请核对宿主展示的权限差异与新包指纹。
 
 ---
 
@@ -69,7 +69,7 @@
 
 ```markdown
 请在本仓库（Browallia/neko-plugins）中新建一个可发布的 Neko 插件。
-开始写代码前，请先完整阅读 docs/DEVELOPMENT.md，严格遵循 Neko 1.4.0（Protocol v2.0）规范与安全红线。
+开始写代码前，请先完整阅读 docs/DEVELOPMENT.md，严格遵循 Neko v1.8.1 的 Manifest 2.0 / SDK 1.5 规范与安全红线。
 
 ### 我的插件需求
 - 插件 ID：neko-plugin-<领域短名>
@@ -77,25 +77,35 @@
 - 核心功能：<说明数据源、主聊工具、看板/工作台，以及是否接入日报/周报/Dreaming>
 
 ### 交付要求
-1. 在 `plugins/<plugin-id>/` 实现插件：使用 `schema_version: "2.0"`、`min_pa_version: "1.4.0"`，入口继承 `neko_plugin_sdk.PluginBase`，外网请求统一走 `ctx.http`，工具全部声明为 `secondary`。
+1. 在 `plugins/<plugin-id>/` 实现插件：使用 `schema_version: "2.0"`、按使用的宿主能力声明 `min_pa_version`，Python 入口继承 `neko_plugin_sdk.PluginBase`，外网请求统一走 `ctx.http`，工具全部声明为 `secondary`。
 2. 如需摘要，实现本地快读的 `collect_digest(DigestRequest)` 并按规范声明 `digest.scopes` 与敏感度；如需独立工作台，默认采用 `sandbox_iframe` 并接入 `HostBridge v1`。
 3. 补齐 `tests/` 契约测试、插件根目录 `README.md` 与用户教程 `docs/`（禁 SVG 与占位图）。
-4. 运行 `python3 scripts/build_registry.py`、`--check`、`ruff` 与 `pytest` 直至全绿，严禁改动 `dist/` 已有历史归档。
+4. 生成归档与双语目录并执行下方校验，严禁改动 `dist/` 的历史归档。
 ```
 
 ### 常用本地校验与打包命令
 
-新增或升级版本时先运行 `python3 scripts/build_registry.py` 生成归档与索引，再执行以下目录生成和校验命令（将 `/path/to/neko-agent` 替换为本机宿主目录）：
+使用 Python 3.11、Node.js 22 和独立的 Neko v1.8.1 源码检出（`0dc8e090cbbc58b9935e261f8d9caae9ed1c91e5`）。先安装宿主 Python 依赖与 `pytest`、`ruff`；不要对运行中的 Neko 实例执行插件集成测试。
 
 ```bash
+export PA_HOST=/path/to/neko-agent
+export PERSONAL_AGENT_HOME="$(mktemp -d)"
+npm ci
+npm ci --prefix "$PA_HOST/frontend"
+npm run build:ui
+python3 scripts/build_registry.py
 python3 scripts/build_catalog.py
 python3 scripts/build_registry.py --check
 python3 scripts/build_catalog.py --check
-/path/to/neko-agent/.venv/bin/ruff check plugins scripts tests
-PA_HOST=/path/to/neko-agent /path/to/neko-agent/.venv/bin/pytest -q
+python3 scripts/check_pr_redlines.py --base-ref origin/main
+ruff check plugins scripts tests
+pytest -q
+npm run test:ui
+"$PA_HOST/frontend/node_modules/.bin/playwright" install chromium
+npm run test:layout
 ```
 
-> 📖 **完整协议与字段细则**：请查阅 **[完整插件开发规范与协议文档 (docs/DEVELOPMENT.md)](docs/DEVELOPMENT.md)**（涵盖 Manifest 1.0/2.0 差异、全部能力与权限矩阵、`neko_plugin_sdk 1.4`、`DigestProvider` 三层隐私门禁、`HostBridge v1` 双向通信时序与发布规范）。
+> 📖 **完整协议与字段细则**：请查阅 **[完整插件开发规范与协议文档 (docs/DEVELOPMENT.md)](docs/DEVELOPMENT.md)**（涵盖 Manifest 1.0/2.0 差异、全部能力与权限矩阵、`neko_plugin_sdk 1.5`、`DigestProvider` 三层隐私门禁、`HostBridge v1` 双向通信时序与发布规范）。
 
 ---
 

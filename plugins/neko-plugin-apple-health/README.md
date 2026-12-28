@@ -1,8 +1,9 @@
 # 苹果健康与健身记录
 
-将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 1.4.0+，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
+将 iPhone 上的健康与体能训练记录同步到自托管 Neko PA 1.5.0+，或在宿主上导入 Apple Health 的历史归档。插件使用自己的 SQLite 数据库，提供六个只读 Agent 工具。
 
 ## 同步模式概览
+> 从 0.7.3 升级：WebDAV 只允许坚果云官方域名。若宿主提示权限变化，请核对新权限与指纹并确认插件仍已启用。旧目录不受支持时会暂停拉取；请改为坚果云目录或切换直连推送。历史导入请重新选择绝对路径。
 
 插件面向 **Health Auto Export** 提供两种同步方式，用户按所购版本在插件设置页二选一（完整用户向教程见 [docs/index.md](docs/index.md)）：
 
@@ -86,11 +87,11 @@
 
 ## 本地联调
 
-在已安装并启用插件的本机实例上运行（使用一次性测试令牌和模拟数据）：
+将 `NEKO_AGENT_URL` 设为已启用插件的本机实例回环地址，使用一次性测试令牌和模拟数据：
 
 ```bash
 read -rs -p '同步口令 ' health_token
-curl -fsS 'http://127.0.0.1:8000/api/plugins/neko-plugin-apple-health/webhooks/ingest?format=simple' \
+curl -fsS "${NEKO_AGENT_URL:?请设置本机回环地址}/api/plugins/neko-plugin-apple-health/webhooks/ingest?format=simple" \
   -H "Authorization: Bearer ${health_token}" \
   -H 'Content-Type: application/json' \
   --data '{"date":"2026-12-18","timezone":"Asia/Shanghai","metrics":{"steps":8420}}'
@@ -111,3 +112,5 @@ unset health_token
 | `health_sync_status` | 上次同步、各来源统计、历史覆盖和本次导入状态 |
 
 数据库位于宿主分配的插件数据目录下的 `apple_health.db`，令牌与专用密码由宿主独立凭证存储管理。
+
+网络边界：本发行包只允许向 `dav.jianguoyun.com` 的指定 HTTPS 目录拉取或归档，不跟随重定向。直连推送仅将管理员设置的 HTTPS 域名（443）拼接固定接收路径展示为二维码，不向该域名发起请求。历史导入仅接受设置中的绝对 XML/ZIP 文件路径，所有目录及文件均禁止符号链接；审计只记录是否配置，不记录路径或内容。
