@@ -38,6 +38,7 @@ function readLocalBridgeConfig() {
 function isKnownInLocalConfig(sessionId) {
     const cfg = readLocalBridgeConfig();
     if (!cfg || cfg.enabled === false) return false;
+    if (!cfg.main_session_id) return true;
     if (cfg.main_session_id === sessionId) return true;
     if (cfg.subtask_sessions && typeof cfg.subtask_sessions === "object") {
         return Object.values(cfg.subtask_sessions).includes(sessionId);
