@@ -34,7 +34,7 @@ def test_notify_feishu_ntfy_and_hyperos_tags(root, monkeypatch):
                     "feishu_sign_secret": "test-sign-secret-1234",
                     "ntfy_server_url": "https://ntfy.sh",
                     "ntfy_topic": "neko-private-topic-test",
-                    "neko_web_base_url": "http://192.168.1.13:8000/",
+                    "neko_web_base_url": "https://neko.example.com/",
                     "quiet_hours_enabled": False,
                     "min_subtask_duration_sec": 30,
                 },
@@ -65,7 +65,7 @@ def test_notify_feishu_ntfy_and_hyperos_tags(root, monkeypatch):
             ntfy_req = next(c for c in captured if "ntfy.sh" in c[0])
             ntfy_body = json.loads(ntfy_req[2].decode("utf-8"))
             assert ntfy_body["topic"] == "neko-private-topic-test"
-            assert ntfy_body["click"] == "http://192.168.1.13:8000/"
+            assert ntfy_body["click"] == "https://neko.example.com/"
             assert ntfy_body["title"].startswith("[Neko|Subtask|Done]")
 
             # Urgent approval bypasses quiet hours
