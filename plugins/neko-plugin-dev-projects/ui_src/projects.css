@@ -361,3 +361,29 @@ dialog.modal-dialog.pr-sheet.pr-action-sheet[open] { height: fit-content; min-he
 .pr-source, .pr-sheet form > *, .pr-sheet label, .pr-sheet input { min-width: 0; }
 .pr-sheet input[type="text"] { width: 100%; }
 .pr-history-page { line-height: 1.65; font-size: 14px; }
+
+.pr-owner, .pr-route-tag {
+  display: block;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.pr-route-tag { margin-bottom: 6px; }
+.pr-owner { padding: 4px var(--inset) 8px; min-width: 0; }
+.pr-owner label { display: flex; align-items: center; gap: 8px; }
+.pr-owner select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
+  color: inherit;
+  font: inherit;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  text-overflow: ellipsis;
+}
+.pr-owner button { margin-inline-start: 8px; text-decoration: underline; }
+@media (max-width: 760px) {
+  .pr-owner select { min-height: 40px; }
+}

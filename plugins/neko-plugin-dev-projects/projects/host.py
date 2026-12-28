@@ -36,6 +36,15 @@ def initialize(context):
                 status TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL,
                 watches TEXT NOT NULL DEFAULT '[]'
             );
+            CREATE TABLE IF NOT EXISTS project_owner_routes (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                provider TEXT, model TEXT, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                CHECK ((provider IS NULL) = (model IS NULL))
+            );
+            CREATE TABLE IF NOT EXISTS project_threads (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                route TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS project_follows (
                 project_id TEXT PRIMARY KEY REFERENCES projects(id), muted INTEGER NOT NULL,
                 after_revision INTEGER NOT NULL, wait_ref TEXT
@@ -67,4 +76,8 @@ def initialize(context):
             );
             CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id);
         """)
+        if "materials_hash" not in {row["name"] for row in db.execute("PRAGMA table_info(project_threads)")}:
+            db.execute("ALTER TABLE project_threads ADD COLUMN materials_hash TEXT")
+        if "owner_route" not in {row["name"] for row in db.execute("PRAGMA table_info(project_messages)")}:
+            db.execute("ALTER TABLE project_messages ADD COLUMN owner_route TEXT")
         db.execute("UPDATE desktop_turns SET status='failed' WHERE status='inProgress'")

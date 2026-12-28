@@ -67,6 +67,10 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     }
     if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project] } });
     if (url.pathname === prefix + "api/projects/alpha") return route.fulfill({ json: project });
+    if (url.pathname === prefix + "api/projects/alpha/owner-route") return route.fulfill({ json: {
+      revision: 0, override: null, items: [], global_availability: "available",
+      global_default: { provider: "codex", model: "provider/channel/" + "long-model".repeat(10) },
+    } });
     if (url.pathname === prefix + "api/projects/alpha/messages") return route.fulfill({ json: { items: [
       { id: 2, role: "system", text: "internal", created_at: project.updated_at, status: "done",
         changes: [{ ref: "gitlab:gitlab.example.com:mix/backend:mr:485", kind: "mr_attention", text: "请检查失败的测试" }] },
@@ -92,7 +96,7 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await overview.getByText("最近动态").click();
   await page.getByText("请检查失败的测试").waitFor();
   const overflow = () => page.evaluate(() => [...document.querySelectorAll(
-    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
+    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-owner, .pr-log, .pr-compose, .pr-inbox, dialog",
   )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
   const background = () => page.locator(".pr-root").evaluate(node => getComputedStyle(node).backgroundColor);
   await page.getByRole("button", { name: "引用助手回复" }).click();

@@ -8,7 +8,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 
-from . import codex_history, desktop, forge, host, models, runtime, store, workdirs
+from . import (
+    codex_history,
+    desktop,
+    forge,
+    host,
+    models,
+    owner_routes,
+    runtime,
+    store,
+    workdirs,
+)
 
 
 class ProjectRoute(APIRoute):
@@ -36,6 +46,25 @@ def projects(include_archived: bool = True):
 @router.post("", status_code=201)
 async def create(body: models.Create):
     return await runtime.create(body)
+
+
+@router.get("/owner-models")
+def owner_models():
+    return owner_routes.catalog(owner_routes.directory())
+
+
+@router.get("/{project_id}/owner-route")
+def owner_route(project_id: str):
+    return owner_routes.describe(store.read_preference(project_id))
+
+
+@router.patch("/{project_id}/owner-route")
+def set_owner_route(project_id: str, body: models.OwnerRouteChange):
+    if store.read_preference(project_id)["revision"] != body.expected_revision:
+        raise HTTPException(409, "模型设置已更改，请刷新后重试")
+    if body.route:
+        owner_routes.resolve_override(body.route.model_dump(), owner_routes.directory())
+    return owner_routes.describe(store.save_preference(project_id, body))
 
 
 @router.get("/desktop-sidebar")
@@ -85,9 +114,24 @@ def linked_history(pid, sid, before=None):
     return result
 
 
+def material_page(pid, section, offset):
+    if section not in ("document", "tracks", "criteria") or type(offset) is not int or offset < 0:
+        raise HTTPException(422, "请指定文档、工作线或验收标准，并使用有效的起始位置")
+    project = detail(pid) if section == "criteria" else store.read(pid)
+    text = project[section] if section == "document" else store.encode(project[section])
+    page = text[offset:offset + 4000]
+    return dict(section=section, revision=project["revision"], content=page,
+                next_offset=offset + len(page) if offset + len(page) < len(text) else None,
+                stale=project.get("stale", False))
+
+
 @router.get("/{project_id}")
 def room(project_id: str, workdir: str | None = None, codex_session_id: str | None = None,
-         before: int | None = None):
+         before: int | None = None, section: str | None = None, offset: int | None = None):
+    if section is not None or offset is not None:
+        if any(v is not None for v in (workdir, codex_session_id, before)):
+            raise HTTPException(422, "分段查阅不能与目录或会话查询一起使用")
+        return material_page(project_id, section, offset or 0)
     if codex_session_id is not None:
         return linked_history(project_id, codex_session_id, before)
     if workdir is not None:
@@ -230,6 +274,8 @@ async def command(name, args):
         return await asyncio.to_thread(linked_history, pid, args["codex_session_id"], args.get("before"))
     if name == "inspect_project" and set(args) == {"workdir"}:
         return await asyncio.to_thread(workdirs.inspect, pid, args["workdir"])
+    if name == "inspect_project" and "section" in args and set(args) <= {"section", "offset"}:
+        return await asyncio.to_thread(material_page, pid, args["section"], args.get("offset", 0))
     if name == "inspect_project" and not args:
         project = await asyncio.to_thread(detail, pid)
         tasks = project["tasks"]

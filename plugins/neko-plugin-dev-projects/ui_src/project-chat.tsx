@@ -1,7 +1,7 @@
 import { useCallback, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MessageCircle } from "lucide-react";
 import { CatThinking, Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
-import { PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
+import { ProjectRequestError, type OwnerModel, type OwnerRoute, type TurnRoute, PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
 import { GitChanges } from "./project-git";
 import { type ProjectEvents, Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
 import type { HostBridge } from "./workbench-bridge";
@@ -39,6 +39,9 @@ const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
       {git ? "Git 协作动态" : author[role]}<Timestamp value={message.created_at} />
       <span className={status === "failed" ? "pr-warn" : undefined}>{git && status === "done" ? "本轮处理结束" : messageStates.get(status)}</span>
     </div>
+    {role === "assistant" && message.owner_route && <small className="pr-route-tag">
+      请求目标 · {turnLabel(message.owner_route)}
+    </small>}
     {git ? <GitChanges changes={changes} /> : status === "failed" && role === "assistant"
       ? <details className="pr-warn"><summary>这次回复未完成 · 查看原因</summary><p>{text}</p></details>
       : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
@@ -54,6 +57,65 @@ const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
     </div>}
   </article>;
 });
+
+function modelLabel(route?: OwnerModel | null) {
+  return route ? route.provider + " · " + route.model : "暂不可用";
+}
+
+function turnLabel(route: TurnRoute) {
+  return (route.mode === "global" ? "跟随全局" : "项目指定") + " · " + modelLabel(route);
+}
+
+function OwnerSelector({ project, client }: Pick<ChatProps, "project" | "client">) {
+  const [refresh, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const { data, error, accept } = useSnapshot<OwnerRoute>(refresh + (project.active?.message_id ?? 0),
+    signal => client.ownerRoute(project.id, signal), () => 60000,
+    (old, next) => next.revision < old.revision ? old : next);
+  const active = project.active;
+  useEffect(() => setNotice(""), [active?.message_id]);
+
+  async function change(model: OwnerModel | null) {
+    if (!data || busy) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const route = model ? { provider: model.provider, model: model.model } : null;
+      accept(await client.setOwnerRoute(project.id, data.revision, route));
+      setNotice(active ? "已保存，本轮不变，下一轮生效。" : "已保存，下一轮生效。");
+    } catch (e) {
+      setNotice(e instanceof ProjectRequestError && e.status === 409
+        ? "其他窗口已修改设置，正在刷新，请重新选择。"
+        : e instanceof Error ? e.message : "保存失败，请重试。");
+      reload(n => n + 1);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const selected = data?.override;
+  const index = data?.items.findIndex(r => r.provider === selected?.provider && r.model === selected?.model);
+  const warning = data?.global_availability === "unavailable" ? "（不可用）"
+    : data?.global_availability === "unknown" ? "（暂不可验证）" : "";
+  return <div className="pr-owner" aria-label="负责人模型请求目标">
+    {!data && !error && <div>正在读取负责人模型…</div>}
+    {active && <div>本轮请求目标 · {active.owner_route ? turnLabel(active.owner_route) : "等待路由信息"}</div>}
+    {data && <label>{active ? "下一轮" : "请求目标"}
+      <select aria-label="项目负责人模型" disabled={busy || project.status === "archived"}
+        value={selected ? String(index) : "global"}
+        onChange={e => void change(e.target.value === "global" ? null : data.items[Number(e.target.value)])}>
+        <option value="global">{selected ? "恢复跟随全局默认" : "跟随全局"} · {modelLabel(data.global_default)}{warning}</option>
+        {selected && index === -1 && <option value="-1" disabled>项目指定 · {modelLabel(selected)}</option>}
+        {data.items.map((item, i) => <option key={i} value={i}>项目指定 · {modelLabel(item)}</option>)}
+      </select>
+    </label>}
+    {notice && <div role="status">{notice}</div>}
+    {(error || data?.error) && <div role="alert" className="pr-warn">{error || data?.error}
+      <button type="button" onClick={() => reload(n => n + 1)}>刷新模型</button>
+    </div>}
+  </div>;
+}
 
 export function ProjectChat({ client, project, bridge, version, refresh, selected, subscribe, linkSession, onRecent }: ChatProps) {
   const { id, status } = project;
@@ -173,6 +235,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
 
   return <section className="pr-chat" aria-label="项目会话">
     <h3><MessageCircle aria-hidden />项目会话</h3>
+    <OwnerSelector key={id} project={project} client={client} />
     <div ref={log} className="pr-log" role="log" onScroll={event => {
       const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;

@@ -74,7 +74,6 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
     project.blocker && "有事项需要你确认",
   ].filter(Boolean);
   if (!paused && project.status !== "idle" && project.watch_status) parts.push(project.watch_status);
-  if (project.status === "archived") parts.push("项目已归档");
   if (!parts.length && !project.watch_status && project.status === "idle") parts.push("本轮已结束，等待新消息");
   if (!parts.length) return null;
   return <div className="pr-activity" role="status">
