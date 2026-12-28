@@ -1,0 +1,88 @@
+{
+  "categories": {
+    "health-data": {"zh-CN": "健康与数据", "en": "Health & Data"},
+    "static-themes": {"zh-CN": "静态主题", "en": "Static Themes"},
+    "alerts-tunnel": {"zh-CN": "通知与隧道", "en": "Alerts & Tunnel"},
+    "models-dev": {"zh-CN": "模型与研发", "en": "Models & Dev"}
+  },
+  "plugins": {
+    "neko-plugin-apple-health": {
+      "category": "health-data",
+      "zh-CN": {
+        "name": "苹果健康同步",
+        "summary": "从 iPhone 与 Apple Watch 同步睡眠、心率和运动记录，支持 WebDAV 拉取和 Webhook 推送，并可生成健康简报。"
+      },
+      "en": {
+        "name": "Apple Health Sync",
+        "summary": "Syncs sleep, heart rate, and workout records from iPhone and Apple Watch via WebDAV pulls or webhook pushes, and generates health briefs."
+      }
+    },
+    "neko-plugin-bark": {
+      "category": "alerts-tunnel",
+      "zh-CN": {
+        "name": "Bark iOS 推送",
+        "summary": "订阅宿主事件，通过 Bark 将待办、子任务状态、复盘、决策和审批提醒发送到 iOS。"
+      },
+      "en": {
+        "name": "Bark iOS Push",
+        "summary": "Subscribes to host events and sends to-do, subtask, review, decision, and approval notifications to iOS via Bark."
+      }
+    },
+    "neko-plugin-custom-providers": {
+      "category": "models-dev",
+      "zh-CN": {
+        "name": "自定义 AI 模型接入",
+        "summary": "通过运行时提供方接口接入 OpenAI / Anthropic 兼容网关、本机推理服务或独立 Codex 配置。"
+      },
+      "en": {
+        "name": "Custom AI Providers",
+        "summary": "Connects OpenAI- or Anthropic-compatible gateways, local inference servers, or isolated Codex profiles through the runtime provider interface."
+      }
+    },
+    "neko-plugin-custom-theme": {
+      "category": "static-themes",
+      "docs_page": "docs/washi-matcha.md",
+      "zh-CN": {
+        "name": "自定义主题引擎",
+        "summary": "无后端 Python 代码的静态外观扩展，支持配色令牌、字体、质感预设、本地壁纸与安全恢复模式。"
+      },
+      "en": {
+        "name": "Custom Theme Engine",
+        "summary": "A static UI extension with no backend Python code, supporting color tokens, typography, surface presets, local wallpapers, and safe recovery."
+      }
+    },
+    "neko-plugin-dev-projects": {
+      "category": "models-dev",
+      "zh-CN": {
+        "name": "研发项目",
+        "summary": "用一句话创建项目。项目负责人在独立会话中协调跨仓任务，汇报进展并整理验收依据，也能接手本机 Codex 会话里的工作。"
+      },
+      "en": {
+        "name": "Development Projects",
+        "summary": "Describe a goal to start a project. A dedicated agent coordinates work across repositories, reports progress, and gathers evidence for review. It can also pick up work from local Codex sessions."
+      }
+    },
+    "neko-plugin-forge-collab": {
+      "category": "models-dev",
+      "zh-CN": {
+        "name": "Git 协作",
+        "summary": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。"
+      },
+      "en": {
+        "name": "Git Collaboration",
+        "summary": "Track issues, pull and merge requests, reviews, and checks on GitHub and GitLab. After a merge, get a notification or ask Neko to inspect the changes."
+      }
+    },
+    "neko-plugin-tunnel": {
+      "category": "alerts-tunnel",
+      "zh-CN": {
+        "name": "远程连接（跨网隧道）",
+        "summary": "通过 Tailscale 私网或 Cloudflare 隧道访问本机 Neko，支持连接检查和扫码配对。"
+      },
+      "en": {
+        "name": "Remote Tunnel",
+        "summary": "Provides remote access to local Neko via a private Tailscale network or a Cloudflare tunnel, with connection checks and QR pairing."
+      }
+    }
+  }
+}

@@ -85,10 +85,12 @@
 
 ### 常用本地校验与打包命令
 
-新增或升级版本时先运行 `python3 scripts/build_registry.py` 生成归档与索引，再执行以下 3 条校验（将 `/path/to/neko-agent` 替换为本机宿主目录）：
+新增或升级版本时先运行 `python3 scripts/build_registry.py` 生成归档与索引，再执行以下目录生成和校验命令（将 `/path/to/neko-agent` 替换为本机宿主目录）：
 
 ```bash
+python3 scripts/build_catalog.py
 python3 scripts/build_registry.py --check
+python3 scripts/build_catalog.py --check
 /path/to/neko-agent/.venv/bin/ruff check plugins scripts tests
 PA_HOST=/path/to/neko-agent /path/to/neko-agent/.venv/bin/pytest -q
 ```
@@ -96,6 +98,22 @@ PA_HOST=/path/to/neko-agent /path/to/neko-agent/.venv/bin/pytest -q
 > 📖 **完整协议与字段细则**：请查阅 **[完整插件开发规范与协议文档 (docs/DEVELOPMENT.md)](docs/DEVELOPMENT.md)**（涵盖 Manifest 1.0/2.0 差异、全部能力与权限矩阵、`neko_plugin_sdk 1.4`、`DigestProvider` 三层隐私门禁、`HostBridge v1` 双向通信时序与发布规范）。
 
 ---
+
+## 喵喵当铺 / Neko Bazaar 数据目录
+
+[`catalog.json`](catalog.json) 是站点展示用的静态目录，不替代 `registry.json`。
+条目顶层使用默认语言 `zh-CN`，`i18n.zh-CN` 和 `i18n.en` 各自包含完整展示字段。
+名称、简介和分类维护在 [`scripts/catalog_metadata.json`](scripts/catalog_metadata.json)；
+`docs_url` 指向配置指南，未指定时回退到插件 README。`readme_url` 始终指向插件 README。
+作者与发行字段来自插件清单及安装索引；目录使用绝对下载地址，安装索引保留原相对路径。
+`registry.json` 中的 `permissions` / `capabilities` 和目录中的双语权限说明仅供预览，安装确认仍以归档内的 `plugin.json` 为准。
+
+不带 `--github-repo` 且不设置 `GITHUB_TOKEN` 时离线生成，下载量为 `null`。
+使用 `python3 scripts/build_catalog.py --github-repo Browallia/neko-plugins` 或设置 `GITHUB_TOKEN` 可查询下载量；`--github-repo` 只指定统计仓库，不改变官方源码和下载链接。
+统计为 GitHub Releases 中与当前或历史 `dist` 归档同名的资产下载次数之和，不含 Git 仓库直接下载，也不是安装次数；
+无匹配资产或 API 查询失败时为 `null`，明确观测到零次时为 `0`。
+`--check` 始终离线，核对源码、归档校验和及目录字段，只验证下载量的数据类型和语言间一致性，不重新取数。
+`publish-catalog` 工作流将更新后的目录上传为 `neko-bazaar-catalog` artifact，不提交代码或部署站点。
 
 ## 许可证
 

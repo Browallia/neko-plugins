@@ -1,0 +1,42 @@
+name: Publish catalog artifact
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Refresh GitHub Release download counts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/build_catalog.py --github-repo "$GITHUB_REPOSITORY"
+
+      - name: Validate generated catalog
+        run: python scripts/build_catalog.py --check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neko-bazaar-catalog
+          path: catalog.json
+          if-no-files-found: error
