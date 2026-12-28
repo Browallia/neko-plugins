@@ -8,6 +8,8 @@ import json
 import httpx
 from conftest import enable, mock_outbound, new_host
 
+from backend.core import storage
+
 NOTIFY = "neko-plugin-notify"
 
 
@@ -20,6 +22,7 @@ def test_notify_feishu_ntfy_and_hyperos_tags(root, monkeypatch):
 
     async def scenario():
         host = await new_host(root)
+        storage.set_settings({"delivery_quiet_enabled": "false"})
         try:
             plugin = await enable(host, NOTIFY, "local")
             mock_outbound(monkeypatch, plugin.ctx.http, handler, dns={

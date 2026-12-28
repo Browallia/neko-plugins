@@ -62,6 +62,9 @@ class CloudflareDriver(SupervisedDriver):
         if use_logfile:
             args.extend(["--logfile", str(directory / "cloudflared.log")])
         args.extend(["--protocol", config["cloudflare_protocol"]])
+        edge_ip = str(config.get("cloudflare_edge_ip_version") or "auto").strip()
+        if edge_ip in {"4", "6"}:
+            args.extend(["--edge-ip-version", edge_ip])
         if self.ephemeral:
             return [*args, "--url", local_url], None
         return [*args, "run"], {"TUNNEL_TOKEN": TOKEN_FIELD}
@@ -147,6 +150,7 @@ class CloudflareDriver(SupervisedDriver):
         args, secret_env = self.command(local_url, config, directory, use_logfile=False)
         process = None
         exited = None
+        liveness = None
         readers: list[asyncio.Task] = []
         try:
             process = await self.spawn(
@@ -179,23 +183,35 @@ class CloudflareDriver(SupervisedDriver):
             if not done:
                 raise TimeoutError
             if ready in done and exited not in done:
-                self.update("running", count=count, url=ready.result())
+                public_url = ready.result()
+                self.update("running", count=count, url=public_url)
+                liveness = asyncio.create_task(
+                    self.watch_liveness(public_url, config, is_private=False)
+                )
                 done, _ = await asyncio.wait(
-                    {exited, auth_failure},
+                    {exited, auth_failure, liveness},
                     timeout=60,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     self.reset_retry_count()
-                    await asyncio.wait(
-                        {exited, auth_failure}, return_when=asyncio.FIRST_COMPLETED
+                    done, _ = await asyncio.wait(
+                        {exited, auth_failure, liveness},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 if exited.done() and readers:
                     await asyncio.gather(*readers, return_exceptions=True)
                 if auth_failure.done():
                     raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+                if liveness.done() and not liveness.cancelled():
+                    reason = liveness.result()
+                    if reason:
+                        raise TimeoutError(reason)
         finally:
             try:
+                if liveness:
+                    liveness.cancel()
+                    await asyncio.gather(liveness, return_exceptions=True)
                 if process:
                     await process.stop()
                 if exited:
@@ -225,6 +241,7 @@ class CloudflareDriver(SupervisedDriver):
         loop.add_reader(reader_fd, drain)
         process = None
         exited = None
+        liveness = None
         try:
             process = await self.spawn(config, args, secret_env=secret_env)
             exited = asyncio.create_task(process.wait())
@@ -241,23 +258,35 @@ class CloudflareDriver(SupervisedDriver):
             if not done:
                 raise TimeoutError
             if ready in done and exited not in done:
-                self.update("running", count=count, url=ready.result())
+                public_url = ready.result()
+                self.update("running", count=count, url=public_url)
+                liveness = asyncio.create_task(
+                    self.watch_liveness(public_url, config, is_private=False)
+                )
                 done, _ = await asyncio.wait(
-                    {exited, auth_failure},
+                    {exited, auth_failure, liveness},
                     timeout=60,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     self.reset_retry_count()
-                    await asyncio.wait(
-                        {exited, auth_failure}, return_when=asyncio.FIRST_COMPLETED
+                    done, _ = await asyncio.wait(
+                        {exited, auth_failure, liveness},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 if exited.done():
                     while drain():
                         pass
                 if auth_failure.done():
                     raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+                if liveness.done() and not liveness.cancelled():
+                    reason = liveness.result()
+                    if reason:
+                        raise TimeoutError(reason)
         finally:
+            if liveness:
+                liveness.cancel()
+                await asyncio.gather(liveness, return_exceptions=True)
             try:
                 if process:
                     await process.stop()

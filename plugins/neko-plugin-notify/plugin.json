@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-notify",
   "name": "通用安卓多通道推送",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "面向安卓手机（深度适配小米 HyperOS 自动化与 Tasker）的多通道提醒插件，支持飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 与通用 Webhook。",
   "author": {
     "name": "Neko PA contributors"

@@ -261,20 +261,26 @@ class NotifyPlugin(PluginBase):
             )
         elif event == "tunnel.online":
             public_url = str(data.get("public_url") or "").strip()
-            if not public_url:
+            stable_url = str(data.get("stable_url") or "").strip()
+            target_url = stable_url or public_url
+            if not target_url:
                 return None
             ephemeral = bool(data.get("ephemeral"))
-            mode_label = "临时地址（重启已更新）" if ephemeral else "固定地址"
+            if stable_url and stable_url != public_url:
+                mode_label = "固定入口已自动同步（PWA 无需重装）"
+                body = f"固定入口：{stable_url}\n状态：{mode_label}"
+            else:
+                mode_label = "临时地址（重启已更新）" if ephemeral else "固定地址"
+                body = f"最新外网地址：{target_url}\n模式：{mode_label}"
             title = "家庭主机 Neko 远程隧道已上线"
-            body = f"最新外网地址：{public_url}\n模式：{mode_label}"
             msg = NotificationMessage(
                 title=title,
                 body=body[:500],
                 category="tunnel",
                 severity="info",
                 bypass_quiet_hours=ephemeral,
-                url=public_url,
-                dedup_key=f"tunnel:online:{public_url}",
+                url=target_url,
+                dedup_key=f"tunnel:online:{target_url}:{public_url}",
                 metadata={"event_name": event, "ephemeral": ephemeral},
             )
         elif event in ("todo.due", "echo.due"):
