@@ -198,7 +198,6 @@ class CloudflareDriver(SupervisedDriver):
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if not done:
-                        self._budget_reset_ready = True
                         self.reset_retry_count()
                         done, _ = await asyncio.wait(
                             {exited, auth_failure, liveness},

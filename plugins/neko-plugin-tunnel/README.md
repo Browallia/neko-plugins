@@ -11,7 +11,7 @@
 ## 模块结构
 
 - `plugin.py`：`TunnelPlugin` 生命周期、手动启动门禁、防抖事件发布（`tunnel.online`）、固定网关有序签名同步与会话内有界重试
-- `drivers/__init__.py`：`SupervisedDriver` 重连退避、确认健康后重置重试预算、结构化 `/api/health` 端到端探活（区分 `healthy` / `host_draining` / `access_protected` / `wrong_origin` / `local_fault` / `connector_failed`）
+- `drivers/__init__.py`：`SupervisedDriver` 重连退避、连续确认健康 60 秒后重置重试预算、限量读取 `/api/health` JSON 的端到端探活（区分 `healthy` / `host_draining` / `access_protected` / `wrong_origin` / `local_fault` / `connector_failed`）
 - `drivers/cloudflare.py`：Cloudflare Named / Quick 驱动，通过私有 FIFO 读取 `cloudflared` 日志并脱敏
 - `drivers/tailscale.py`：Tailscale 前台 Serve 会话管理与关闭复核
 - `health.py`：无凭证本机与远程诊断（Manifest、鉴权边界、SSE 缓冲检测）
@@ -32,4 +32,3 @@ python3 scripts/check_min_pa_version.py
 pytest -q tests/test_tunnel.py tests/test_tunnel_resilience.py
 npm run test:ui
 ```
-

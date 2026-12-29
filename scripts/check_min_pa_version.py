@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import io
 import json
 import os
@@ -11,10 +12,23 @@ import sys
 import tarfile
 import tempfile
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS_DIR = ROOT / "plugins"
+
+
+def _extract_archive(tar: tarfile.TarFile, dest: Path) -> None:
+    if "filter" in inspect.signature(tar.extractall).parameters:
+        tar.extractall(dest, filter="data")
+        return
+
+    # Python 3.11.0–3.11.3: validate the whole archive before writing to the fresh directory.
+    for member in tar.getmembers():
+        path = PureWindowsPath(member.name)  # Recognizes both slash styles and drive prefixes.
+        if path.anchor or ".." in path.parts or not (member.isfile() or member.isdir()):
+            raise ValueError(f"Unsafe host archive member: {member.name!r}")
+    tar.extractall(dest)
 
 
 def _extract_host_tag(host_repo: Path, tag: str, dest: Path) -> None:
@@ -24,7 +38,7 @@ def _extract_host_tag(host_repo: Path, tag: str, dest: Path) -> None:
         capture_output=True,
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
-        tar.extractall(dest, filter="data")
+        _extract_archive(tar, dest)
 
 
 def verify_all(host_repo: Path) -> int:

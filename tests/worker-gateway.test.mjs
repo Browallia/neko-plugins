@@ -157,6 +157,31 @@ test("worker-gateway proxies data plane, prevents //host open-proxy override, an
   }
 });
 
+test("worker-gateway rewrites only absolute redirects from the exact tunnel origin", async (t) => {
+  const { env, secret } = makeEnv();
+  const origin = "https://a.trycloudflare.com";
+  const gateway = "https://gw.example.com";
+  const put = await worker.fetch(await makeSignedPut({ secret, origin }), env);
+  assert.equal(put.status, 200);
+
+  let location;
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(null, { status: 302, headers: { Location: location } }),
+  );
+  for (const [upstream, expected] of [
+    [`${origin}/login?next=1#top`, `${gateway}/login?next=1#top`],
+    [`${origin}.evil.com/phish`, `${origin}.evil.com/phish`],
+    [`${origin}:8443/login`, `${origin}:8443/login`],
+    ["http://a.trycloudflare.com/login", "http://a.trycloudflare.com/login"],
+    [`blob:${origin}/id`, `blob:${origin}/id`],
+    ["/relative/path", "/relative/path"],
+  ]) {
+    location = upstream;
+    const response = await worker.fetch(new Request(gateway), env);
+    assert.equal(response.headers.get("Location"), expected);
+  }
+});
+
 test("worker-gateway Durable Object enforces atomic single-use nonce under concurrent replay", async () => {
   const { env, storage, secret } = makeEnv();
   storage.putDelayMs = 15;

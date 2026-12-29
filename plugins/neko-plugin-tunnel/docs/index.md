@@ -27,8 +27,8 @@
 
 ## 4. 探活、重试与高级配置
 
-- **异常崩溃最大自动重连次数（`max_restart_attempts`）**：设为 `0` 表示无限指数退避重连（最长 60 秒）；设为正整数（如 `1`~`20`）则仅在端到端探活确认 Neko `/api/health` 持续健康后才重置重试预算，避免持续失效的链路无限换址。
-- **公网端到端探活（`e2e_probe_interval_sec` / `e2e_probe_fail_threshold`）**：默认每 30 秒检查 `<公网地址>/api/health` 并校验 Neko JSON 响应结构，同时在系统休眠唤醒或出口网卡切换时立即复核。连续失败前会先核对本机 `/api/health`，自动区分宿主排空重启、本机探活异常与真实隧道连接器失效。
+- **异常崩溃最大自动重连次数（`max_restart_attempts`）**：设为 `0` 表示无限指数退避重连（最长 60 秒）；设为 `1`~`20` 则限制重连次数。启用公网探活时，从首次确认 Neko 健康起，连续健康满 60 秒后重连计数归零。未满 60 秒时探活中断会重新计时；归零后再断线则按完整额度重连。
+- **公网端到端探活（`e2e_probe_interval_sec` / `e2e_probe_fail_threshold`）**：默认每 30 秒检查 `<公网地址>/api/health`，并在系统休眠唤醒或出口网卡切换时立即复核。探活只解析不超过 4 KiB 的健康 JSON；Cloudflare 等返回的 `502`、`530` 错误页或超出 64 KiB 响应上限的公网回复，均会触发本机健康复核。仅在本机正常时才累计连接器故障次数。
 - **IPv4 边缘锁定（`cloudflare_edge_ip_version`）**：需要配合静态直连路由绕开本机代理时，可设为 `4`（传递 `--edge-ip-version 4`）。
 - **上线通知防抖（`online_debounce_sec`）**：隧道就绪并稳定指定秒数后再发布 `tunnel.online` 领域事件并同步可选固定网关。
 
@@ -40,6 +40,6 @@
 2. 使用 `wrangler secret put NEKO_GATE_SECRET` 写入至少 32 位随机共享密钥；
 3. 在插件设置「Cloudflare 配置 → 高级」中填入 `origin_gateway_url` 与 `origin_gateway_secret`。修改网关地址或轮换密钥时，运行中的 Quick 隧道会在当前会话内直接同步而无需重启隧道。
 
-网关通过单个 Durable Object 在同一原子存储事务中校验 `HMAC-SHA256(ts.seq.nonce.origin)`、单调 `(ts, seq)` 顺序并消费防重放 Nonce，数据面直接读取权威状态并支持 HTTP、SSE 与 WebSocket（`101`）转发。
+网关通过单个 Durable Object 在同一原子存储事务中校验 `HMAC-SHA256(ts.seq.nonce.origin)`、单调 `(ts, seq)` 顺序并消费防重放 Nonce，数据面直接读取权威状态并支持 HTTP、SSE 与 WebSocket（`101`）转发。网关只改写与当前隧道同源的绝对重定向地址，保留路径、查询参数和片段；相对地址和其他域名保持不变。
 
 > **安全提示**：停止使用后请及时停止隧道，并按需在服务商控制台撤销凭证与域名绑定。

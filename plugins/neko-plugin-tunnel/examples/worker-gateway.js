@@ -270,13 +270,22 @@ export default {
       return upstreamResp;
     }
     const respHeaders = new Headers(upstreamResp.headers);
-    // Rewrite upstream Location redirects back onto the fixed gateway host
     const location = respHeaders.get("Location");
-    if (location && location.startsWith(origin)) {
-      respHeaders.set(
-        "Location",
-        `${url.origin}${location.slice(origin.length)}`,
-      );
+    if (location) {
+      try {
+        const parsed = new URL(location);
+        if (
+          parsed.protocol === upstreamUrl.protocol &&
+          parsed.origin === upstreamUrl.origin
+        ) {
+          respHeaders.set(
+            "Location",
+            `${url.origin}${parsed.pathname}${parsed.search}${parsed.hash}`,
+          );
+        }
+      } catch {
+        // Leave relative and malformed redirects untouched.
+      }
     }
     return new Response(upstreamResp.body, {
       status: upstreamResp.status,
