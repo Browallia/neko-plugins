@@ -1182,3 +1182,33 @@ def test_restart_deferral_preserves_input_until_next_worker(project, owner, monk
         assert store.read(pid)["status"] == "idle"
 
     asyncio.run(run())
+
+
+def test_owner_stays_active_until_reply_is_saved(project, owner, monkeypatch):
+    import threading
+
+    store, runtime = project.store, project.runtime
+    finish = store.finish
+    saving, release = threading.Event(), threading.Event()
+
+    def blocked_finish(*args):
+        saving.set()
+        assert release.wait(5)
+        return finish(*args)
+
+    monkeypatch.setattr(store, "finish", blocked_finish)
+
+    async def run():
+        worker = runtime.Worker(owner.pid)
+        runtime._workers[owner.pid] = worker
+        try:
+            assert await asyncio.to_thread(saving.wait, 5)
+            assert runtime.activity(owner.pid)
+            assert store.messages(owner.pid)[0]["status"] == "running"
+        finally:
+            release.set()
+            await worker.task
+        assert not runtime.activity(owner.pid)
+        assert [m["status"] for m in store.messages(owner.pid)] == ["done", "done"]
+
+    asyncio.run(run())

@@ -379,8 +379,10 @@ class Worker:
                     answer = "已停止本次回复。已派发的任务可能仍在执行。"
                 if answer is not None:
                     answer = redact_secrets(answer)
+                # Keep the turn visible until its status and reply commit together.
+                saved = await asyncio.to_thread(store.finish, msg, status, answer)
                 self.active = None
-                if await asyncio.to_thread(store.finish, msg, status, answer):
+                if saved:
                     if status == "queued":
                         # Host is draining. Recovery picks up the same input after
                         # restart; retry here if the restart is cancelled.

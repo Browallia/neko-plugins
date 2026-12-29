@@ -4,9 +4,12 @@ import asyncio
 import json
 from uuid import uuid4
 
+import httpx
 from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
+from fastapi import FastAPI
 
 from backend.agent import tools
+from backend.api.plugins import router
 from backend.core import config, storage
 from backend.plugins import manager
 from backend.runtime import runners, subtasks
@@ -65,14 +68,30 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
             assert result[0], result[1]
             return result[1]
 
+        app = FastAPI()
+        app.include_router(router)
+
         async def until_settled(pid, *, pending=False):
-            async with asyncio.timeout(5):
+            # Only the workbench exposes active/queued. The model callback
+            # can return before the worker has committed its reply.
+            async with asyncio.timeout(5), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+            ) as client:
                 while True:
                     data = await host.invoke(tool, {"project_id": pid}, host.binding(tool))
                     assert data["ok"], data
+                    if pending and len(outcomes) < 2:
+                        await asyncio.sleep(0.03)
+                        continue
+                    room = await client.get(f"/api/plugins/{DEV_PROJECTS}/api/projects/{pid}")
+                    room.raise_for_status()
+                    state = room.json()
+                    if state["active"] or state["queued"]:
+                        await asyncio.sleep(0.03)
+                        continue
                     # An idle lead can have queued work. The project card must
                     # reflect that work even while the owner is offline.
-                    if pending and data["tasks"] and len(outcomes) >= 2 and not (data.get("active") or data.get("queued")):
+                    if pending and data["tasks"]:
                         assert data["tasks"][0]["status"] == "queued"
                         assert data["status"] == "running"
                         return data
