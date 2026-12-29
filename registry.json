@@ -193,7 +193,7 @@
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-tunnel-0.3.0.tar.gz",
-      "sha256": "2b55a4dc7efd7151ff0d03299987484a368319957aa4e5fce35e1fa4a6c81806",
+      "sha256": "8cd14c86c30b824b8ad74dfc7e280a6bacb393b81ae78bd062fe42fbac7ccd3c",
       "permissions": [
         "network:loopback",
         "network:private",

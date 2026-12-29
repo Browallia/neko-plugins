@@ -111,7 +111,11 @@ export default {
       );
     }
 
-    const upstreamUrl = new URL(url.pathname + url.search, origin);
+    // Construct from origin first and assign pathname/search so paths like
+    // `//outside.example/...` can never override the destination host.
+    const upstreamUrl = new URL(origin);
+    upstreamUrl.pathname = url.pathname;
+    upstreamUrl.search = url.search;
     const headers = new Headers(request.headers);
     headers.set("Host", upstreamUrl.host);
     headers.set("X-Forwarded-Host", url.host);
@@ -127,6 +131,9 @@ export default {
     }
 
     const upstreamResp = await fetch(upstreamUrl.toString(), init);
+    if (upstreamResp.status === 101) {
+      return upstreamResp;
+    }
     const respHeaders = new Headers(upstreamResp.headers);
     // Rewrite upstream Location redirects back onto the fixed gateway host
     const location = respHeaders.get("Location");

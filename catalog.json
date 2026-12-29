@@ -525,7 +525,7 @@
       "official": true,
       "version": "0.3.0",
       "min_pa_version": "1.5.0",
-      "sha256": "2b55a4dc7efd7151ff0d03299987484a368319957aa4e5fce35e1fa4a6c81806",
+      "sha256": "8cd14c86c30b824b8ad74dfc7e280a6bacb393b81ae78bd062fe42fbac7ccd3c",
       "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
       "permissions_summary": [
         "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
@@ -551,7 +551,7 @@
           "official": true,
           "version": "0.3.0",
           "min_pa_version": "1.5.0",
-          "sha256": "2b55a4dc7efd7151ff0d03299987484a368319957aa4e5fce35e1fa4a6c81806",
+          "sha256": "8cd14c86c30b824b8ad74dfc7e280a6bacb393b81ae78bd062fe42fbac7ccd3c",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
           "permissions_summary": [
             "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
@@ -578,7 +578,7 @@
           "official": true,
           "version": "0.3.0",
           "min_pa_version": "1.5.0",
-          "sha256": "2b55a4dc7efd7151ff0d03299987484a368319957aa4e5fce35e1fa4a6c81806",
+          "sha256": "8cd14c86c30b824b8ad74dfc7e280a6bacb393b81ae78bd062fe42fbac7ccd3c",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
           "permissions_summary": [
             "network:loopback — Allows HTTP and HTTPS requests to loopback services through the managed HTTP interface.",

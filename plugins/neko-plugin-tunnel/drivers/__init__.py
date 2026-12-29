@@ -206,8 +206,10 @@ class SupervisedDriver:
                 max_response_bytes=4096,
                 allow_private=is_private,
             ) as response:
-                if response.status_code == 200:
-                    return True, "ok"
+                # 200 confirms Neko directly; 3xx/401/403 confirm the tunnel reached
+                # an auth boundary (e.g. Cloudflare Access) rather than a 502/530 dead tunnel.
+                if response.status_code in {200, 301, 302, 303, 307, 308, 401, 403}:
+                    return True, f"HTTP {response.status_code}"
                 return False, f"HTTP {response.status_code}"
         except (PluginHttpError, PluginHttpLimitError, OSError, TimeoutError, ValueError) as exc:
             return False, exc.__class__.__name__

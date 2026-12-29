@@ -263,3 +263,94 @@ def test_tunnel_reset_retry_count_does_not_cancel_debounce_and_signs_gateway_wit
             await host.close()
 
     asyncio.run(check())
+
+
+def test_probe_public_health_treats_access_redirects_as_healthy_and_5xx_as_dead(tmp_path):
+    cf = _load_cloudflare_module()
+
+    class _FakeStreamResp:
+        def __init__(self, code: int):
+            self.status_code = code
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    class _FakeHttp:
+        def __init__(self, code: int):
+            self.code = code
+
+        def stream(self, *_a, **_kw):
+            return _FakeStreamResp(self.code)
+
+    async def check():
+        for healthy_code in (200, 302, 401, 403):
+            driver = cf.CloudflareDriver(SimpleNamespace(http=_FakeHttp(healthy_code)), "cloudflare_named")
+            ok, _ = await driver.probe_public_health("https://neko.example.com")
+            assert ok is True, healthy_code
+        for dead_code in (502, 503, 504, 530):
+            driver = cf.CloudflareDriver(SimpleNamespace(http=_FakeHttp(dead_code)), "cloudflare_named")
+            ok, _ = await driver.probe_public_health("https://neko.example.com")
+            assert ok is False, dead_code
+
+    asyncio.run(check())
+
+
+def test_cloudflare_tailed_file_fallback_when_host_spawn_lacks_capture_output(tmp_path):
+    cf = _load_cloudflare_module()
+    states = []
+
+    async def run():
+        stopped = asyncio.Event()
+
+        class _LegacyProc:
+            async def wait(self):
+                await stopped.wait()
+                return 0
+
+            async def stop(self):
+                stopped.set()
+
+        class _LegacyServices:
+            async def spawn(self, binary, args=(), *, secret_env=None, binary_path=None):
+                assert "--logfile" in args
+                log_file = Path(args[args.index("--logfile") + 1])
+
+                async def _write():
+                    await asyncio.sleep(0.02)
+                    log_file.write_text(
+                        "2026-01-01 Quick Tunnel https://tail-fallback.trycloudflare.com\n"
+                        "2026-01-01 Registered tunnel connection\n",
+                        encoding="utf-8",
+                    )
+
+                asyncio.create_task(_write())
+                return _LegacyProc()
+
+        ctx = SimpleNamespace(
+            services=_LegacyServices(),
+            data_dir=tmp_path,
+            spawn_allowed=frozenset({"cloudflared"}),
+            config={
+                "cloudflare_protocol": "auto",
+                "acknowledge_quick_ephemeral": True,
+                "e2e_probe_interval_sec": 0,
+            },
+            secrets={},
+        )
+        driver = cf.CloudflareDriver(ctx, "cloudflare_quick")
+        assert driver._supports_capture_output() is False
+        driver.on_state = lambda s: (
+            states.append(s),
+            stopped.set() if s.phase == "running" else None,
+        )
+        driver.on_log = lambda _l: None
+        await driver.run_tailed_file("http://127.0.0.1:8000", ctx.config, 0, tmp_path)
+
+    asyncio.run(run())
+    assert any(
+        s.phase == "running" and s.public_url == "https://tail-fallback.trycloudflare.com"
+        for s in states
+    )
