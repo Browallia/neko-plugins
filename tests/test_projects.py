@@ -82,7 +82,7 @@ def test_goal_only_atomic_creation_and_isolation(project, tmp_path):
             r[0]
             for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-    assert names == {"projects", "project_messages", "desktop_threads", "desktop_turns", "project_announcements", "project_follows"}
+    assert names == {"projects", "project_messages", "project_threads", "desktop_threads", "desktop_turns", "project_announcements", "project_follows", "project_owner_routes"}
 
 
 def test_database_refuses_symlink(tmp_path, monkeypatch):
@@ -252,7 +252,8 @@ def test_context_keeps_project_history_even_with_a_prior_session(project):
 
 
 @pytest.mark.parametrize("source", ["user", "neko", "decision", "task", "forge"])
-def test_model_input_ends_in_user_role_without_promoting_external_data(project, source):
+def test_model_input_ends_in_user_role_without_promoting_external_data(project, source, monkeypatch):
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
     pid = project.store.create(project.models.Create(goal="检查"), "user")["id"]
     row, _, history = project.store.claim(pid)
     prompt, messages = project.runtime.context(
@@ -731,7 +732,9 @@ def test_stop_is_scoped_to_active_message(root, monkeypatch):
             project = await plugin.invoke_tool("create_project", {"goal": "整理材料"})
             pid = project["id"]
             await asyncio.wait_for(ready.wait(), 4)
-            mid = module.api.room(pid)["active"]["message_id"]
+            active = module.api.room(pid)["active"]
+            mid = active["message_id"]
+            assert active["owner_route"]["mode"] == "global"
             for target, ident in [("other", mid), (pid, mid + 1)]:
                 with pytest.raises(HTTPException) as old:
                     await module.api.stop(target, ident)
@@ -742,9 +745,406 @@ def test_stop_is_scoped_to_active_message(root, monkeypatch):
                     await asyncio.sleep(.02)
             assert module.api.room(pid)["status"] == "idle"
             assert module.store.messages(pid)[-1]["status"] == "stopped"
+            assert module.api.messages(pid)["items"][-1]["owner_route"] == active["owner_route"]
         finally:
             manager.set_host(previous)
             await host.close()
 
     monkeypatch.setattr(runners, "run_subtask", model)
     asyncio.run(run())
+
+
+OWNER_PAIR = {"provider": "codex", "model": "provider/codex-copilot/family/Model-A"}
+
+
+@pytest.fixture
+def owner(project, monkeypatch):
+    from types import SimpleNamespace
+
+    port = SimpleNamespace(
+        routes={"codex": ["default", OWNER_PAIR["model"]], "claude": ["x"], "agy": ["x"],
+                "dsh": ["x"], "unknown-plugin": ["x"]},
+        default={"provider": "codex", "model": "default"},
+        calls=[], tasks=[], events=[],
+    )
+
+    def resolve(mode, **kwargs):
+        assert mode == "review"
+        port.calls.append(kwargs)
+        return dict(kwargs or port.default, effort="high")
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        port.tasks.append(task)
+        return SimpleNamespace(error=None, text="完成")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "available_routes", lambda self: port.routes)
+    monkeypatch.setattr(RuntimeExecutionPort, "resolve_route", lambda self, *a, **kw: resolve(*a, **kw))
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
+    monkeypatch.setattr(RuntimeExecutionPort, "caller_owner", lambda self: None)
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+    monkeypatch.setattr(project.host.ctx, "publish_event", lambda *a, **kw: port.events.append(a))
+    monkeypatch.setattr(project.runtime, "changed", lambda pid: None)
+    port.pid = project.store.create(project.models.Create(goal="项目模型"), "user")["id"]
+    return port
+
+
+def test_owner_api_and_migration(project, owner):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(project.api.router)
+    client = TestClient(app)
+    pid = owner.pid
+    path = f"/projects/{pid}/owner-route"
+    store = project.store
+    _, old, _ = store.claim(pid)
+    store.finish(old, "done", "旧回复")
+    with store.database(True) as db:
+        db.execute("DROP TABLE project_owner_routes")
+        db.execute("ALTER TABLE project_threads DROP COLUMN materials_hash")
+        db.execute("ALTER TABLE project_messages DROP COLUMN owner_route")
+    project.host.initialize(project.host.ctx)
+    assert "owner_route" not in client.get(f"/projects/{pid}/messages").json()["items"][-1]
+    first = client.get(path).json()
+    assert first["revision"] == 0 and first["mode"] == "global"
+    assert first["resolved"] == owner.default and owner.calls == [{}]
+    assert client.get("/projects/owner-models").json()["items"] == first["items"]
+    assert {r["provider"] for r in first["items"]} == {"codex", "unknown-plugin"}
+    other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
+    before = store.read(pid)
+    for invalid in [{}, {"route": dict(OWNER_PAIR, effort="unsupported")},
+                    {"route": dict(OWNER_PAIR, provider="claude", model="x")},
+                    {"route": dict(OWNER_PAIR, model="Model-A")}]:
+        assert client.patch(path, json=dict(expected_revision=0, **invalid)).status_code == 422
+    body = dict(expected_revision=0, route=OWNER_PAIR)
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(lambda _: client.patch(path, json=body), range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    assert store.read(pid) == before and not owner.events
+    project.host.initialize(project.host.ctx)
+    assert project.api.owner_route(pid)["override"] == OWNER_PAIR
+    assert project.api.owner_route(other)["override"] is None
+    assert owner.routes["claude"] == ["x"] and owner.default["model"] == "default"
+    owner.default = dict(provider="codex", model="missing")
+    reset = client.patch(path, json=dict(expected_revision=1, route=None)).json()
+    assert reset["revision"] == 2 and reset["override"] is None
+    assert reset["resolved"] == owner.default and reset["availability"] == "unavailable"
+    assert not owner.events
+
+
+def test_owner_switch_during_turn(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    pid = owner.pid
+    api, store = project.api, project.store
+    change = project.models.OwnerRouteChange
+    api.set_owner_route(pid, change(expected_revision=0, route=OWNER_PAIR))
+    store.enqueue(pid, rid(), "user", "下一条")
+
+    async def execute(task, messages, progress, cancel, **kwargs):
+        owner.tasks.append(task)
+        active = api.room(pid)["active"]["owner_route"]
+        if len(owner.tasks) == 1:
+            assert active == dict(OWNER_PAIR, mode="project", route_revision=1)
+            api.set_owner_route(pid, change(expected_revision=1, route=None))
+            owner.default = dict(provider="ollama", model="fresh")
+            assert api.room(pid)["active"]["owner_route"] == active
+            assert not cancel.is_set()
+        else:
+            assert active == dict(owner.default, mode="global", route_revision=2)
+        return SimpleNamespace(error=None, text="已回复")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(execute))
+
+    async def run():
+        worker = project.runtime.Worker(pid)
+        project.runtime._workers[pid] = worker
+        await worker.task
+
+    asyncio.run(run())
+    assert [(t["target_provider"], t["target_model"], t["target_effort"]) for t in owner.tasks] == [
+        ("codex", OWNER_PAIR["model"], "high"), ("ollama", "fresh", "high"),
+    ]
+    replies = [r for r in api.messages(pid)["items"] if r["role"] == "assistant"]
+    assert [r["status"] for r in replies] == ["done", "done"]
+    assert [r["owner_route"] for r in replies] == [
+        dict(OWNER_PAIR, mode="project", route_revision=1),
+        dict(owner.default, mode="global", route_revision=2),
+    ]
+    assert api.room(pid)["active"] is None
+
+
+@pytest.mark.parametrize("failure", ["offline", "directory", "redirect"])
+def test_missing_owner_never_falls_back(project, owner, monkeypatch, failure):
+    pid = owner.pid
+    change = project.models.OwnerRouteChange
+    project.api.set_owner_route(pid, change(expected_revision=0, route=OWNER_PAIR))
+    if failure == "offline":
+        owner.routes["codex"] = ["default"]
+    elif failure == "directory":
+        def unavailable(self):
+            raise OSError(SECRET)
+        monkeypatch.setattr(RuntimeExecutionPort, "available_routes", unavailable)
+    else:
+        monkeypatch.setattr(RuntimeExecutionPort, "resolve_route",
+                            lambda *a, **kw: dict(owner.default, effort=""))
+    status = project.api.owner_route(pid)
+    assert status["availability"] == ("unknown" if failure == "directory" else "unavailable")
+    assert status["override"] == OWNER_PAIR and SECRET not in str(status)
+    with pytest.raises(HTTPException) as exc:
+        project.api.set_owner_route(pid, change(expected_revision=1, route=OWNER_PAIR))
+    assert exc.value.status_code == (503 if failure == "directory" else 422)
+
+    async def run():
+        await project.runtime.Worker(pid).task
+
+    asyncio.run(run())
+    reply = project.api.messages(pid)["items"][-1]
+    assert reply["status"] == "failed" and reply["text"] == status["error"]
+    assert not owner.tasks and "owner_route" not in reply
+    assert project.store.read_preference(pid) == dict(revision=1, override=OWNER_PAIR)
+    assert project.api.set_owner_route(pid, change(expected_revision=1, route=None))["mode"] == "global"
+
+
+def test_owner_thread_survives_restart_and_prioritizes_user(project, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    first, second = [store.create(project.models.Create(goal=goal), "user")["id"]
+                     for goal in ("整理", "核对")]
+    model = "first"
+    tasks = []
+
+    async def run_turn(self, task, *args, on_session, **kwargs):
+        tasks.append(task)
+        await on_session(task.get("native_session_id") or rid())
+        return SimpleNamespace(error=None, text="上一轮私有回答")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", run_turn)
+    monkeypatch.setattr(RuntimeExecutionPort, "resolve_route",
+                        lambda self, mode: dict(provider="codex", model=model, effort="medium"))
+
+    async def step(pid):
+        row, msg, history = store.claim(pid)
+        worker = object.__new__(runtime.Worker)
+        worker.pid, worker.cancel, worker.active = pid, asyncio.Event(), {}
+        status, text = await worker.execute(row, msg, history)
+        assert store.finish(msg, status, text)
+        return msg["_owner_thread"][1]
+
+    sid = asyncio.run(step(first))
+    project.host.initialize(project.host.ctx)
+    assert asyncio.run(step(second)) != sid
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
+    store.enqueue(first, rid(), "task", "任务回执")
+    store.enqueue(first, rid(), "user", "先回答我的问题")
+    assert asyncio.run(step(first)) == sid
+    assert tasks[-1]["input_text"] == "先回答我的问题"
+    assert tasks[-1]["require_session"] and tasks[-1]["native_session_id"] == sid
+    assert "上一轮私有回答" not in tasks[-1]["prompt"]
+    assert asyncio.run(step(first)) == sid
+    model = "second"
+    store.enqueue(first, rid(), "user", "换模型")
+    assert asyncio.run(step(first)) != sid
+    assert "上一轮私有回答" in tasks[-1]["prompt"]
+    assert sid not in json.dumps(store.read(first))
+
+
+def test_failed_owner_resume_does_not_replay_input(project, owner, monkeypatch):
+    store, runtime = project.store, project.runtime
+    sid = rid()
+    calls = []
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        from types import SimpleNamespace
+
+        calls.append(task)
+        if len(calls) == 2:
+            return SimpleNamespace(error="无法安全续接已绑定的原生会话", text=None)
+        await kwargs["on_session"](sid if len(calls) == 1 else rid())
+        return SimpleNamespace(error=None, text="已处理")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        pid = owner.pid
+        await runtime.Worker(pid).task
+        store.enqueue(pid, rid(), "user", "不应重放")
+        await runtime.Worker(pid).task
+        assert len(calls) == 2 and calls[1]["native_session_id"] == sid
+        assert store.messages(pid)[-1]["status"] == "failed"
+        store.enqueue(pid, rid(), "user", "新的指示")
+        await runtime.Worker(pid).task
+        assert len(calls) == 3 and "native_session_id" not in calls[2]
+        assert "不应重放" not in calls[2]["prompt"]
+
+    asyncio.run(run())
+
+
+def test_receipt_keeps_latest_correction_and_live_delivery_state(project, monkeypatch):
+    store, models = project.store, project.models
+    pid = store.create(models.Create(goal="完成上线验收"), "user")["id"]
+    tasks = [dict(id=57, title="CI", attempt=1, status="done", delivery_status="done")]
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: tasks)
+    store.update(pid, models.Update(expected_revision=1, criteria=[
+        models.Criterion(text="CI 通过", verified=True, evidence="任务 #57"),
+    ]))
+    _, msg, _ = store.claim(pid)
+    store.finish(msg, "done", "收到")
+    store.enqueue(pid, rid(), "user", "先停止修复，只核对线上结果")
+    _, msg, _ = store.claim(pid)
+    store.finish(msg, "done", "已暂停修复")
+    for _ in range(9):
+        store.enqueue(pid, rid(), "forge", "评论")
+        _, msg, _ = store.claim(pid)
+        store.finish(msg, "done", "已记录")
+    tasks[0].update(attempt=2, delivery_status="partial")
+    tasks.append(dict(id=61, title="核对", status="running", progress="不重复的长日志"))
+    store.enqueue(pid, rid(), "task", "旧回执 #57 第一次完成")
+    row, msg, history = store.claim(pid)
+    for resumed in (False, True):
+        prompt, _ = project.runtime.context(row, msg, history, resumed=resumed)
+        assert "完成上线验收" in prompt and "先停止修复" in prompt
+        assert "CI 通过" in prompt and '"verified": false' in prompt
+        assert '"attempt": 2' in prompt and "partial" in prompt
+        assert "running" in prompt and "不重复的长日志" not in prompt
+        assert "旧回执" in prompt and "schedule_continuation" not in prompt
+        assert "task_kind=code" not in prompt and "inspect_project" in prompt
+    assert store.read(pid)["criteria"][0]["verified"]  # No write to saved evidence.
+
+    def unavailable(pid):
+        raise HTTPException(503)
+
+    monkeypatch.setattr(store, "tasks", unavailable)
+    prompt, _ = project.runtime.context(row, msg, history)
+    assert "任务状态暂不可用" in prompt and '"verified": false' in prompt
+
+
+def test_owner_materials_refresh_after_edit_and_restart(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime, models = project.store, project.runtime, project.models
+    pid, sid = owner.pid, rid()
+    prompts = []
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        prompts.append(task["prompt"])
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="已处理")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+    store.update(pid, models.Update(expected_revision=1, document="原始约定" * 900))
+    async def run():
+        await runtime.Worker(pid).task
+        project.host.initialize(project.host.ctx)
+        store.enqueue(pid, rid(), "user", "现在呢")
+        await runtime.Worker(pid).task
+        assert "原始约定" not in prompts[0] and "3600 字" in prompts[0]
+        assert "文档提示" not in prompts[1]
+        store.update(pid, models.Update(expected_revision=2, document="新约定" * 900 + "末尾限制"))
+        store.enqueue(pid, rid(), "forge", "外部变化")
+        await runtime.Worker(pid).task
+        assert "2704 字" in prompts[-1] and "新约定" not in prompts[-1]
+        store.update(pid, models.Update(expected_revision=3, tracks=[dict(title="发布", note="重复长文" * 1500)]))
+        store.enqueue(pid, rid(), "user", "继续核对")
+        await runtime.Worker(pid).task
+        assert "发布" in prompts[-1] and "重复长文" not in prompts[-1] and "文档提示" not in prompts[-1]
+        store.update(pid, models.Update(expected_revision=4, document="短约定"))
+        store.enqueue(pid, rid(), "user", "看变化")
+        await runtime.Worker(pid).task
+        assert "短约定" in prompts[-1] and "发布" not in prompts[-1]
+        assert max(map(len, prompts)) < 1800
+        for section in ("document", "tracks", "criteria"):
+            text = ""
+            offset = 0
+            while offset is not None:
+                page = await project.api.command("inspect_project", dict(project_id=pid, section=section, offset=offset))
+                assert page["revision"] == 5 and len(page["content"]) <= 4000
+                text += page["content"]
+                offset = page["next_offset"]
+            value = store.read(pid)[section]
+            assert text == (value if section == "document" else store.encode(value))
+        assert project.api.room(pid, section="tracks", offset=4000)["content"] == store.encode(store.read(pid)["tracks"])[4000:8000]
+        with pytest.raises(HTTPException):
+            await project.api.command("inspect_project", dict(project_id=pid, section="workdirs"))
+    asyncio.run(run())
+
+
+def test_seen_receipt_ack_keeps_thread_and_no_second_answer(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    pid, sid = owner.pid, rid()
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        if task["skip_seen_receipt"]:
+            return SimpleNamespace(text=None, meta={"receipt_seen": True})
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="已经汇总")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        await runtime.Worker(pid).task
+        key = rid()
+        store.enqueue(pid, key, "task", "相同结果")
+        await runtime.Worker(pid).task
+        assert store.enqueue(pid, key, "task", "相同结果")["message"]["status"] == "done"
+        assert sum(m["role"] == "assistant" for m in store.messages(pid)) == 1
+        assert store.read(pid)["status"] == "idle"
+        with store.database() as db:
+            assert db.execute("SELECT thread_id FROM project_threads WHERE project_id=?", (pid,)).fetchone()[0] == sid
+
+    asyncio.run(run())
+
+
+def test_owner_catalog_isolates_bad_entries_and_accepts_custom_provider(project, owner):
+    owner.routes.update({"broken": None, "bad": "model", "": ["x"],
+                         "custom": ["chat", None, "  ", {}, "chat", "x" * 1025]})
+    owner.routes["codex"].append(None)
+    pair = {"provider": "custom", "model": "chat"}
+    status = project.api.owner_route(owner.pid)
+    assert [(item["provider"], item["model"]) for item in status["items"]] == [
+        ("codex", "default"), ("codex", OWNER_PAIR["model"]), ("unknown-plugin", "x"), ("custom", "chat")
+    ]
+    change = project.models.OwnerRouteChange(expected_revision=0, route=pair)
+    assert project.api.set_owner_route(owner.pid, change)["override"] == pair
+    assert project.api.owner_routes.resolve_turn(project.store.read_preference(owner.pid)) == dict(pair, effort="high")
+
+
+@pytest.mark.parametrize("failure,code", [
+    (ValueError(SECRET), 422), (KeyError(SECRET), 422), (HTTPException(404, SECRET), 422),
+    (TimeoutError(SECRET), 503), (ConnectionError(SECRET), 503), (HTTPException(503, SECRET), 503),
+    (RuntimeError(SECRET), 500),
+])
+def test_owner_resolution_error_keeps_preference(project, owner, monkeypatch, failure, code):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(RuntimeExecutionPort, "resolve_route", fail)
+    change = project.models.OwnerRouteChange(expected_revision=0, route=OWNER_PAIR)
+    with pytest.raises(HTTPException) as exc:
+        project.api.set_owner_route(owner.pid, change)
+    assert exc.value.status_code == code and SECRET not in exc.value.detail
+    assert project.store.read_preference(owner.pid) == dict(override=None, revision=0)
+
+
+def test_owner_effort_roundtrip(project, owner):
+    change = project.models.OwnerRouteChange
+    route = dict(OWNER_PAIR, effort="high")
+    project.api.set_owner_route(owner.pid, change(expected_revision=0, route=route))
+    project.host.initialize(project.host.ctx)
+    assert project.api.owner_route(owner.pid)["override"] == route
+    assert project.api.owner_route(owner.pid)["effective_effort"] == "high"
+    assert project.api.set_owner_route(owner.pid, change(expected_revision=1, route=OWNER_PAIR))["override"] == OWNER_PAIR
+
+
+def test_missing_effort_catalog_keeps_models(project, owner, monkeypatch):
+    def unavailable(*args):
+        raise OSError("offline")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "supported_efforts", unavailable)
+    items = project.api.owner_route(owner.pid)["items"]
+    assert any(item["provider"] == "unknown-plugin" for item in items)
+    assert all(item["efforts"] == [] for item in items)

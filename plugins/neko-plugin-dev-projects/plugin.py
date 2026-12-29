@@ -154,7 +154,7 @@ class Companion(PluginBase):
                 result = dict(store.summary(result), _ui_view=cards.progress(result))
             elif name == "update_project":
                 result = store.summary(result)
-            elif name == "inspect_project" and "workdir" not in args and "codex_session_id" not in args:
+            elif name == "inspect_project" and not {"workdir", "codex_session_id", "section"}.intersection(args):
                 result["_ui_view"] = cards.progress(result)
             elif name == "send_project_message":
                 project = await asyncio.to_thread(api.detail, args["project_id"])

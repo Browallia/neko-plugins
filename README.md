@@ -26,14 +26,14 @@
 | 插件 | 版本 | 最低 Neko 版本 | 主要用途 |
 | --- | --- | --- | --- |
 | [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
-| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.0.8` | `1.8.1` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
+| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.1.0` | `1.8.1` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
 | [**Git 协作**](plugins/neko-plugin-forge-collab/README.md) | `0.3.5` | `1.7.0` | 跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.4` | `1.5.0` | 同步 iPhone / Apple Watch 的健康记录并生成简报；WebDAV 仅限坚果云，也可使用 Webhook |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.2` | `1.5.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
 | [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.3` | `1.5.0` | 接入兼容 API、本地模型网关或独立 Codex 账号；辅助模型路由须单独开启 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.2` | `1.5.0` | 支持 Tailscale 私网和 Cloudflare 公网连接，默认不自启，公网启动须手动确认 |
 
-本仓使用 **Neko v1.8.1** 验证全部插件；「研发项目」2.0.8 至少需要 v1.8.1。其他插件的最低宿主版本如表所示。升级时请核对宿主展示的权限差异与新包指纹。
+本仓使用 **Neko v1.8.1** 验证全部插件；「研发项目」2.1.0 至少需要 v1.8.1。其他插件的最低宿主版本如表所示。升级时请核对宿主展示的权限差异与新包指纹。
 
 ---
 

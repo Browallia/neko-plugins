@@ -16,7 +16,7 @@ export type Watch = {
   check_failed?: boolean;
 };
 export type Project = {
-  active?: { message_id: number; started_at: string; title: string; preview?: string } | null;
+  active?: { owner_route?: TurnRoute; message_id: number; started_at: string; title: string; preview?: string } | null;
   queued?: number;
   watch_status?: string | null;
   monitoring?: { automatic?: boolean; interval?: number; items: Watch[]; total: number };
@@ -37,7 +37,20 @@ export type Project = {
   codex_sessions?: string[];
   stale?: boolean;
 };
+export type OwnerModel = { provider: string; model: string; effort?: string };
+export type TurnRoute = OwnerModel & { mode: "global" | "project"; route_revision: number };
+export type OwnerRoute = {
+  revision: number;
+  override: OwnerModel | null;
+  global_default: OwnerModel | null;
+  global_availability: "available" | "unavailable" | "unknown";
+  items: (OwnerModel & { efforts?: string[] })[];
+  effective_effort?: string | null;
+  error?: string;
+};
+
 export type ProjectMessage = {
+  owner_route?: TurnRoute;
   initial?: boolean;
   changes?: { ref: string; kind?: string; text: string }[];
   id: number | string;
@@ -102,6 +115,10 @@ export function createProjectsClient(api: ProjectApi) {
     history: (id: string, session: string, signal: AbortSignal, before?: number) =>
       request<{ messages: { role: string; text: string; truncated: boolean }[]; next_before?: number }>(
         pathFor(id) + "?codex_session_id=" + encodeURIComponent(session) + (before ? "&before=" + before : ""), { signal }),
+    ownerRoute: (id: string, signal: AbortSignal) =>
+      request<OwnerRoute>(pathFor(id) + "/owner-route", { signal }),
+    setOwnerRoute: (id: string, expected_revision: number, route: OwnerModel | null) =>
+      write<OwnerRoute>(pathFor(id) + "/owner-route", { expected_revision, route }, "PATCH"),
     detail: (id: string, signal: AbortSignal) => request<Project>(pathFor(id), { signal }),
     update(id: string, expected_revision: number, change: ProjectChange) {
       if (!Number.isSafeInteger(expected_revision) || expected_revision < 1) throw Error("无法读取项目版本，请刷新。");

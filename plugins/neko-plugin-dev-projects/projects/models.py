@@ -99,3 +99,14 @@ class ExternalUrls(Body):
 class WatchExternal(ExternalUrls):
     mode: Literal["once", "continuous"] | None = None
     when: Literal["activity", "merged"] | None = None
+
+
+class OwnerModel(Body):
+    effort: str | None = Field(default=None, min_length=1, max_length=32)
+    provider: str = Field(min_length=1, max_length=80)
+    model: str = Field(min_length=1, max_length=1024)
+
+
+class OwnerRouteChange(Body):
+    expected_revision: int = Field(ge=0)
+    route: OwnerModel | None

@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目",
   "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
-  "version": "2.0.8",
+  "version": "2.1.0",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -269,6 +269,16 @@
         "properties": {
           "project_id": {
             "type": "string"
+          },
+          "section": {
+            "type": "string",
+            "enum": ["document", "tracks", "criteria"],
+            "description": "只查文档、工作线或验收依据。长内容按 next_offset 继续，版本变化时从头读取。"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "只用于 section，传上页的 next_offset。"
           },
           "workdir": {
             "type": "string",

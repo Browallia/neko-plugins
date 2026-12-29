@@ -74,7 +74,9 @@ function project(overrides: Partial<Project> = {}): Project {
 }
 
 type Bridge = Partial<Pick<HostBridge, "chat" | "storage" | "renderSubtasks">>;
-async function mount(t: TestContext, fetch: ProjectApi, hash = "#projects/alpha", bridge?: Bridge) {
+async function mount(t: TestContext, fetch: ProjectApi, hash = "#projects/alpha", bridge?: Bridge,
+  ownerApi: ProjectApi = async () => Response.json({ revision: 0, override: null, items: [],
+    global_default: { provider: "codex", model: "default" }, global_availability: "available" })) {
   window.history.replaceState(null, "", "/" + hash);
   const host = window.document.createElement("div");
   window.document.body.append(host);
@@ -84,7 +86,8 @@ async function mount(t: TestContext, fetch: ProjectApi, hash = "#projects/alpha"
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
-  const api = createScopedPluginApi(PROJECT_PLUGIN_ID, fetch);
+  const api = createScopedPluginApi(PROJECT_PLUGIN_ID, (path, init) =>
+    path.endsWith("/owner-route") ? ownerApi(path, init) : fetch(path, init));
   t.after(() => {
     act(() => root.unmount());
     host.remove();
@@ -611,4 +614,43 @@ test("overview uses existing sources and tasks, exposes exceptions and never inf
   item.blocker = "确认发布范围";
   await ui.publish();
   assert.equal(overview.querySelector(".pr-badge")?.textContent, "待你决定");
+});
+
+test("owner model changes affect the next turn, preserve full IDs and refresh on conflict", async t => {
+  const global = { provider: "codex", model: "default" };
+  const choice = { provider: "codex", model: "provider/channel/family/model" };
+  const current = { ...global, mode: "global" as const, route_revision: 0 };
+  const active = { message_id: 3, started_at: now, title: "", owner_route: current };
+  const assistant = { id: 1, role: "assistant", text: "回复", created_at: now, status: "done" };
+  let revision = 0;
+  let override: typeof choice | null = null;
+  const writes: unknown[] = [];
+  const ui = await mount(t, async path => Response.json(path === detail ? project({ status: "running", active })
+    : { items: [assistant, { ...assistant, id: 2, owner_route: current }] }), "#projects/alpha", undefined,
+    async (path, init) => {
+      assert.equal(path, detail + "/owner-route");
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        revision++;
+        if (revision === 2) return Response.json({}, { status: 409 });
+        override = body.route;
+      }
+      return Response.json({ revision, override, global_default: global, global_availability: "available",
+        items: [{ ...choice, label: "custom", efforts: ["medium", "high"] }] });
+    });
+  const choose = async (value: string) => {
+    await act(async () => ui.host.querySelector("button[aria-label=项目负责人模型]")!.click());
+    await act(async () => ui.host.querySelectorAll(".pr-model-list button")[value === "global" ? 0 : 1].click());
+  };
+  assert.equal(ui.host.querySelectorAll(".pr-route-tag").length, 1);
+  await choose("0");
+  assert.match(ui.host.textContent, /本轮请求目标 · 跟随全局 · codex · default/);
+  assert.match(ui.host.textContent, /本轮不变，下一轮生效/);
+  await act(async () => ui.host.querySelector("button[aria-label=项目负责人模型]")!.click());
+  await act(async () => ui.host.querySelectorAll(".pr-levels button")[1].click());
+  assert.match(ui.host.textContent, /其他窗口已修改/);
+  await choose("global");
+  assert.deepEqual(writes, [{ expected_revision: 0, route: choice },
+    { expected_revision: 1, route: { ...choice, effort: "medium" } }, { expected_revision: 2, route: null }]);
 });

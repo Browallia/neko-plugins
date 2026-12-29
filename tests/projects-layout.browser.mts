@@ -67,6 +67,13 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     }
     if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project] } });
     if (url.pathname === prefix + "api/projects/alpha") return route.fulfill({ json: project });
+    if (url.pathname === prefix + "api/projects/alpha/owner-route") return route.fulfill({ json: {
+      revision: 0, override: null, effective_effort: "high",
+      items: ["gpt-6.3-astra", "gemini-4-neon", "provider/channel/" + "long-model".repeat(10)].map(model =>
+        ({ provider: "codex", model, efforts: ["low", "medium", "high", "xhigh"] })),
+      global_availability: "available",
+      global_default: { provider: "codex", model: "provider/channel/" + "long-model".repeat(10) },
+    } });
     if (url.pathname === prefix + "api/projects/alpha/messages") return route.fulfill({ json: { items: [
       { id: 2, role: "system", text: "internal", created_at: project.updated_at, status: "done",
         changes: [{ ref: "gitlab:gitlab.example.com:mix/backend:mr:485", kind: "mr_attention", text: "请检查失败的测试" }] },
@@ -92,7 +99,7 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await overview.getByText("最近动态").click();
   await page.getByText("请检查失败的测试").waitFor();
   const overflow = () => page.evaluate(() => [...document.querySelectorAll(
-    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-log, .pr-compose, .pr-inbox, dialog",
+    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-owner, .pr-log, .pr-compose, .pr-inbox, dialog",
   )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
   const background = () => page.locator(".pr-root").evaluate(node => getComputedStyle(node).backgroundColor);
   await page.getByRole("button", { name: "引用助手回复" }).click();
@@ -106,6 +113,13 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.locator(".pr-document .md-h").waitFor();
   await page.getByRole("button", { name: "取消编辑" }).click();
   const light = await background();
+  await page.getByLabel("项目负责人模型").click();
+  await page.getByLabel("推理强度").getByText("Medium").waitFor();
+  assert.deepEqual(await overflow(), []);
+  if (process.env.NEKO_PREVIEW_DIR) await page.locator(".pr-chat").screenshot({
+    path: process.env.NEKO_PREVIEW_DIR + "/picker-desktop.png",
+  });
+  await page.keyboard.press("Escape");
   assert.deepEqual(await overflow(), []);
   assert.ok(await page.locator(".pr-work").isVisible());
   assert.ok(await page.locator(".pr-chat").isVisible());
@@ -128,6 +142,13 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "项目会话" }).click();
   await page.getByLabel("项目消息").fill("明天下午");
+  await page.getByLabel("项目负责人模型").click();
+  await page.getByLabel("推理强度").getByText("Medium").waitFor();
+  assert.deepEqual(await overflow(), []);
+  if (process.env.NEKO_PREVIEW_DIR) await page.locator(".pr-chat").screenshot({
+    path: process.env.NEKO_PREVIEW_DIR + "/picker-phone.png",
+  });
+  await page.keyboard.press("Escape");
   assert.deepEqual(await overflow(), []);
   await page.getByRole("button", { name: "项目进展" }).click();
   assert.ok(await page.locator(".pr-chat").isHidden());

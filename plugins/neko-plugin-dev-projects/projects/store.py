@@ -228,7 +228,7 @@ def message_page(pid, before=None, after=0):
     with database() as db:
         project = load(db, pid)
         rows = db.execute(
-            """SELECT id,role,text,status,created_at,forge,
+            """SELECT id,role,text,status,created_at,forge,owner_route,
                    request_id=? AND role!='assistant' AS initial
                    FROM project_messages
                WHERE project_id=? AND id>? AND id<? ORDER BY id DESC LIMIT 41""",
@@ -237,6 +237,8 @@ def message_page(pid, before=None, after=0):
     items = []
     for row in reversed(rows[:40]):
         item = dict(row)
+        if route := item.pop("owner_route"):
+            item["owner_route"] = json.loads(route)
         if item.pop("initial"):
             item["initial"] = True
         receipt = item.pop("forge")
@@ -549,6 +551,47 @@ def update(pid, body, *, owner=False, decision=None):
         return snapshot(load(db, pid)), receipts
 
 
+def owner_preference(db, pid):
+    row = db.execute(
+        "SELECT provider,model,effort,revision FROM project_owner_routes WHERE project_id=?", (pid,)
+    ).fetchone()
+    override = dict(provider=row["provider"], model=row["model"]) if row and row["provider"] else None
+    if override and row["effort"]:
+        override["effort"] = row["effort"]
+    return dict(revision=row["revision"] if row else 0, override=override)
+
+
+def read_preference(pid):
+    with database() as db:
+        load(db, pid)
+        return owner_preference(db, pid)
+
+
+def save_preference(pid, change):
+    with database(True) as db:
+        load(db, pid)
+        if owner_preference(db, pid)["revision"] != change.expected_revision:
+            raise HTTPException(409, "模型设置已在其他窗口修改，请刷新后重试")
+        route = change.route
+        db.execute(
+            """INSERT INTO project_owner_routes(project_id,provider,model,effort,revision,updated_at)
+               VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
+               effort=excluded.effort, provider=excluded.provider, model=excluded.model,
+               revision=excluded.revision, updated_at=excluded.updated_at""",
+            (pid, route.provider if route else None, route.model if route else None,
+             route.effort if route else None, change.expected_revision + 1, now()),
+        )
+        return owner_preference(db, pid)
+
+
+def owner_thread(pid, route):
+    with database() as db:
+        row = db.execute(
+            "SELECT thread_id,materials_hash FROM project_threads WHERE project_id=? AND route=?", (pid, route)
+        ).fetchone()
+        return tuple(row) if row else (None, None)
+
+
 def claim(pid):
     with database(True) as db:
         row = load(db, pid)
@@ -563,7 +606,8 @@ def claim(pid):
         msg = db.execute(
             """UPDATE project_messages SET status='running' WHERE id=(
                SELECT id FROM project_messages WHERE project_id=? AND status='queued'
-               ORDER BY id LIMIT 1) RETURNING *""",
+               ORDER BY CASE WHEN source IN ('user','decision','neko') THEN 0 ELSE 1 END,
+                        id LIMIT 1) RETURNING *""",
             (pid,),
         ).fetchone()
         if not msg:
@@ -574,7 +618,17 @@ def claim(pid):
                ORDER BY id DESC LIMIT 16""",
             (pid, row["create_id"]),
         ).fetchall()
-        return dict(row), dict(msg), [dict(r) for r in reversed(history)]
+        msg = dict(msg, preference=owner_preference(db, pid))
+        # A burst of callbacks can push the last correction out of recent history.
+        if msg["source"] in {"task", "forge"}:
+            latest = db.execute(
+                """SELECT text FROM project_messages WHERE project_id=? AND status='done'
+                   AND source IN ('user','decision','neko') AND request_id!=?
+                   ORDER BY id DESC LIMIT 1""", (pid, row["create_id"]),
+            ).fetchone()
+            if latest:
+                msg["latest_input"] = latest["text"]
+        return dict(row), msg, [dict(r) for r in reversed(history)]
 
 
 def finish(msg, status, text):
@@ -586,11 +640,24 @@ def finish(msg, status, text):
             (status, msg["id"]),
         ).rowcount:
             return False  # Archived during execution.
-        db.execute(
-            """INSERT INTO project_messages(project_id,request_id,source,role,text,status,created_at)
-               VALUES(?,?,'owner','assistant',?,?,?)""",
-            (pid, msg["request_id"], redact_secrets(text), status, now()),
-        )
+        # Acknowledging a receipt alone must not replace the last real thread.
+        if text is not None:
+            db.execute(
+                """INSERT INTO project_messages(project_id,request_id,source,role,text,status,created_at,owner_route)
+                   VALUES(?,?,'owner','assistant',?,?,?,?)""",
+                (pid, msg["request_id"], redact_secrets(text), status, now(),
+                 encode(msg["owner_route"]) if msg.get("owner_route") else None),
+            )
+            # Commit a binding with the reply, never from a cancelled or archived worker.
+            if status == "done" and msg.get("_owner_thread"):
+                db.execute(
+                    """INSERT INTO project_threads(project_id,route,thread_id,materials_hash) VALUES(?,?,?,?)
+                       ON CONFLICT(project_id) DO UPDATE SET route=excluded.route,
+                           thread_id=excluded.thread_id,materials_hash=excluded.materials_hash""",
+                    (pid, *msg["_owner_thread"]),
+                )
+            elif status == "done" or msg.get("_resume_failed"):
+                db.execute("DELETE FROM project_threads WHERE project_id=?", (pid,))
         state = row["status"]
         if state == "running" and not active(db, pid):
             waiting = json.loads(row["content"])["blocker"]

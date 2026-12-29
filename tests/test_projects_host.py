@@ -4,6 +4,7 @@ import asyncio
 from uuid import uuid4
 
 import httpx
+import pytest
 from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
 from fastapi import FastAPI
 
@@ -28,6 +29,7 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
     monkeypatch.setenv("HOME", str(root))
     monkeypatch.setenv("CODEX_HOME", str(root / "codex"))
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "tiny")
+    monkeypatch.setenv("OLLAMA_STRONG_MODEL", "owner-only")
     monkeypatch.setattr(config, "CODEX_BIN", "")
 
     async def run():
@@ -166,6 +168,15 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
                 # outbox pump may post its receipt; no fabricated model result.
                 from backend.runtime import owned_tasks
 
+                desktop = (await client.get(BASE + "/desktop-models")).json()
+                assert any(m["id"] == "neko/ollama/tiny" for m in desktop["models"])
+                previous_default = plugin.ctx.runtime.resolve_route("review")
+                pair = {"provider": "ollama", "model": "owner-only"}
+                selected = await client.patch(path + "/owner-route", json=dict(expected_revision=0, route=pair))
+                assert selected.status_code == 200 and selected.json()["resolved"] == pair
+                assert (await client.get(BASE + "/desktop-models")).json() == desktop
+                assert plugin.ctx.runtime.resolve_route("review") == previous_default
+
                 owner = f"{DEV_PROJECTS}/{pid}"
                 task = owned_tasks.dispatch(
                     owner,
@@ -173,10 +184,14 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
                     {
                         "prompt": "检查文档",
                         "target_provider": "ollama",
+                        "target_model": "tiny",
                         "task_mode": "review",
                     },
                 )
                 tid = task["id"]
+                with storage.database() as db:
+                    row = db.execute("SELECT target_model FROM subtasks WHERE id=?", (tid,)).fetchone()
+                    assert row[0] == "tiny"
                 assert task["message_id"] is None
                 owned_tasks.invoke(
                     owner, str(uuid4()), "cancel_subtask", {"subtask_id": tid}
@@ -254,7 +269,8 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
     asyncio.run(run())
 
 
-def test_project_input_dispatch_and_receipt_without_linked_directory(root, monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_project_input_dispatch_and_receipt_without_linked_directory(root, monkeypatch, grouped):
     """Real HTTP, main tools, owner queue, worktree and receipt. Stub only inference."""
     import subprocess
     from pathlib import Path
@@ -277,6 +293,7 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                    cwd=source, check=True)
     results = asyncio.Queue()
     worker = []
+    group = []
     instruction = "修复并测试，先不要推送"
 
     async def model(task, messages, *args, **kwargs):
@@ -290,10 +307,24 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                 "target_provider": "ollama", "workdir": str(source), "task_kind": "code",
                 "task_mode": "execute", "base_ref": "main", "prompt": "检查并修复",
             }, "write")
+            if grouped:
+                second = await lead.invoke("dispatch_subtask", {
+                    "target_provider": "ollama", "workdir": str(source), "task_mode": "review",
+                    "prompt": "独立检查",
+                }, "check2")
+                group.extend([dispatched["data"]["subtask_id"], second["data"]["subtask_id"]])
+                plan = await lead.invoke("schedule_continuation", {
+                    "wait_for_subtask_ids": group, "instruction": "综合两项结果",
+                }, "together")
+                assert plan["ok"], plan
         elif not lead.instruction:
             dispatched = await lead.invoke("dispatch_subtask", {"prompt": "伪造用户指令"}, "fake")
         else:
             dispatched = None
+            if grouped and lead.instruction == instruction:
+                assert "综合两项结果" in task["prompt"]
+                assert all(f"#{tid}（第 1 次" in task["prompt"] for tid in group)
+                assert "delivery_status" in task["prompt"]
         results.put_nowait((lead.instruction, check, dispatched))
         return RunnerResult("完成")
 
@@ -327,6 +358,10 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                 checkout, prompt, messages = worker[0]
                 assert checkout != source and (checkout / ".git").is_file()
                 assert instruction in prompt and instruction in str(messages)
+                if grouped:
+                    second = subtasks.claim()
+                    assert second["id"] == group[1]
+                    await subtasks.execute(second)
                 assert (await results.get())[0] == instruction
                 assert (await client.get(path)).json()["workdirs"] == []
 
@@ -337,9 +372,9 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                     "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',CURRENT_TIMESTAMP,0)",
                     (relay["text"],),
                 ).lastrowid
-            async with asyncio.TaskGroup() as group:
+            async with asyncio.TaskGroup() as approvals:
                 with safety_context(SafetyContext(message_id=mid, user_message_id=mid)):
-                    relay_call = group.create_task(asyncio.to_thread(execute_tool, name, relay, {"id": mid}))
+                    relay_call = approvals.create_task(asyncio.to_thread(execute_tool, name, relay, {"id": mid}))
                 approval = await wait_for_approval(name, "main")
                 assert approval["risk_level"] == "L1"
                 await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
