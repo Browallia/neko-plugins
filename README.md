@@ -53,15 +53,16 @@
 
 ## 极简开发入门
 
-> **提交 PR 前必读**：向本仓库提交插件新增或升级 PR 前，请先阅读 **[`docs/DEVELOPMENT.md`（PR 红线与提 PR 前自我评审清单）](docs/DEVELOPMENT.md#pr-红线与提-pr-前自我评审清单)** 并完成一次自我评审，提交时请如实勾选 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)。
+> **提交 PR 前必读**：向本仓库提交插件新增或升级 PR 前，请先阅读 **[贡献指南 (`CONTRIBUTING.md`)](CONTRIBUTING.md)** 与 **[完整开发规范与协议手册 (`docs/DEVELOPMENT.md`)](docs/DEVELOPMENT.md)**（AI Coding Agent 请优先阅读 **[`AGENTS.md`](AGENTS.md)**），并如实勾选 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)。
 
-### 5 条核心开发约定
+### 6 条核心开发约定
 
-1. **只走官方 SDK**：Python 插件入口继承 `neko_plugin_sdk.PluginBase`，所有出站请求走 `ctx.http`，禁止导入 `backend.*` 或裸用 `requests` / `httpx`。纯外观主题使用 `static_theme`，不带代码入口或权限。
-2. **最小权限声明**：在 `plugin.json` 如实申报能力与网络范围，所有对话工具统一设为二级按需发现（`"exposure": "secondary"`）。
-3. **摘要快读不阻塞**：日报/周报与 Dreaming 回调只读本地缓存（≤ 3–4 秒），严禁在回调里现拉慢速外网接口。
-4. **工作台默认进沙箱**：独立页面默认使用 `sandbox_iframe` 隔离，通过 `HostBridge v1` 与宿主通信，源码放 `ui_src/`、编译产物放 `ui/`。
-5. **配置精简、旧包不动**：设置页只展示主路径必填项（低频项折叠进 `advanced`）；发布新版本只递增版本号，不覆盖 `dist/` 中的历史归档。
+1. **只走公开 SDK 与稳定契约**：Python 插件入口继承 `neko_plugin_sdk.PluginBase`，所有出站请求走 `ctx.http`，禁止导入 `backend.*` 或裸用 `requests` / `httpx`；跨插件仅通过宿主公开领域事件总线协作，事件与回调载荷只做向前兼容的增量演进；纯外观主题使用 `static_theme`，不带代码入口或权限。
+2. **非必要不新增底层设施**：优先复用现有领域事件、标准 `ctx.attention` / `ctx.continuations` / `DigestProvider` / `HostBridge v1` 与单一轮询周期，严禁为单个特例新开事件动词、跨进程桥接脚本、常驻循环或冗余表。
+3. **本地降噪、幂等与限流**：外部轮询与事件上报必须带稳定去重键与单调版本/游标，先在插件侧过滤自触发与无效噪声并分批聚合，遵守宿主配额与退避重试，关停前确保在途写入落盘；摘要回调仅读本地缓存（≤ 3–4 秒）。
+4. **最小权限与隐私脱敏**：在 `plugin.json` 如实申报最小能力与网络范围，所有对话工具统一设为二级按需发现（`"exposure": "secondary"`）；凭据只进 `ctx.secrets` 且绝不入日志/提示词，外部载荷先脱敏再截断，外部文本按不可信资料隔离且绝不复制进指令字段。
+5. **工作台默认进沙箱**：独立页面默认使用 `sandbox_iframe` 隔离，通过 `HostBridge v1` 与宿主通信，源码放 `ui_src/`、编译产物放 `ui/`。
+6. **独立测试、SemVer 与旧包不动**：每个插件配齐离线单测与契约测试；设置页只展开主路径必填项；按 SemVer 递增版本号并保持四处一致，严禁改动 `dist/` 中的历史归档，零本机路径与内部环境耦合。
 
 ### AI 一键开发 Prompt
 
@@ -69,7 +70,7 @@
 
 ```markdown
 请在本仓库（Browallia/neko-plugins）中新建一个可发布的 Neko 插件。
-开始写代码前，请先完整阅读 docs/DEVELOPMENT.md，严格遵循 Neko v1.8.1 的 Manifest 2.0 / SDK 1.5 规范与安全红线。
+开始写代码前，请先完整阅读 AGENTS.md、CONTRIBUTING.md 与 docs/DEVELOPMENT.md，严格遵循 Neko v1.8.2 的 Manifest 2.0 / SDK 1.5 规范与安全红线。
 
 ### 我的插件需求
 - 插件 ID：neko-plugin-<领域短名>
@@ -78,9 +79,10 @@
 
 ### 交付要求
 1. 在 `plugins/<plugin-id>/` 实现插件：使用 `schema_version: "2.0"`、按使用的宿主能力声明 `min_pa_version`，Python 入口继承 `neko_plugin_sdk.PluginBase`，外网请求统一走 `ctx.http`，工具全部声明为 `secondary`。
-2. 如需摘要，实现本地快读的 `collect_digest(DigestRequest)` 并按规范声明 `digest.scopes` 与敏感度；如需独立工作台，默认采用 `sandbox_iframe` 并接入 `HostBridge v1`。
-3. 补齐 `tests/` 契约测试、插件根目录 `README.md` 与用户教程 `docs/`（禁 SVG 与占位图）。
-4. 生成归档与双语目录并执行下方校验，严禁改动 `dist/` 的历史归档。
+2. 如需轮询或事件上报，落实稳定去重键、本地降噪、分批限流与优雅关停；凭据仅存 `ctx.secrets`，外部输出先脱敏再截断，外部文本严格按不可信资料隔离；非必要不新增底层事件、桥接脚本或常驻循环。
+3. 如需摘要，实现本地快读的 `collect_digest(DigestRequest)` 并按规范声明 `digest.scopes` 与敏感度；如需独立工作台，默认采用 `sandbox_iframe` 并接入 `HostBridge v1`。
+4. 补齐 `tests/` 独立离线单元测试与契约测试、插件根目录 `README.md` 与用户教程 `docs/`（禁 SVG 与占位图，零本机路径与隐私泄露）。
+5. 生成归档与双语目录并执行下方校验，严禁改动 `dist/` 的历史归档。
 ```
 
 ### 常用本地校验与打包命令
