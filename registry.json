@@ -108,11 +108,11 @@
       "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "2.1.1",
+      "latest_version": "2.4.0",
       "min_pa_version": "1.8.1",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-dev-projects-2.1.1.tar.gz",
-      "sha256": "ecad588fd95ce8bbb011060eff2dd409f1e6f5c59557e5cb270f1ef138904645",
+      "download_url": "dist/neko-plugin-dev-projects-2.4.0.tar.gz",
+      "sha256": "9dcf2daadceeff94e24c61cc0bf113134b534dac09d6251839cf186cf48c2bc6",
       "permissions": [
         "network:loopback",
         "storage:own",
@@ -127,7 +127,11 @@
         "events:publish:dev_projects.watch_requested",
         "events:publish:dev_projects.branch_watch_requested",
         "events:publish:dev_projects.unwatch_requested",
-        "continuation:signal"
+        "continuation:signal",
+        "events:publish:dev_projects.match_resolved",
+        "events:subscribe:forge_collab.match_requested",
+        "events:publish:dev_projects.intake_resolved",
+        "events:subscribe:forge_collab.intake_requested"
       ],
       "capabilities": [
         "api",
@@ -146,11 +150,11 @@
       "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.3.5",
+      "latest_version": "0.7.1",
       "min_pa_version": "1.7.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-forge-collab-0.3.5.tar.gz",
-      "sha256": "6b786f289e8b486535145f5e948033c1a826d962151b38219314add4d82fa850",
+      "download_url": "dist/neko-plugin-forge-collab-0.7.1.tar.gz",
+      "sha256": "8413b67a784647c11369ec005371600451c8f8ac7f409bdd4e86efd6b48600dd",
       "permissions": [
         "storage:own",
         "secrets:own",
@@ -163,7 +167,11 @@
         "events:subscribe:dev_projects.unwatch_requested",
         "network:outbound:*",
         "network:private",
-        "continuation:signal"
+        "continuation:signal",
+        "events:publish:forge_collab.match_requested",
+        "events:subscribe:dev_projects.match_resolved",
+        "events:publish:forge_collab.intake_requested",
+        "events:subscribe:dev_projects.intake_resolved"
       ],
       "capabilities": [
         "api",

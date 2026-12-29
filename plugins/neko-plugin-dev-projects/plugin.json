@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目",
   "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
-  "version": "2.1.1",
+  "version": "2.4.0",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -13,7 +13,8 @@
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:Companion",
-    "timeout_sec": 60
+    "timeout_sec": 60,
+    "max_concurrency": 8
   },
   "capabilities": [
     "api",
@@ -39,7 +40,11 @@
     "events:publish:dev_projects.watch_requested",
     "events:publish:dev_projects.branch_watch_requested",
     "events:publish:dev_projects.unwatch_requested",
-    "continuation:signal"
+    "continuation:signal",
+    "events:publish:dev_projects.match_resolved",
+    "events:subscribe:forge_collab.match_requested",
+    "events:publish:dev_projects.intake_resolved",
+    "events:subscribe:forge_collab.intake_requested"
   ],
   "hooks": [
     {
@@ -54,6 +59,14 @@
         "dev_projects.watch_requested",
         "dev_projects.unwatch_requested"
       ]
+    },
+    {
+      "event": "forge_collab.match_requested",
+      "handler": "on_match_requested"
+    },
+    {
+      "event": "forge_collab.intake_requested",
+      "handler": "on_intake_requested"
     }
   ],
   "docs": {
@@ -272,8 +285,8 @@
           },
           "section": {
             "type": "string",
-            "enum": ["document", "tracks", "criteria"],
-            "description": "只查文档、工作线或验收依据。长内容按 next_offset 继续，版本变化时从头读取。"
+            "enum": ["document", "tracks", "criteria", "watches"],
+            "description": "查文档、工作线、验收依据或 Git 关注列表（watches）。长内容按 next_offset 继续，版本变化时从头读取。"
           },
           "offset": {
             "type": "integer",
@@ -371,7 +384,7 @@
     },
     {
       "name": "follow_git",
-      "description": "跟进本项目的 PR、MR 或议题。默认持续跟进评论、评审、CI 等动态。只等合入用 when=merged，只等一次用 mode=once。list 查看，remove 取消。",
+      "description": "跟进本项目的 PR、MR 或议题。默认持续跟进评论、评审、CI 等动态。只等合入用 when=merged，只等一次用 mode=once。remove 取消。查看用 inspect_project 的 watches 分页。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -382,7 +395,6 @@
             "type": "string",
             "enum": [
               "add",
-              "list",
               "remove"
             ]
           },
@@ -395,6 +407,10 @@
             },
             "minItems": 1,
             "maxItems": 20
+          },
+          "continue_work": {
+            "type": "boolean",
+            "description": "仅在用户已明确要求收到更新后继续执行时，添加关注可指定 true。后续仅在原要求内推进。只看动态时省略。"
           },
           "when": {
             "type": "string",
@@ -625,6 +641,10 @@
     "dev_projects.unwatch_requested": "项目请求取消 Git 关注",
     "dev_projects.watch_requested": "项目请求关注 Git 动态",
     "forge_collab.watches_updated": "Git 关注状态更新",
-    "forge_collab.batch_ready": "Git 协作新动态"
+    "forge_collab.batch_ready": "Git 协作新动态",
+    "forge_collab.match_requested": "查找相关项目",
+    "dev_projects.match_resolved": "查找相关项目的结果",
+    "forge_collab.intake_requested": "关联指定会话、管理后续工作或新建只读评审项目",
+    "dev_projects.intake_resolved": "关联指定会话、管理后续工作或新建只读评审项目的结果"
   }
 }

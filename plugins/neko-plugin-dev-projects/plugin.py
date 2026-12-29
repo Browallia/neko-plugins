@@ -1,6 +1,7 @@
 import asyncio
 import plistlib
 import re
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,7 +18,7 @@ from neko_plugin_sdk import (
     ViewRenderContext,
 )
 
-from .projects import api, cards, forge, host, models, runtime, store
+from .projects import api, cards, codex_match, forge, host, models, runtime, store
 
 
 def desktop_version(app):
@@ -194,8 +195,30 @@ class Companion(PluginBase):
         pid = str(data.get("project_id") or "").strip().removeprefix("project:")
         if pid and isinstance(data.get("watches"), list):
             await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"), data)
+            if data.get("removed") and getattr(self.ctx.runtime, "supports_followup_confirmation", False):
+                for ref in data.get("revocations", []):
+                    await asyncio.to_thread(self.ctx.runtime.revoke_followup, pid, ref)
             api.confirm_watch(pid, data)
             self.ctx.publish_event("project_watches", {"project_id": pid})
+
+    async def on_match_requested(self, event, data):
+        lookup = codex_match.goal_matches if data.get("projects_only") else codex_match.suggest
+        matches = await asyncio.to_thread(lookup, data["refs"])
+        self.ctx.emit_domain_event("dev_projects.match_resolved",
+                                   dict(request_id=data["request_id"], matches=matches))
+
+    async def on_intake_requested(self, event, data):
+        try:
+            if data.get("action") == "sync_followups":
+                completed = await asyncio.to_thread(forge.sync_followups, data["items"])
+                self.ctx.emit_domain_event("dev_projects.intake_resolved",
+                                           dict(request_id=data["request_id"], completed=completed))
+                return
+            target = await asyncio.to_thread(forge.intake, data)
+        except (HTTPException, ValueError, OSError, sqlite3.Error, KeyError):
+            target = ""
+        self.ctx.emit_domain_event("dev_projects.intake_resolved",
+                                   dict(request_id=data["request_id"], target_id=target))
 
     async def on_forge_batch(self, event, data):
         await forge.batch(data, runtime.send)

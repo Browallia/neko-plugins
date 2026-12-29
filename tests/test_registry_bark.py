@@ -215,7 +215,7 @@ def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
     assert manifest["min_pa_version"] == "1.8.1"
-    assert manifest["version"] == "2.1.1" and manifest["schema_version"] == "2.0"
+    assert manifest["version"] == "2.4.0" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
@@ -230,6 +230,10 @@ def test_projects_manifest_contract():
         "attention:publish",
         "network:loopback",
         "events:subscribe:forge_collab.batch_ready",
+        "events:subscribe:forge_collab.match_requested",
+        "events:subscribe:forge_collab.intake_requested",
+        "events:publish:dev_projects.match_resolved",
+        "events:publish:dev_projects.intake_resolved",
         "events:subscribe:forge_collab.watches_updated",
         "events:publish:dev_projects.delivery_settled",
         "events:publish:dev_projects.watch_requested",

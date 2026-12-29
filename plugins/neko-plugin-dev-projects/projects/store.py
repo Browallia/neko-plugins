@@ -320,10 +320,12 @@ def create_once(body, source):
         )
         db.execute(
             """INSERT INTO projects(id,create_id,fingerprint,revision,status,content,updated_at)
-               VALUES(?,?,?,1,'running',?,?)""",
-            (pid, body.request_id, fingerprint, encode(content), now()),
+               VALUES(?,?,?,1,?,?,?)""",
+            (pid, body.request_id, fingerprint, "idle" if source == "forge" else "running", encode(content), now()),
         )
-        insert(db, pid, body.request_id, source, body.goal)
+        # The first Git batch supplies the actual unread messages and starts the worker.
+        if source != "forge":
+            insert(db, pid, body.request_id, source, body.goal)
         return snapshot(load(db, pid)), True
 
 

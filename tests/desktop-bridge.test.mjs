@@ -37,16 +37,27 @@ async function rpc(t, url) {
     assert.equal(response.id, serial);
     return response;
   };
-  return { call, next };
+  const batch = async requests => {
+    const payload = requests.map(([method, params = {}]) => ({ id: ++serial, jsonrpc: "2.0", method, params }));
+    child.stdin.write(payload.map(value => JSON.stringify(value) + "\n").join(""));
+    const responses = new Map();
+    for (const _ of payload) {
+      const response = await next();
+      responses.set(response.id, response.result);
+    }
+    return payload.map(({ id }) => responses.get(id));
+  };
+  return { call, next, batch };
 }
 
-async function host(t, mode = "") {
+async function host(t, mode = "", onRead) {
   const server = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer " + token);
     assert.ok(req.url.startsWith("/api/plugins/neko-plugin-dev-projects/api/projects/desktop-"));
     if (mode === "stall") return;
     if (mode === "deny") { res.writeHead(401); return res.end("private-body"); }
     const endpoint = req.url.split("desktop-")[1];
+    if (onRead && req.method === "GET") await onRead(endpoint);
     let body = "";
     for await (const chunk of req) body += chunk;
     if (endpoint === "turns") {
@@ -73,6 +84,27 @@ async function host(t, mode = "") {
   t.after(() => { server.close(); server.closeAllConnections(); });
   return "http://127.0.0.1:" + server.address().port;
 }
+
+test("overlapping refreshes share list reads only until completion and retain per-call filters", { timeout: 8000 }, async t => {
+  const counts = {};
+  const url = await host(t, "", async endpoint => {
+    counts[endpoint] = (counts[endpoint] ?? 0) + 1;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  });
+  const { batch, call } = await rpc(t, url);
+  const [first, filtered, ...rest] = await batch([
+    ["thread/list"], ["thread/list", { excludedThreadIds: [id] }],
+    ...Array(10).fill(["thread/list"]), ["model/list"], ["model/list"],
+  ]);
+  assert.ok(first.data.some(t => t.id === id));
+  assert.ok(filtered.data.every(t => t.id !== id));
+  assert.ok(rest.every(r => r.data.length));
+  assert.deepEqual(counts, { models: 2, "sidebar?sync=true": 1, threads: 1 }); // includes startup probe
+  await call("thread/list", { archived: true });
+  assert.equal(counts.threads, 1);
+  await call("thread/list");
+  assert.deepEqual(counts, { models: 2, "sidebar?sync=true": 3, threads: 2 });
+});
 
 test("non-server commands pass arguments unchanged", () => {
   for (const args of [["--version"], ["exec", "app-server"], ["--startup-oauth"], ["app-server", "--version"], ["app-server", "--startup-oauth"]]) {

@@ -11,7 +11,7 @@ from fastapi import HTTPException
 
 from neko_plugin_sdk import redact_secret_fields, redact_secrets
 
-from . import desktop_bridge, host, store
+from . import codex_history, codex_match, desktop_bridge, host, models, store
 
 _threads = {}
 _ISSUE = re.compile(r"https?://[^\s<>()\[\]\"'`]+/(?:-/)?issues/\d+")
@@ -53,6 +53,13 @@ def projection(row):
 def watches(pid):
     with host.database() as db:
         return projection(store.load(db, pid))["items"]
+
+
+def followup_id(receipt):
+    # Never extend one assignment to unrelated items in a mixed batch.
+    changes = json.loads(receipt).get("changes", [])
+    refs = {c.get("followup_id") if isinstance(c.get("followup_id"), str) else None for c in changes}
+    return refs.pop() if len(refs) == 1 else None
 
 
 def auto_watch(pid, answer):
@@ -125,13 +132,13 @@ def thread_batch(thread, batch_id, receipt, message):
                     )
                 except Exception:
                     status = "failed"
-                del pending[key]
+                ack, _, context = pending.pop(key)
                 context.run(settle, ack, status)
         finally:
             _threads.pop(thread, None)
 
     if thread in _threads:
-        _threads[thread][1].setdefault(batch_id, (receipt, message, contextvars.copy_context()))
+        _threads[thread][1][batch_id] = (receipt, message, contextvars.copy_context())
     else:
         pending = {batch_id: (receipt, message, contextvars.copy_context())}
         _threads[thread] = (
@@ -158,7 +165,7 @@ async def batch(data, send):
     seed = f"forge:{target}:" + ",".join(sorted(keys))
     batch_id = str(uuid5(NAMESPACE_URL, seed))
     rid = str(uuid5(NAMESPACE_URL, seed + suffix))
-    receipt = dict(request_id=rid, target_id=target, event_keys=keys)
+    receipt = dict(request_id=rid, target_id=target, event_keys=keys, delivery_id=data.get("delivery_id", ""))
     if target.startswith("thread:"):
         thread_batch(target.removeprefix("thread:"), batch_id, receipt, text)
         return
@@ -174,14 +181,64 @@ async def batch(data, send):
         return
     if changes:
         changes = [{"ref": redact_secrets(c["ref"])[:500], "text": redact_secrets(c["text"])[:300],
-                    "kind": str(c.get("kind") or "")[:32]} for c in changes]
+                    "kind": str(c.get("kind") or "")[:32],
+                    **({"followup_id": c["followup_id"]} if isinstance(c.get("followup_id"), str) else {})} for c in changes]
     try:
         await send(pid, rid, "forge", text, forge=receipt, batch_id=batch_id, changes=changes)
     except HTTPException as exc:
-        status = "archived" if exc.status_code in (404, 410) else "failed"
+        status = {404: "missing", 410: "archived", 503: "unavailable"}.get(exc.status_code, "failed")
     except sqlite3.Error:
-        status = "failed"
+        status = "unavailable"
     else:
         # The project owns execution/recovery once the inbox transaction commits.
         status = "accepted"
     settle(receipt, status)
+
+
+def sync_followups(items):
+    port = host.ctx.runtime
+    completed = []
+    if getattr(port, "supports_followup_confirmation", False):
+        for item in items:
+            pid = item["target_id"].removeprefix("project:")
+            ref = item["followup_id"]
+            if item.get("revoke"):
+                ok = port.revoke_followup(pid, ref)
+            else:
+                ok = port.followup_confirmed(pid, item["request_id"], ref)
+            if ok:
+                completed.append(ref)
+    return completed
+
+
+def intake(data):
+    """Prepare an idempotent destination. Only batch_ready queues a review turn."""
+    action = data["action"]
+    if action == "wake_codex_thread":
+        sid = codex_history.identifier(data["thread_id"])
+        if codex_match.eligible_thread(sid) and desktop_bridge.native_thread_cwd(sid):
+            return "thread:" + sid
+    elif action == "assign_project":
+        pid = data["project_id"]
+        with host.database() as db:
+            if store.load(db, pid)["status"] != "archived":
+                return "project:" + pid
+    elif action == "create_project":
+        ref = data["ref"]
+        rid = str(uuid5(NAMESPACE_URL, "forge-intake:" + data["intake_id"]))
+        # A lost receipt may be retried after the title changed.
+        with host.database() as db:
+            prior = db.execute("SELECT id,status FROM projects WHERE create_id=?", (rid,)).fetchone()
+            if prior:
+                if prior["status"] == "archived":
+                    raise ValueError("项目已归档")
+                return "project:" + prior["id"]
+        title = (ref["tag"] + " " + codex_match.hint(ref["title"])).strip()
+        goal = f"只读核查 {ref['web_url']} 的变更和讨论，汇报结论和建议。未经确认不修改代码、不对外回复。"
+        if note := data.get("custom_note"):
+            goal += " 核查重点：" + redact_secrets(note)[:500]
+        body = models.Create(request_id=rid, title=title, goal=goal)
+        project, _ = store.create_once(body, "forge")
+        if project["status"] != "archived":
+            return "project:" + project["id"]
+    raise ValueError("无法关联，请重新检查动态")

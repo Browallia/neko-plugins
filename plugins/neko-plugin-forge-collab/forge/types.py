@@ -33,6 +33,15 @@ _REF_RE = re.compile(r"^(gitlab|github):([^/@\s]+):([^:]+):(issue|mr):(\d+)$")
 
 
 def safe_text(text: str) -> str:
+    # A preceding token= can otherwise consume the PEM header before block redaction.
+    if "-----BEGIN " in text:
+        text = redact_secrets(text)
+    text = re.sub(
+        r"""(?i)\b(?:(?:access[_-]?)?token|password|api[_-]?key)["']?\s*[:=]\s*"""
+        r"""(?:bearer\s+)?(?:"[^"\n]*"|'[^'\n]*'|\S+)"""
+        r"|(?a:\b(?:sk-|gh[pousr]_|github_pat_|glpat-)[\w-]{16,})",
+        "[已脱敏]", text,
+    )
     return redact_secrets(redact(text))
 
 
@@ -178,6 +187,7 @@ class InboxEntry:
     body: str
     created_at: str
     url: str = ""
+    source_branch: str = ""
 
 
 @dataclass(frozen=True)
