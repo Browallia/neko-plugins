@@ -55,8 +55,10 @@ class MockTransactionalStorage {
   }
 }
 
-function makeEnv(secret = "super-secret-gateway-key-1234567890") {
-  const storage = new MockTransactionalStorage();
+function makeEnv(
+  secret = "super-secret-gateway-key-1234567890",
+  storage = new MockTransactionalStorage(),
+) {
   const gate = new NekoOriginGate({ storage }, {});
   const env = {
     NEKO_GATE_SECRET: secret,
@@ -157,7 +159,7 @@ test("worker-gateway proxies data plane, prevents //host open-proxy override, an
   }
 });
 
-test("worker-gateway rewrites only absolute redirects from the exact tunnel origin", async (t) => {
+test("worker-gateway rewrites absolute and protocol-relative redirects only from the exact tunnel origin", async (t) => {
   const { env, secret } = makeEnv();
   const origin = "https://a.trycloudflare.com";
   const gateway = "https://gw.example.com";
@@ -170,16 +172,63 @@ test("worker-gateway rewrites only absolute redirects from the exact tunnel orig
   );
   for (const [upstream, expected] of [
     [`${origin}/login?next=1#top`, `${gateway}/login?next=1#top`],
+    ["//a.trycloudflare.com/path", `${gateway}/path`],
+    ["//a.trycloudflare.com/login?q=x#top", `${gateway}/login?q=x#top`],
+    ["//a.trycloudflare.com.evil.com/path", "//a.trycloudflare.com.evil.com/path"],
     [`${origin}.evil.com/phish`, `${origin}.evil.com/phish`],
     [`${origin}:8443/login`, `${origin}:8443/login`],
     ["http://a.trycloudflare.com/login", "http://a.trycloudflare.com/login"],
     [`blob:${origin}/id`, `blob:${origin}/id`],
     ["/relative/path", "/relative/path"],
+    ["login", "login"],
+    ["//[invalid", "//[invalid"],
   ]) {
     location = upstream;
     const response = await worker.fetch(new Request(gateway), env);
     assert.equal(response.headers.get("Location"), expected);
   }
+});
+
+test("only signed stale updates can resync after restart and clock rollback", async () => {
+  const { env, storage, secret } = makeEnv();
+  const now = Math.floor(Date.now() / 1000);
+  const initial = await makeSignedPut({
+    secret,
+    origin: "https://old.trycloudflare.com",
+    ts: now,
+    seq: 9000,
+  });
+  assert.equal((await worker.fetch(initial, env)).status, 200);
+
+  const restarted = makeEnv(secret, storage).env;
+  const stale = {
+    secret,
+    origin: "https://new.trycloudflare.com",
+    ts: now - 60,
+    seq: 1,
+    nonce: "11111111111111111111111111111111",
+  };
+  const unsigned = await makeSignedPut({ ...stale, secret: "wrong-key" });
+  const denied = await worker.fetch(unsigned, restarted);
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(await denied.text(), /last_ts|last_seq|9000/);
+
+  const response = await worker.fetch(await makeSignedPut(stale), restarted);
+  assert.equal(response.status, 409);
+  const cursor = await response.json();
+  assert.deepEqual(cursor, { error: "stale_update", last_ts: now, last_seq: 9000 });
+  assert.equal((await storage.get("gate_state")).origin, "https://old.trycloudflare.com");
+
+  const retry = await makeSignedPut({
+    ...stale,
+    ts: Math.max(stale.ts, cursor.last_ts),
+    seq: Math.max(stale.seq, cursor.last_seq) + 1,
+    nonce: "22222222222222222222222222222222",
+  });
+  assert.equal((await worker.fetch(retry, restarted)).status, 200);
+  const finalState = await storage.get("gate_state");
+  assert.equal(finalState.origin, stale.origin);
+  assert.equal(finalState.lastSeq, 9001);
 });
 
 test("worker-gateway Durable Object enforces atomic single-use nonce under concurrent replay", async () => {
@@ -222,7 +271,7 @@ test("worker-gateway rejects out-of-order stale updates within the clock-skew wi
     secret,
     origin: "https://older-tunnel.trycloudflare.com",
     ts: now - 30,
-    seq: 4999,
+    seq: 5001,
     nonce: "dddddddddddddddddddddddddddddddd",
   });
   assert.equal((await worker.fetch(olderTs, env)).status, 409);
@@ -235,7 +284,13 @@ test("worker-gateway rejects out-of-order stale updates within the clock-skew wi
     seq: 5000,
     nonce: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
   });
-  assert.equal((await worker.fetch(olderSeq, env)).status, 409);
+  const conflict = await worker.fetch(olderSeq, env);
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(await conflict.json(), {
+    error: "stale_update",
+    last_ts: now,
+    last_seq: 5000,
+  });
 
   // Concurrent race between seq=6000 and seq=7000 must always converge to seq=7000
   const raceA = await makeSignedPut({

@@ -102,7 +102,13 @@ export class NekoOriginGate {
             return { ok: false, status: 409, error: "Replay detected" };
           }
           if (ts < (prev.lastTs || 0) || seq <= (prev.lastSeq || 0)) {
-            return { ok: false, status: 409, error: "Stale update" };
+            return {
+              ok: false,
+              status: 409,
+              error: "stale_update",
+              last_ts: prev.lastTs,
+              last_seq: prev.lastSeq,
+            };
           }
           activeNonces[nonceKey] = now + NONCE_TTL_SEC;
           const nextState = {
@@ -141,6 +147,11 @@ export class NekoOriginGate {
       }
       const result = await this._applyUpdate(body);
       if (!result.ok) {
+        // Only the Worker's signature-verified PUT reaches this internal endpoint.
+        if (result.error === "stale_update") {
+          const { error, last_ts, last_seq } = result;
+          return Response.json({ error, last_ts, last_seq }, { status: 409 });
+        }
         return new Response(result.error, { status: result.status });
       }
       return Response.json({
@@ -271,9 +282,12 @@ export default {
     }
     const respHeaders = new Headers(upstreamResp.headers);
     const location = respHeaders.get("Location");
-    if (location) {
+    if (
+      location &&
+      (location.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(location))
+    ) {
       try {
-        const parsed = new URL(location);
+        const parsed = new URL(location, upstreamUrl);
         if (
           parsed.protocol === upstreamUrl.protocol &&
           parsed.origin === upstreamUrl.origin
@@ -284,7 +298,7 @@ export default {
           );
         }
       } catch {
-        // Leave relative and malformed redirects untouched.
+        // Leave malformed redirects untouched.
       }
     }
     return new Response(upstreamResp.body, {

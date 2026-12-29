@@ -24,12 +24,13 @@ ProbeKind = Literal[
     "host_draining",
     "access_protected",
     "wrong_origin",
+    "probe_unreadable",
     "local_fault",
     "connector_failed",
 ]
 TOKEN_FIELD = "cloudflare_tunnel_token"
 PROBE_TIMEOUT = 5
-PUBLIC_RESPONSE_LIMIT = 64 * 1024
+PUBLIC_RESPONSE_LIMIT = 256 * 1024
 HEALTH_JSON_LIMIT = 4096
 DNS_NAME = re.compile(
     r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
@@ -217,23 +218,27 @@ class SupervisedDriver:
 
     def set_probe_notice(self, notice: str) -> None:
         if self.state.probe_notice != notice:
+            if notice:
+                with suppress(Exception):
+                    self.on_log(notice)
             self.state = replace(self.state, probe_notice=notice)
             self.on_state(self.state)
 
     @staticmethod
     def _is_access_response(status: int, headers: Mapping[str, str]) -> bool:
+        if status in (401, 403):
+            return True
         lower = {str(k).lower(): str(v) for k, v in headers.items()}
         if 300 <= status < 400:
             with suppress(ValueError):
                 loc_host = (urlsplit(lower.get("location", "")).hostname or "").lower()
                 if loc_host.endswith(".cloudflareaccess.com") or loc_host == "cloudflareaccess.com":
                     return True
-        if status in (301, 302, 303, 307, 308, 401, 403):
-            if any(k.startswith("cf-access") for k in lower) or lower.get("cf-mitigated"):
-                return True
-            if "cloudflareaccess" in lower.get("www-authenticate", "").lower():
-                return True
-        return False
+        return (
+            any(k.startswith("cf-access") for k in lower)
+            or bool(lower.get("cf-mitigated"))
+            or "cloudflareaccess" in lower.get("www-authenticate", "").lower()
+        )
 
     async def probe_local_health(
         self, local_url: str, *, timeout: float = 3.0
@@ -291,10 +296,7 @@ class SupervisedDriver:
                     return ProbeOutcome("connector_failed", f"HTTP {status}")
                 headers = getattr(response, "headers", None) or {}
                 if self._is_access_response(status, headers):
-                    return ProbeOutcome(
-                        "access_protected",
-                        f"Cloudflare Access 拦截（HTTP {status}）",
-                    )
+                    return ProbeOutcome("access_protected", f"HTTP {status}")
                 if status not in (200, 503):
                     return ProbeOutcome("wrong_origin", f"HTTP {status}")
                 try:
@@ -314,7 +316,12 @@ class SupervisedDriver:
         except (PluginHttpPermissionError, ValueError) as exc:
             return ProbeOutcome("local_fault", exc.__class__.__name__)
         except (PluginHttpError, OSError, TimeoutError) as exc:
-            # Includes pre-yield PluginHttpLimitError on invalid/oversized remote lengths.
+            # The host rejects large lengths and unsupported encodings before yielding status.
+            if isinstance(exc, PluginHttpLimitError) or (
+                isinstance(exc, PluginHttpError)
+                and str(exc) == "Unsupported outbound HTTP content encoding"
+            ):
+                return ProbeOutcome("probe_unreadable", "响应大小或编码超出宿主限制")
             return ProbeOutcome("connector_failed", exc.__class__.__name__)
 
     async def watch_liveness(
@@ -373,8 +380,9 @@ class SupervisedDriver:
             probe_done_mono = time.monotonic()
             next_probe_at = probe_done_mono + interval
 
-            if outcome.kind == "healthy":
+            if outcome.kind != "connector_failed":
                 failures = 0
+            if outcome.kind == "healthy":
                 self.set_probe_notice("")
                 if healthy_since is None:
                     healthy_since = probe_done_mono
@@ -385,33 +393,28 @@ class SupervisedDriver:
             # A gap breaks the streak, not a reset already earned by this session.
             healthy_since = None
             if outcome.kind == "host_draining":
-                failures = 0
                 with suppress(Exception):
                     self.on_log("宿主正在排空或重启，暂停公网探活重建")
                 continue
 
             if outcome.kind == "access_protected":
-                failures = 0
-                notice = (
-                    f"公网地址受 Cloudflare Access 访问控制保护（{outcome.detail}），"
-                    "匿名探活无法验证 Neko 健康接口，已跳过自动重建。"
+                self.set_probe_notice(
+                    f"匿名探活被访问控制拦截（{outcome.detail}），"
+                    "请检查 Cloudflare Access 等访问策略，已跳过自动重建。"
                 )
-                if self.state.probe_notice != notice:
-                    with suppress(Exception):
-                        self.on_log(notice)
-                self.set_probe_notice(notice)
                 continue
 
             if outcome.kind == "wrong_origin":
-                failures = 0
-                notice = (
+                self.set_probe_notice(
                     f"公网地址返回了非 Neko 响应（{outcome.detail}），"
                     "请检查域名绑定与隧道路由配置。"
                 )
-                if self.state.probe_notice != notice:
-                    with suppress(Exception):
-                        self.on_log(notice)
-                self.set_probe_notice(notice)
+                continue
+
+            if outcome.kind == "probe_unreadable":
+                self.set_probe_notice(
+                    f"公网探活无法读取响应（{outcome.detail}），无法判断隧道状态，已跳过自动重建。"
+                )
                 continue
 
             if outcome.kind == "local_fault":
@@ -426,7 +429,8 @@ class SupervisedDriver:
                 with suppress(Exception):
                     self.on_log("检测到本机宿主正在排空重启，暂不重建隧道")
                 continue
-            if local_outcome.kind == "local_fault":
+            if local_outcome.kind != "healthy":
+                failures = 0
                 with suppress(Exception):
                     self.on_log(
                         f"本机 Neko 不可达或响应异常（{local_outcome.detail}），暂不判定为隧道连接器失效"
