@@ -331,6 +331,8 @@ class Worker:
             on_step=step,
             control=None,
         )
+        if (getattr(result, "meta", None) or {}).get("deferred"):
+            return "queued", None
         if msg["source"] == "task" and (getattr(result, "meta", None) or {}).get("receipt_seen"):
             return "done", None
         if thread and not observed and result.error and "无法安全续接" in result.error:
@@ -379,6 +381,11 @@ class Worker:
                     answer = redact_secrets(answer)
                 self.active = None
                 if await asyncio.to_thread(store.finish, msg, status, answer):
+                    if status == "queued":
+                        # Host is draining. Recovery picks up the same input after
+                        # restart; retry here if the restart is cancelled.
+                        await asyncio.sleep(1)
+                        continue
                     if msg["forge"] and status == "done":
                         forge.auto_watch(self.pid, answer)
                     await asyncio.to_thread(changed, self.pid)

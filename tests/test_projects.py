@@ -1148,3 +1148,37 @@ def test_missing_effort_catalog_keeps_models(project, owner, monkeypatch):
     items = project.api.owner_route(owner.pid)["items"]
     assert any(item["provider"] == "unknown-plugin" for item in items)
     assert all(item["efforts"] == [] for item in items)
+
+
+def test_restart_deferral_preserves_input_until_next_worker(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    pid, sid = owner.pid, rid()
+    seen = []
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        seen.append(task["request_id"])
+        if len(seen) == 1:
+            return SimpleNamespace(error="正在重启", meta={"deferred": True})
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="继续完成")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        worker = runtime.Worker(pid)
+        try:
+            async with asyncio.timeout(3):
+                while not seen or worker.active or store.messages(pid)[0]["status"] != "queued":
+                    await asyncio.sleep(0.01)
+        finally:
+            worker.task.cancel()
+            await asyncio.gather(worker.task, return_exceptions=True)
+        assert pid in store.recover()
+        await runtime.Worker(pid).task
+        assert seen == [seen[0]] * 2
+        assert [m["status"] for m in store.messages(pid)] == ["done", "done"]
+        assert store.read(pid)["status"] == "idle"
+
+    asyncio.run(run())
