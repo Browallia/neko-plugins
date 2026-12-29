@@ -640,6 +640,8 @@ def finish(msg, status, text):
             (status, msg["id"]),
         ).rowcount:
             return False  # Archived during execution.
+        if status == "queued":
+            return True  # No progress to report; preserve project ordering.
         # Acknowledging a receipt alone must not replace the last real thread.
         if text is not None:
             db.execute(

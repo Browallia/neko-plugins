@@ -1,7 +1,7 @@
 # Neko Plugins
 
 [![Registry Schema](https://img.shields.io/badge/registry-1.0-blue)](registry.json)
-[![Neko Host](https://img.shields.io/badge/Neko-1.8.1-brightgreen)](https://github.com/Browallia/neko-agent)
+[![Neko Host](https://img.shields.io/badge/Neko-1.8.2-brightgreen)](https://github.com/Browallia/neko-agent)
 [![SDK API](https://img.shields.io/badge/neko__plugin__sdk-1.5-teal)](docs/DEVELOPMENT.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational)](LICENSE)
 
@@ -85,7 +85,7 @@
 
 ### 常用本地校验与打包命令
 
-使用 Python 3.11、Node.js 22 和独立的 Neko v1.8.1 源码检出（`0dc8e090cbbc58b9935e261f8d9caae9ed1c91e5`）。先安装宿主 Python 依赖与 `pytest`、`ruff`；不要对运行中的 Neko 实例执行插件集成测试。
+使用 Python 3.11、Node.js 22 和独立的 Neko v1.8.2 源码检出（`a8da2c199ba2144433c82ca9b55942f5eebd3b06`）。先安装宿主 Python 依赖与 `pytest`、`ruff`；不要对运行中的 Neko 实例执行插件集成测试。
 
 ```bash
 export PA_HOST=/path/to/neko-agent

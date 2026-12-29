@@ -112,7 +112,7 @@
       "min_pa_version": "1.8.1",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-dev-projects-2.1.1.tar.gz",
-      "sha256": "92a272e8069802739dfd07b34fd3269744e5a4a86cdba70e44ea04067decac05",
+      "sha256": "ecad588fd95ce8bbb011060eff2dd409f1e6f5c59557e5cb270f1ef138904645",
       "permissions": [
         "network:loopback",
         "storage:own",
