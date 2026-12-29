@@ -1,13 +1,10 @@
-*.py text eol=lf
-*.js text eol=lf
-*.mjs text eol=lf
-*.ts text eol=lf
-*.mts text eol=lf
-*.tsx text eol=lf
-*.json text eol=lf
-*.md text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
-*.css text eol=lf
-*.html text eol=lf
-*.txt text eol=lf
+* text=auto eol=lf
+LICENSE text eol=lf
+*/LICENSE text eol=lf
+*.tar.gz binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.woff2 binary

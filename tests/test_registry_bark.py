@@ -32,7 +32,7 @@ CONTRACT_VERSIONS = {
     APPLE: ("2.0", "1.5.0"),
     BARK: ("2.0", "1.5.0"),
     DEV_PROJECTS: ("2.0", "1.8.1"),
-    TUNNEL: ("2.0", "1.5.0"),
+    TUNNEL: ("2.0", "1.6.0"),
     CUSTOM_PROVIDERS: ("2.0", "1.5.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
     FORGE_COLLAB: ("2.0", "1.7.0"),

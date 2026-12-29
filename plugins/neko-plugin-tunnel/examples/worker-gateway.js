@@ -1,32 +1,39 @@
 /**
- * Neko PA — Zero-Domain Fixed Origin Gateway (Cloudflare Worker + KV)
+ * Neko PA — Zero-Domain Fixed Origin Gateway (Cloudflare Worker + Durable Object)
  *
  * Keeps a single fixed HTTPS entry point (e.g. https://neko-gate.<you>.workers.dev)
- * pointing to the latest ephemeral Cloudflare Quick Tunnel origin.
+ * pointing to the latest ephemeral Cloudflare Quick Tunnel origin with strongly
+ * consistent, atomic, monotonically ordered updates.
  *
- * Deploy:
- *   1. Create a Cloudflare Worker and bind a KV namespace named `NEKO_GATE_KV`.
- *   2. Add a Worker Secret named `NEKO_GATE_SECRET` (32+ random characters).
- *   3. Paste this file into the Worker editor and deploy.
- *   4. In Neko -> 家庭主机远程连接 -> Cloudflare 配置:
- *        - origin_gateway_url    = https://neko-gate.<you>.workers.dev
- *        - origin_gateway_secret = <same NEKO_GATE_SECRET>
+ * Deploy (`wrangler.toml`):
+ *   [[durable_objects.bindings]]
+ *   name = "NEKO_GATE_DO"
+ *   class_name = "NekoOriginGate"
  *
- * Security:
- *   - Origin updates require HMAC-SHA256(secret, `${ts}.${nonce}.${origin}`)
- *   - Enforces +/- 5-minute clock skew, monotonic timestamp / replay-nonce KV check,
- *     and strict `https://*.trycloudflare.com` origin allowlist.
- *   - Proxies HTTP, SSE (/api/events), and WebSocket upgrades transparently.
+ *   [[migrations]]
+ *   tag = "v1"
+ *   new_sqlite_classes = ["NekoOriginGate"]
+ *
+ *   # Set secret: wrangler secret put NEKO_GATE_SECRET   (32+ random characters)
+ *
+ * Security & Consistency:
+ *   - Updates require HMAC-SHA256(secret, `${ts}.${seq}.${nonce}.${origin}`).
+ *   - Enforces +/- 5-minute clock skew and strict `https://*.trycloudflare.com` allowlist.
+ *   - A single Durable Object (`NekoOriginGate`) serializes all updates and commits
+ *     replay-nonce consumption, monotonic `(ts, seq)` order checks, and origin switch
+ *     in one atomic `storage.transaction(...)`.
+ *   - Data plane reads authoritative origin directly from the Durable Object, locks
+ *     the upstream host against `//host` path overrides, and passes through 101 WebSocket
+ *     upgrades intact.
  */
 
-const ORIGIN_KEY = "current_origin";
-const NONCE_PREFIX = "seen_nonce:";
+const STATE_KEY = "gate_state";
 const MAX_SKEW_SEC = 300;
 const NONCE_TTL_SEC = MAX_SKEW_SEC * 2 + 60;
 const TRY_CF_RE = /^https:\/\/[a-z0-9][a-z0-9-]{0,62}\.trycloudflare\.com$/i;
 const NONCE_RE = /^[a-f0-9]{16,64}$/i;
 
-async function hmacHex(secret, message) {
+export async function hmacHex(secret, message) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -52,9 +59,118 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+export class NekoOriginGate {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this._serial = Promise.resolve();
+  }
+
+  _enqueue(fn) {
+    const run = this._serial.then(fn, fn);
+    this._serial = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async _readAuthoritativeOrigin() {
+    const stored = await this.state.storage.get(STATE_KEY);
+    const origin = typeof stored?.origin === "string" ? stored.origin : "";
+    return TRY_CF_RE.test(origin) ? origin : "";
+  }
+
+  async _applyUpdate({ origin, ts, seq, nonce, now }) {
+    return this._enqueue(async () => {
+      try {
+        return await this.state.storage.transaction(async (txn) => {
+          const prev = (await txn.get(STATE_KEY)) || {
+            origin: "",
+            lastTs: 0,
+            lastSeq: 0,
+            nonces: {},
+          };
+          const activeNonces = {};
+          for (const [key, expiresAt] of Object.entries(prev.nonces || {})) {
+            if (typeof expiresAt === "number" && expiresAt > now) {
+              activeNonces[key] = expiresAt;
+            }
+          }
+          const nonceKey = nonce.toLowerCase();
+          if (Object.prototype.hasOwnProperty.call(activeNonces, nonceKey)) {
+            return { ok: false, status: 409, error: "Replay detected" };
+          }
+          if (ts < (prev.lastTs || 0) || seq <= (prev.lastSeq || 0)) {
+            return { ok: false, status: 409, error: "Stale update" };
+          }
+          activeNonces[nonceKey] = now + NONCE_TTL_SEC;
+          const nextState = {
+            origin,
+            lastTs: ts,
+            lastSeq: seq,
+            nonces: activeNonces,
+          };
+          await txn.put(STATE_KEY, nextState);
+          return {
+            ok: true,
+            status: 200,
+            origin,
+            seq,
+            updated_at: now,
+          };
+        });
+      } catch {
+        return { ok: false, status: 500, error: "Storage write failed" };
+      }
+    });
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/_internal/origin" && request.method === "GET") {
+      const origin = await this._readAuthoritativeOrigin();
+      return Response.json({ origin });
+    }
+    if (url.pathname === "/_internal/origin" && request.method === "PUT") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const result = await this._applyUpdate(body);
+      if (!result.ok) {
+        return new Response(result.error, { status: result.status });
+      }
+      return Response.json({
+        ok: true,
+        origin: result.origin,
+        seq: result.seq,
+        updated_at: result.updated_at,
+      });
+    }
+    return new Response("Not found", { status: 404 });
+  }
+}
+
+function getGateStub(env) {
+  if (!env?.NEKO_GATE_DO) {
+    return null;
+  }
+  const id = env.NEKO_GATE_DO.idFromName("default");
+  return env.NEKO_GATE_DO.get(id);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const stub = getGateStub(env);
+    if (!stub) {
+      return new Response("Gateway Durable Object binding not configured", {
+        status: 500,
+      });
+    }
 
     // Control plane: PUT /_gate/origin
     if (url.pathname === "/_gate/origin" && request.method === "PUT") {
@@ -62,17 +178,23 @@ export default {
       if (!secret || secret.length < 16) {
         return new Response("Gateway secret not configured", { status: 500 });
       }
-      const ts = request.headers.get("X-Neko-Timestamp") || "";
+      const tsHeader = request.headers.get("X-Neko-Timestamp") || "";
+      const seqHeader = request.headers.get("X-Neko-Seq") || "";
       const nonce = request.headers.get("X-Neko-Nonce") || "";
       const sig = request.headers.get("X-Neko-Signature") || "";
       const now = Math.floor(Date.now() / 1000);
-      const tsNum = Number(ts);
+      const ts = Number(tsHeader);
+      const seq = Number(seqHeader);
       if (
-        !Number.isFinite(tsNum) ||
-        Math.abs(now - tsNum) > MAX_SKEW_SEC ||
+        !Number.isSafeInteger(ts) ||
+        Math.abs(now - ts) > MAX_SKEW_SEC ||
+        !Number.isSafeInteger(seq) ||
+        seq <= 0 ||
         !NONCE_RE.test(nonce)
       ) {
-        return new Response("Invalid timestamp or nonce", { status: 401 });
+        return new Response("Invalid timestamp, sequence, or nonce", {
+          status: 401,
+        });
       }
       let payload;
       try {
@@ -86,27 +208,40 @@ export default {
           status: 400,
         });
       }
-      const expected = await hmacHex(secret, `${ts}.${nonce}.${origin}`);
+      if (
+        payload?.ts !== ts ||
+        payload?.seq !== seq ||
+        String(payload?.nonce || "") !== nonce
+      ) {
+        return new Response("Header and payload mismatch", { status: 400 });
+      }
+      const expected = await hmacHex(secret, `${ts}.${seq}.${nonce}.${origin}`);
       if (!timingSafeEqual(sig.toLowerCase(), expected)) {
         return new Response("Invalid signature", { status: 403 });
       }
-      const nonceKey = `${NONCE_PREFIX}${nonce.toLowerCase()}`;
-      if (await env.NEKO_GATE_KV.get(nonceKey)) {
-        return new Response("Replay detected", { status: 409 });
-      }
-      await env.NEKO_GATE_KV.put(nonceKey, ts, { expirationTtl: NONCE_TTL_SEC });
-      await env.NEKO_GATE_KV.put(ORIGIN_KEY, origin);
-      return Response.json({ ok: true, origin, updated_at: now });
+      return stub.fetch("https://gate.internal/_internal/origin", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ origin, ts, seq, nonce, now }),
+      });
     }
 
-    // Data plane: reverse proxy to the active Quick Tunnel origin
-    const origin = await env.NEKO_GATE_KV.get(ORIGIN_KEY);
+    // Data plane: read authoritative origin from Durable Object and reverse proxy
+    const originResp = await stub.fetch(
+      "https://gate.internal/_internal/origin",
+      { method: "GET" },
+    );
+    const originData = originResp.ok ? await originResp.json() : {};
+    const origin = String(originData?.origin || "");
     if (!origin || !TRY_CF_RE.test(origin)) {
       return new Response(
         "Neko host is currently reconnecting. Please refresh in a few seconds.",
         {
           status: 503,
-          headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "5" },
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Retry-After": "5",
+          },
         },
       );
     }
@@ -138,7 +273,10 @@ export default {
     // Rewrite upstream Location redirects back onto the fixed gateway host
     const location = respHeaders.get("Location");
     if (location && location.startsWith(origin)) {
-      respHeaders.set("Location", `${url.origin}${location.slice(origin.length)}`);
+      respHeaders.set(
+        "Location",
+        `${url.origin}${location.slice(origin.length)}`,
+      );
     }
     return new Response(upstreamResp.body, {
       status: upstreamResp.status,

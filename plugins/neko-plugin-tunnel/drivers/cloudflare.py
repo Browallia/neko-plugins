@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import inspect
 import json
 import os
 import re
@@ -23,10 +22,7 @@ class CloudflareDriver(SupervisedDriver):
     binary_name = "cloudflared"
     exposes_public_internet = True
     minimum_version = (2025, 4, 0)
-    install_hint = (
-        "macOS: brew install cloudflared。Linux: https://pkg.cloudflare.com/。"
-        "Windows: winget install --id Cloudflare.cloudflared"
-    )
+    install_hint = "macOS: brew install cloudflared。Linux: https://pkg.cloudflare.com/"
 
     def __init__(self, ctx, mode_id):
         self.ephemeral = mode_id == "cloudflare_quick"
@@ -53,16 +49,17 @@ class CloudflareDriver(SupervisedDriver):
                     "Cloudflare Tunnel Token 格式无效，请从 Cloudflare 后台复制"
                 ) from exc
 
-    def command(self, local_url, config, directory, *, use_logfile=True):
+    def command(self, local_url, config, directory):
         args = [
             "tunnel",
             "--config",
             str(directory / "config.yml"),
             "--no-autoupdate",
+            "--logfile",
+            str(directory / "cloudflared.log"),
+            "--protocol",
+            config["cloudflare_protocol"],
         ]
-        if use_logfile:
-            args.extend(["--logfile", str(directory / "cloudflared.log")])
-        args.extend(["--protocol", config["cloudflare_protocol"]])
         edge_ip = str(config.get("cloudflare_edge_ip_version") or "auto").strip()
         if edge_ip in {"4", "6"}:
             args.extend(["--edge-ip-version", edge_ip])
@@ -73,6 +70,8 @@ class CloudflareDriver(SupervisedDriver):
     async def run_once(self, local_url, config, count):
         if not self.ctx.services or not self.ctx.data_dir:
             raise PermanentError("需要 Neko PA 服务监督器")
+        if not hasattr(os, "mkfifo"):
+            raise PermanentError("当前平台尚不支持宿主 FIFO 隧道监督")
         self.ctx.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         runtime = self.ctx.data_dir / "runtime"
         runtime.mkdir(mode=0o700, exist_ok=True)
@@ -81,43 +80,23 @@ class CloudflareDriver(SupervisedDriver):
         with tempfile.TemporaryDirectory(prefix="cf-", dir=runtime) as temp:
             directory = Path(temp)
             (directory / "config.yml").write_text("{}\n", encoding="utf-8")
-            if hasattr(os, "mkfifo"):
-                fifo = directory / "cloudflared.log"
-                os.mkfifo(fifo, 0o600)
-                reader_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            fifo = directory / "cloudflared.log"
+            os.mkfifo(fifo, 0o600)
+            reader_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                # Keep a writer open so a delayed child open does not signal EOF.
+                keep_open = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                 try:
-                    # Keep a writer open so a delayed child open does not signal EOF.
-                    keep_open = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                    try:
-                        await self.run_logged(
-                            local_url, config, count, directory, reader_fd
-                        )
-                    finally:
-                        os.close(keep_open)
+                    await self.run_logged(
+                        local_url, config, count, directory, reader_fd
+                    )
                 finally:
-                    os.close(reader_fd)
-            else:
-                if self._supports_capture_output():
-                    await self.run_piped(local_url, config, count, directory)
-                else:
-                    await self.run_tailed_file(local_url, config, count, directory)
-
-    def _supports_capture_output(self) -> bool:
-        spawn_fn = getattr(self.ctx.services, "spawn", None)
-        if spawn_fn is None:
-            return False
-        try:
-            params = inspect.signature(spawn_fn).parameters
-        except (TypeError, ValueError):
-            return False
-        if "capture_output" in params:
-            return True
-        return any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+                    os.close(keep_open)
+            finally:
+                os.close(reader_fd)
 
     def _make_line_parser(self, config, ready, auth_failure, shared=None):
-        """Return an isolated per-stream line parser sharing only connection readiness state."""
+        """Return an isolated line parser sharing only connection readiness state."""
         state = shared if shared is not None else {"quick_url": "", "connected": False}
         pending = bytearray()
         truncated = False
@@ -161,193 +140,6 @@ class CloudflareDriver(SupervisedDriver):
 
         return feed
 
-    async def _drain_readers(self, readers: list[asyncio.Task]) -> None:
-        if not readers:
-            return
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*readers, return_exceptions=True), timeout=2.0
-            )
-        except TimeoutError:
-            for task in readers:
-                task.cancel()
-            await asyncio.gather(*readers, return_exceptions=True)
-
-    async def run_piped(self, local_url, config, count, directory):
-        """Windows / non-FIFO fallback: read stdout and stderr with independent line buffers."""
-        loop = asyncio.get_running_loop()
-        ready = loop.create_future()
-        auth_failure = loop.create_future()
-        shared = {"quick_url": "", "connected": False}
-
-        args, secret_env = self.command(local_url, config, directory, use_logfile=False)
-        process = None
-        exited = None
-        liveness = None
-        readers: list[asyncio.Task] = []
-        try:
-            process = await self.spawn(
-                config, args, secret_env=secret_env, capture_output=True
-            )
-
-            async def _pump(stream, feed):
-                if stream is None:
-                    return
-                while chunk := await stream.read(4096):
-                    feed(chunk)
-
-            for stream in (
-                getattr(process, "stderr", None),
-                getattr(process, "stdout", None),
-            ):
-                if stream is not None:
-                    stream_feed = self._make_line_parser(
-                        config, ready, auth_failure, shared=shared
-                    )
-                    readers.append(asyncio.create_task(_pump(stream, stream_feed)))
-
-            exited = asyncio.create_task(process.wait())
-            done, _ = await asyncio.wait(
-                {ready, exited, auth_failure},
-                timeout=25,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if exited in done:
-                await self._drain_readers(readers)
-            if auth_failure.done():
-                raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
-            if not done:
-                raise TimeoutError
-            if ready in done and exited not in done:
-                public_url = ready.result()
-                self.update("running", count=count, url=public_url)
-                liveness = asyncio.create_task(
-                    self.watch_liveness(public_url, config, is_private=False)
-                )
-                done, _ = await asyncio.wait(
-                    {exited, auth_failure, liveness},
-                    timeout=60,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    self.reset_retry_count()
-                    done, _ = await asyncio.wait(
-                        {exited, auth_failure, liveness},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                if exited.done():
-                    await self._drain_readers(readers)
-                if auth_failure.done():
-                    raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
-                if liveness.done() and not liveness.cancelled():
-                    reason = liveness.result()
-                    if reason:
-                        raise TimeoutError(reason)
-        finally:
-            try:
-                if liveness:
-                    liveness.cancel()
-                    await asyncio.gather(liveness, return_exceptions=True)
-                if process:
-                    await process.stop()
-                if exited:
-                    await exited
-            finally:
-                for task in readers:
-                    task.cancel()
-                if readers:
-                    await asyncio.gather(*readers, return_exceptions=True)
-                ready.cancel()
-                auth_failure.cancel()
-
-    async def run_tailed_file(self, local_url, config, count, directory):
-        """Windows fallback for hosts whose ServiceSupervisor.spawn lacks capture_output."""
-        loop = asyncio.get_running_loop()
-        ready = loop.create_future()
-        auth_failure = loop.create_future()
-        feed = self._make_line_parser(config, ready, auth_failure)
-        log_path = directory / "cloudflared.log"
-        log_path.touch(mode=0o600, exist_ok=True)
-        offset = 0
-
-        def drain() -> bool:
-            nonlocal offset
-            try:
-                with log_path.open("rb") as fh:
-                    fh.seek(offset)
-                    chunk = fh.read(8192)
-                    offset = fh.tell()
-            except OSError:
-                return False
-            return feed(chunk) if chunk else False
-
-        async def _tail_loop() -> None:
-            while True:
-                while drain():
-                    pass
-                await asyncio.sleep(0.05)
-
-        args, secret_env = self.command(local_url, config, directory, use_logfile=True)
-        process = None
-        exited = None
-        liveness = None
-        tailer = asyncio.create_task(_tail_loop())
-        try:
-            process = await self.spawn(config, args, secret_env=secret_env)
-            exited = asyncio.create_task(process.wait())
-            done, _ = await asyncio.wait(
-                {ready, exited, auth_failure},
-                timeout=25,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if exited in done:
-                while drain():
-                    pass
-            if auth_failure.done():
-                raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
-            if not done:
-                raise TimeoutError
-            if ready in done and exited not in done:
-                public_url = ready.result()
-                self.update("running", count=count, url=public_url)
-                liveness = asyncio.create_task(
-                    self.watch_liveness(public_url, config, is_private=False)
-                )
-                done, _ = await asyncio.wait(
-                    {exited, auth_failure, liveness},
-                    timeout=60,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    self.reset_retry_count()
-                    done, _ = await asyncio.wait(
-                        {exited, auth_failure, liveness},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                if exited.done():
-                    while drain():
-                        pass
-                if auth_failure.done():
-                    raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
-                if liveness.done() and not liveness.cancelled():
-                    reason = liveness.result()
-                    if reason:
-                        raise TimeoutError(reason)
-        finally:
-            try:
-                if liveness:
-                    liveness.cancel()
-                    await asyncio.gather(liveness, return_exceptions=True)
-                if process:
-                    await process.stop()
-                if exited:
-                    await exited
-            finally:
-                tailer.cancel()
-                await asyncio.gather(tailer, return_exceptions=True)
-                ready.cancel()
-                auth_failure.cancel()
-
     async def run_logged(self, local_url, config, count, directory, reader_fd):
         loop = asyncio.get_running_loop()
         ready = loop.create_future()
@@ -384,20 +176,34 @@ class CloudflareDriver(SupervisedDriver):
             if ready in done and exited not in done:
                 public_url = ready.result()
                 self.update("running", count=count, url=public_url)
+                probe_enabled = (
+                    float(config.get("e2e_probe_interval_sec", 30)) > 0
+                    and getattr(self.ctx, "http", None) is not None
+                )
                 liveness = asyncio.create_task(
-                    self.watch_liveness(public_url, config, is_private=False)
+                    self.watch_liveness(
+                        local_url, public_url, config, is_private=False
+                    )
                 )
-                done, _ = await asyncio.wait(
-                    {exited, auth_failure, liveness},
-                    timeout=60,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    self.reset_retry_count()
+                if probe_enabled:
+                    # Retry budget resets only after watch_liveness confirms verified Neko health.
                     done, _ = await asyncio.wait(
                         {exited, auth_failure, liveness},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                else:
+                    done, _ = await asyncio.wait(
+                        {exited, auth_failure, liveness},
+                        timeout=self._healthy_reset_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        self._budget_reset_ready = True
+                        self.reset_retry_count()
+                        done, _ = await asyncio.wait(
+                            {exited, auth_failure, liveness},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
                 if exited.done():
                     while drain():
                         pass

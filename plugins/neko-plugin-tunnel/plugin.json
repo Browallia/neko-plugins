@@ -8,7 +8,7 @@
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.5.0",
+  "min_pa_version": "1.6.0",
   "runtime": {
     "type": "python_inproc",
     "entry": "plugin:TunnelPlugin",
@@ -327,5 +327,9 @@
         }
       ]
     }
-  ]
+  ],
+  "docs": {
+    "entry": "docs/index.md",
+    "title": "家庭主机远程连接配置指南"
+  }
 }

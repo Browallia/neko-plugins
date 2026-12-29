@@ -1,4 +1,4 @@
-"""Regression tests for tunnel v0.3.0 Windows piped I/O, resilience, and gateway sync."""
+"""Regression tests for tunnel v0.3.0 health probing, finite retry budgets, and gateway sync."""
 
 from __future__ import annotations
 
@@ -10,189 +10,269 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-from conftest import TUNNEL, TUNNEL_TOKEN, enable, new_host
+from conftest import TUNNEL, enable, new_host
+
+from neko_plugin_sdk import PluginHttpError, PluginHttpLimitError
 
 TUNNEL_DIR = Path(__file__).resolve().parents[1] / "plugins" / "neko-plugin-tunnel"
 
 
-def _load_cloudflare_module():
+def _load_drivers():
     if str(TUNNEL_DIR) not in sys.path:
         sys.path.insert(0, str(TUNNEL_DIR))
     spec = importlib.util.spec_from_file_location(
         "neko_tunnel_cf_test", TUNNEL_DIR / "drivers" / "cloudflare.py"
     )
     assert spec and spec.loader
+    import drivers as drv_pkg
     import drivers.cloudflare as cf
 
-    return cf
+    return drv_pkg, cf
 
 
-class _FakeProcess:
-    def __init__(
-        self,
-        stderr_chunks: list[bytes],
-        stdout_chunks: list[bytes] | None = None,
-        exit_code: int = 0,
-    ):
-        self.stdout = asyncio.StreamReader()
-        self.stderr = asyncio.StreamReader()
-        self._exit_code = exit_code
-        self._stopped = asyncio.Event()
-        self._stderr_chunks = stderr_chunks
-        self._stdout_chunks = stdout_chunks or []
-        self.returncode: int | None = None
+class _FakeStreamResp:
+    def __init__(self, status_code: int, *, json_body=None, headers=None, json_error=False):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._json_body = json_body
+        self._json_error = json_error
 
-    def start_feed(self):
-        async def _feed(stream, chunks):
-            for chunk in chunks:
-                stream.feed_data(chunk)
-                await asyncio.sleep(0.005)
-            stream.feed_eof()
+    async def json(self):
+        if self._json_error:
+            raise ValueError("not json")
+        return self._json_body
 
-        asyncio.create_task(_feed(self.stderr, self._stderr_chunks))
-        asyncio.create_task(_feed(self.stdout, self._stdout_chunks))
+    async def __aenter__(self):
+        return self
 
-    async def wait(self):
-        await self._stopped.wait()
-        self.returncode = self._exit_code
-        return self._exit_code
-
-    async def stop(self):
-        self._stopped.set()
+    async def __aexit__(self, *_a):
+        return False
 
 
-def test_cloudflare_piped_mode_parses_quick_url_and_isolates_stdout_stderr_buffers(tmp_path):
-    """Interleaved partial chunks on stdout and stderr must never tear or corrupt lines."""
-    cf = _load_cloudflare_module()
+class _RoutingHttp:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def stream(self, method, url, **kwargs):
+        res = self._handler(method, url, kwargs)
+        if isinstance(res, Exception):
+            raise res
+        return res
+
+
+def test_default_probe_preserves_finite_retry_limit_and_quick_url_cap(monkeypatch):
+    """P1-4 regression: default 30s/2-fail probe must NOT reset retry budget at 60s when unhealthy."""
+    drv_pkg, cf = _load_drivers()
+    clock = {"mono": 1000.0, "wall": 1700000000.0}
+    orig_sleep = asyncio.sleep
+
+    async def fake_sleep(dt: float):
+        clock["mono"] += dt
+        clock["wall"] += dt
+        await orig_sleep(0)
+
+    monkeypatch.setattr(drv_pkg.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(drv_pkg.time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(drv_pkg.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(drv_pkg, "local_outbound_ipv4", lambda: "192.168.1.10")
+
+    def http_handler(_method, url, _kw):
+        if url.startswith("http://127.0.0.1:"):
+            return _FakeStreamResp(200, json_body={"status": "ok", "draining_for_restart": False})
+        # Public tunnel perpetually fails with 530 (Cloudflare 1033)
+        return _FakeStreamResp(530)
+
+    class _SimCloudflareDriver(cf.CloudflareDriver):
+        def __init__(self, ctx, mode_id):
+            super().__init__(ctx, mode_id)
+            self.created_urls: list[str] = []
+
+        async def run_once(self, local_url, config, count):
+            url = f"https://quick-{len(self.created_urls) + 1}.trycloudflare.com"
+            self.created_urls.append(url)
+            self.update("running", count=count, url=url)
+            reason = await self.watch_liveness(local_url, url, config, is_private=False)
+            if reason:
+                raise TimeoutError(reason)
+
     states = []
-    logs = []
 
     async def run():
-        fake_proc = _FakeProcess(
-            stderr_chunks=[
-                b"2026-01-01 Quick Tunnel https://win-pipe-",
-                b"test.trycloudflare.com\r\n",
-                b"2026-01-01 Registered tunnel connection\r\n",
-            ],
-            stdout_chunks=[
-                b"stdout-partial-",
-                b"complete-line\r\n",
-            ],
-        )
-
-        class _FakeServices:
-            def resolve_binary(self, binary, *, binary_path=None):
-                return binary_path or f"C:\\tools\\{binary}.exe"
-
-            async def spawn(
-                self,
-                binary,
-                args=(),
-                *,
-                secret_env=None,
-                binary_path=None,
-                capture_output=False,
-            ):
-                assert capture_output is True
-                assert "--logfile" not in args
-                assert "--edge-ip-version" in args and "4" in args
-                fake_proc.start_feed()
-                return fake_proc
-
-        ctx = SimpleNamespace(
-            services=_FakeServices(),
-            data_dir=tmp_path,
-            spawn_allowed=frozenset({"cloudflared"}),
-            config={
-                "cloudflare_protocol": "http2",
-                "cloudflare_edge_ip_version": "4",
-                "acknowledge_quick_ephemeral": True,
-                "e2e_probe_interval_sec": 0,
-            },
-            secrets={},
-        )
-        driver = cf.CloudflareDriver(ctx, "cloudflare_quick")
-        driver.on_state = lambda s: (
-            states.append(s),
-            asyncio.create_task(fake_proc.stop()) if s.phase == "running" else None,
-        )
-        driver.on_log = logs.append
-        await driver.run_piped(
-            "http://127.0.0.1:8000",
-            ctx.config,
-            0,
-            tmp_path,
-        )
-
-    asyncio.run(run())
-    assert any(
-        s.phase == "running" and s.public_url == "https://win-pipe-test.trycloudflare.com"
-        for s in states
-    )
-    assert any(line == "stdout-partial-complete-line" for line in logs)
-    assert any("Registered tunnel connection" in line for line in logs)
-
-
-def test_cloudflare_piped_mode_detects_bad_token(tmp_path):
-    cf = _load_cloudflare_module()
-
-    async def run():
-        fake_proc = _FakeProcess(
-            [b"Provided Tunnel token is not valid\r\n"],
-            exit_code=1,
-        )
-
-        class _FakeServices:
-            async def spawn(
-                self,
-                binary,
-                args=(),
-                *,
-                secret_env=None,
-                binary_path=None,
-                capture_output=False,
-            ):
-                assert secret_env == {"TUNNEL_TOKEN": "cloudflare_tunnel_token"}
-                fake_proc.start_feed()
-                return fake_proc
-
-        ctx = SimpleNamespace(
-            services=_FakeServices(),
-            data_dir=tmp_path,
-            spawn_allowed=frozenset({"cloudflared"}),
-            config={
-                "cloudflare_protocol": "auto",
-                "cloudflare_public_hostname": "https://neko.example.com",
-            },
-            secrets={"cloudflare_tunnel_token": TUNNEL_TOKEN},
-        )
-        driver = cf.CloudflareDriver(ctx, "cloudflare_named")
-        driver.on_state = lambda _s: None
+        ctx = SimpleNamespace(http=_RoutingHttp(http_handler))
+        driver = _SimCloudflareDriver(ctx, "cloudflare_quick")
+        driver.on_state = states.append
         driver.on_log = lambda _l: None
+        await driver.supervise(
+            "http://127.0.0.1:8000",
+            {
+                "max_restart_attempts": 1,
+                "e2e_probe_interval_sec": 30,
+                "e2e_probe_fail_threshold": 2,
+            },
+        )
+        return driver
 
-        with pytest.raises(cf.PermanentError, match="Tunnel Token"):
-            await driver.run_piped(
-                "http://127.0.0.1:8000",
-                ctx.config,
-                0,
-                tmp_path,
+    driver = asyncio.run(run())
+    reconnect_counts = [s.restart_count for s in states if s.phase == "reconnecting"]
+    assert reconnect_counts == [1], reconnect_counts
+    assert states[-1].phase == "degraded"
+    assert states[-1].restart_count == 1
+    assert len(driver.created_urls) == 2
+
+
+def test_confirmed_healthy_uptime_resets_retry_budget(monkeypatch):
+    """Retry budget resets only after verified Neko /api/health responses stay healthy for >=60s."""
+    drv_pkg, cf = _load_drivers()
+    clock = {"mono": 5000.0, "wall": 1700000000.0}
+    orig_sleep = asyncio.sleep
+
+    async def fake_sleep(dt: float):
+        clock["mono"] += dt
+        clock["wall"] += dt
+        await orig_sleep(0)
+
+    monkeypatch.setattr(drv_pkg.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(drv_pkg.time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(drv_pkg.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(drv_pkg, "local_outbound_ipv4", lambda: "192.168.1.10")
+
+    probe_calls = {"remote": 0}
+
+    def http_handler(_method, url, _kw):
+        if url.startswith("http://127.0.0.1:"):
+            return _FakeStreamResp(200, json_body={"status": "ok"})
+        probe_calls["remote"] += 1
+        # 3 healthy probes (t=30, 60, 90 -> 60s since first confirmation at t=30), then connector fails
+        if probe_calls["remote"] <= 3:
+            return _FakeStreamResp(200, json_body={"status": "ok"})
+        return _FakeStreamResp(502)
+
+    states = []
+
+    async def run():
+        ctx = SimpleNamespace(http=_RoutingHttp(http_handler))
+        driver = cf.CloudflareDriver(ctx, "cloudflare_named")
+        driver.on_state = states.append
+        driver.on_log = lambda _l: None
+        driver.update("running", count=1, url="https://neko.example.com")
+        reason = await driver.watch_liveness(
+            "http://127.0.0.1:8000",
+            "https://neko.example.com",
+            {"e2e_probe_interval_sec": 30, "e2e_probe_fail_threshold": 2},
+        )
+        assert "连续 2 次失败" in reason
+        return driver
+
+    driver = asyncio.run(run())
+    # Must have called reset_retry_count() once confirmed healthy for >=60s
+    assert any(s.phase == "running" and s.restart_count == 0 for s in states)
+    # After the later failure, confirmed state was cleared again
+    assert driver._budget_reset_ready is False
+
+
+def test_probe_classifies_neko_access_wrong_origin_draining_and_local_faults(monkeypatch):
+    """P1-4 & P2-1: distinguish verified Neko health, Access redirects, wrong origins, host draining, and local faults."""
+    drv_pkg, cf = _load_drivers()
+
+    async def check_public(resp):
+        driver = cf.CloudflareDriver(SimpleNamespace(http=_RoutingHttp(lambda *_: resp)), "cloudflare_named")
+        return await driver.probe_public_health("https://neko.example.com")
+
+    async def run():
+        # Verified Neko JSON
+        assert (await check_public(_FakeStreamResp(200, json_body={"status": "ok"}))).kind == "healthy"
+        # Wrong site returning HTML 200 or unrelated JSON must NOT be treated as healthy
+        assert (await check_public(_FakeStreamResp(200, json_error=True))).kind == "wrong_origin"
+        assert (await check_public(_FakeStreamResp(200, json_body={"hello": "world"}))).kind == "wrong_origin"
+        # Cloudflare Access redirect & Access challenge headers classified separately
+        assert (
+            await check_public(
+                _FakeStreamResp(
+                    302,
+                    headers={"Location": "https://org.cloudflareaccess.com/cdn-cgi/access/login"},
+                )
             )
+        ).kind == "access_protected"
+        assert (
+            await check_public(
+                _FakeStreamResp(403, headers={"cf-mitigated": "challenge"})
+            )
+        ).kind == "access_protected"
+        # Remote Neko draining returns 503 {"status": "draining"}
+        assert (
+            await check_public(_FakeStreamResp(503, json_body={"status": "draining"}))
+        ).kind == "host_draining"
+        # Generic 502/530 -> connector_failed; response-limit error -> local_fault
+        assert (await check_public(_FakeStreamResp(530))).kind == "connector_failed"
+        assert (await check_public(PluginHttpLimitError("too large"))).kind == "local_fault"
+
+        # Now verify watch_liveness skips rebuilds on Access, host draining, and local faults
+        clock = {"mono": 100.0, "wall": 1700000000.0}
+        orig_sleep = asyncio.sleep
+
+        async def fake_sleep(dt: float):
+            clock["mono"] += dt
+            clock["wall"] += dt
+            await orig_sleep(0)
+
+        monkeypatch.setattr(drv_pkg.time, "monotonic", lambda: clock["mono"])
+        monkeypatch.setattr(drv_pkg.time, "time", lambda: clock["wall"])
+        monkeypatch.setattr(drv_pkg.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(drv_pkg, "local_outbound_ipv4", lambda: "192.168.1.10")
+
+        step = {"n": 0}
+
+        def scripted_http(_method, url, _kw):
+            if url.startswith("http://127.0.0.1:"):
+                # Step 2: local host draining; Step 3: local host unreachable; Step 4+: healthy
+                if step["n"] == 2:
+                    return _FakeStreamResp(200, json_body={"status": "ok", "draining_for_restart": True})
+                if step["n"] == 3:
+                    return PluginHttpError("connection refused")
+                return _FakeStreamResp(200, json_body={"status": "ok"})
+            step["n"] += 1
+            if step["n"] == 1:
+                return _FakeStreamResp(
+                    302,
+                    headers={"Location": "https://org.cloudflareaccess.com/login"},
+                )
+            return _FakeStreamResp(502)
+
+        seen_states = []
+        driver = cf.CloudflareDriver(SimpleNamespace(http=_RoutingHttp(scripted_http)), "cloudflare_named")
+        driver.on_state = seen_states.append
+        driver.on_log = lambda _l: None
+        driver.update("running", count=0, url="https://neko.example.com")
+        reason = await driver.watch_liveness(
+            "http://127.0.0.1:8000",
+            "https://neko.example.com",
+            {"e2e_probe_interval_sec": 30, "e2e_probe_fail_threshold": 2},
+        )
+        assert "连续 2 次失败" in reason
+        # Step 1 (Access), Step 2 (local draining), Step 3 (local fault) did NOT count;
+        # only Steps 4 and 5 triggered the threshold=2 rebuild!
+        assert step["n"] == 5
+        assert any("Cloudflare Access" in s.probe_notice for s in seen_states)
 
     asyncio.run(run())
 
 
-def test_tunnel_reset_retry_count_does_not_cancel_debounce_and_signs_gateway_with_nonce(root):
+def test_tunnel_gateway_retries_in_session_and_resyncs_on_secret_change(root):
+    """P2-2: decouple event dedup from gateway sync, retry boundedly in-session, and react to secret updates."""
+
     async def check():
         host = await new_host(root)
         try:
             plugin = await enable(host, TUNNEL)
+            plugin._gateway_retry_delays = (0.02, 0.02)
             gateway_requests = []
+            outcomes = [503, 200, 200]
 
             class _FakeHttp:
                 async def request(self, method, url, *, json=None, headers=None, **_kw):
                     gateway_requests.append((method, url, json, headers))
-                    return SimpleNamespace(status_code=200, text='{"ok":true}')
+                    code = outcomes.pop(0) if outcomes else 200
+                    return SimpleNamespace(status_code=code, text='{"ok":true}')
 
             emitted = []
             plugin.ctx.http = _FakeHttp()
@@ -202,28 +282,29 @@ def test_tunnel_reset_retry_count_does_not_cancel_debounce_and_signs_gateway_wit
             plugin.ctx.config = {
                 **plugin.ctx.config,
                 "mode": "cloudflare_quick",
-                "online_debounce_sec": 0.08,
+                "online_debounce_sec": 0.03,
                 "origin_gateway_url": "https://neko-gate.example.workers.dev",
             }
-            plugin.ctx.secrets = {
-                "origin_gateway_secret": "super-secret-gateway-key-1234567890"
-            }
+            secret_v1 = "super-secret-gateway-key-1234567890"
+            plugin.ctx.secrets = {"origin_gateway_secret": secret_v1}
+            plugin.gateway_secret_digest = plugin._secret_digest("origin_gateway_secret")
 
             state_cls = type(plugin.state)
-            # First transition to running starts debounce task
             plugin.update(
                 state_cls(
                     phase="running",
                     mode="cloudflare_quick",
                     public_url="https://abc123.trycloudflare.com",
                     ephemeral=True,
-                    restart_count=2,
+                    restart_count=1,
+                    probe_notice="Cloudflare Access 提示",
                 )
             )
+            assert any("Cloudflare Access" in a["text"] for a in plugin.alerts())
+
             first_task = plugin._debounce_task
             assert first_task is not None and not first_task.done()
-
-            # Simulating reset_retry_count() updating restart_count=0 on the same running URL
+            # Simulating reset_retry_count() on same running URL must not cancel debounce
             plugin.update(
                 state_cls(
                     phase="running",
@@ -234,123 +315,48 @@ def test_tunnel_reset_retry_count_does_not_cancel_debounce_and_signs_gateway_wit
                 )
             )
             assert plugin._debounce_task is first_task
-            assert not first_task.cancelled()
 
             await asyncio.sleep(0.15)
-            assert len(gateway_requests) == 1
-            method, url, body, headers = gateway_requests[0]
-            assert method == "PUT"
-            assert url == "https://neko-gate.example.workers.dev/_gate/origin"
-            ts = headers["X-Neko-Timestamp"]
-            nonce = headers["X-Neko-Nonce"]
-            assert len(nonce) == 32
-            assert body["nonce"] == nonce
+            # Attempt 1 failed (503) -> emitted raw URL fallback; Attempt 2 succeeded (200) -> emitted stable_url!
+            assert len(gateway_requests) == 2
+            seq1 = gateway_requests[0][2]["seq"]
+            seq2 = gateway_requests[1][2]["seq"]
+            assert seq2 > seq1
+            _, url2, body2, hdrs2 = gateway_requests[1]
+            assert url2 == "https://neko-gate.example.workers.dev/_gate/origin"
             expected_sig = hmac.new(
-                b"super-secret-gateway-key-1234567890",
-                f"{ts}.{nonce}.https://abc123.trycloudflare.com".encode(),
+                secret_v1.encode(),
+                f"{hdrs2['X-Neko-Timestamp']}.{hdrs2['X-Neko-Seq']}.{hdrs2['X-Neko-Nonce']}.https://abc123.trycloudflare.com".encode(),
                 hashlib.sha256,
             ).hexdigest()
-            assert headers["X-Neko-Signature"] == expected_sig
-            assert len(emitted) == 1
-            assert emitted[0][0] == "tunnel.online"
-            assert emitted[0][1]["stable_url"] == "https://neko-gate.example.workers.dev"
-            assert emitted[0][1]["ephemeral"] is False
+            assert hdrs2["X-Neko-Signature"] == expected_sig
+            assert body2["seq"] == int(hdrs2["X-Neko-Seq"])
+            assert len(emitted) == 2
+            assert "stable_url" not in emitted[0][1]
+            assert emitted[1][1]["stable_url"] == "https://neko-gate.example.workers.dev"
             assert plugin.effective_access_url() == (
                 "https://neko-gate.example.workers.dev",
                 False,
             )
+
+            # Rotating origin_gateway_secret triggers live resync WITHOUT stopping the running tunnel
+            secret_v2 = "rotated-secret-gateway-key-9876543210"
+            old_cfg = dict(plugin.ctx.config)
+            plugin.ctx.secrets = {"origin_gateway_secret": secret_v2}
+            await plugin.on_config_changed(old_cfg, dict(old_cfg))
+            await asyncio.sleep(0.08)
+            assert plugin.state.phase == "running"
+            assert len(gateway_requests) == 3
+            _, _, body3, hdrs3 = gateway_requests[2]
+            assert body3["seq"] > seq2
+            expected_sig_v2 = hmac.new(
+                secret_v2.encode(),
+                f"{hdrs3['X-Neko-Timestamp']}.{hdrs3['X-Neko-Seq']}.{hdrs3['X-Neko-Nonce']}.https://abc123.trycloudflare.com".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            assert hdrs3["X-Neko-Signature"] == expected_sig_v2
         finally:
             await host.close()
 
     asyncio.run(check())
 
-
-def test_probe_public_health_treats_access_redirects_as_healthy_and_5xx_as_dead(tmp_path):
-    cf = _load_cloudflare_module()
-
-    class _FakeStreamResp:
-        def __init__(self, code: int):
-            self.status_code = code
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            return False
-
-    class _FakeHttp:
-        def __init__(self, code: int):
-            self.code = code
-
-        def stream(self, *_a, **_kw):
-            return _FakeStreamResp(self.code)
-
-    async def check():
-        for healthy_code in (200, 302, 401, 403):
-            driver = cf.CloudflareDriver(SimpleNamespace(http=_FakeHttp(healthy_code)), "cloudflare_named")
-            ok, _ = await driver.probe_public_health("https://neko.example.com")
-            assert ok is True, healthy_code
-        for dead_code in (502, 503, 504, 530):
-            driver = cf.CloudflareDriver(SimpleNamespace(http=_FakeHttp(dead_code)), "cloudflare_named")
-            ok, _ = await driver.probe_public_health("https://neko.example.com")
-            assert ok is False, dead_code
-
-    asyncio.run(check())
-
-
-def test_cloudflare_tailed_file_fallback_when_host_spawn_lacks_capture_output(tmp_path):
-    cf = _load_cloudflare_module()
-    states = []
-
-    async def run():
-        stopped = asyncio.Event()
-
-        class _LegacyProc:
-            async def wait(self):
-                await stopped.wait()
-                return 0
-
-            async def stop(self):
-                stopped.set()
-
-        class _LegacyServices:
-            async def spawn(self, binary, args=(), *, secret_env=None, binary_path=None):
-                assert "--logfile" in args
-                log_file = Path(args[args.index("--logfile") + 1])
-
-                async def _write():
-                    await asyncio.sleep(0.02)
-                    log_file.write_text(
-                        "2026-01-01 Quick Tunnel https://tail-fallback.trycloudflare.com\n"
-                        "2026-01-01 Registered tunnel connection\n",
-                        encoding="utf-8",
-                    )
-
-                asyncio.create_task(_write())
-                return _LegacyProc()
-
-        ctx = SimpleNamespace(
-            services=_LegacyServices(),
-            data_dir=tmp_path,
-            spawn_allowed=frozenset({"cloudflared"}),
-            config={
-                "cloudflare_protocol": "auto",
-                "acknowledge_quick_ephemeral": True,
-                "e2e_probe_interval_sec": 0,
-            },
-            secrets={},
-        )
-        driver = cf.CloudflareDriver(ctx, "cloudflare_quick")
-        assert driver._supports_capture_output() is False
-        driver.on_state = lambda s: (
-            states.append(s),
-            stopped.set() if s.phase == "running" else None,
-        )
-        driver.on_log = lambda _l: None
-        await driver.run_tailed_file("http://127.0.0.1:8000", ctx.config, 0, tmp_path)
-
-    asyncio.run(run())
-    assert any(
-        s.phase == "running" and s.public_url == "https://tail-fallback.trycloudflare.com"
-        for s in states
-    )

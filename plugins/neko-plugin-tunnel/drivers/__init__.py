@@ -15,6 +15,14 @@ from neko_plugin_sdk import PluginHttpError, PluginHttpLimitError
 TunnelPhase = Literal[
     "stopped", "starting", "running", "reconnecting", "degraded", "error"
 ]
+ProbeKind = Literal[
+    "healthy",
+    "host_draining",
+    "access_protected",
+    "wrong_origin",
+    "local_fault",
+    "connector_failed",
+]
 TOKEN_FIELD = "cloudflare_tunnel_token"
 PROBE_TIMEOUT = 5
 DNS_NAME = re.compile(
@@ -51,6 +59,12 @@ class EnvCheckResult:
 
 
 @dataclass(frozen=True)
+class ProbeOutcome:
+    kind: ProbeKind
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class TunnelState:
     phase: TunnelPhase
     mode: str
@@ -59,6 +73,7 @@ class TunnelState:
     started_at: float | None = None
     restart_count: int = 0
     last_error: str = ""
+    probe_notice: str = ""
 
 
 class TunnelDriver(Protocol):
@@ -101,12 +116,16 @@ class SupervisedDriver:
     _probe_tick_sec = 5.0
     _resume_jump_sec = 15.0
     _backoff_cap_sec = 60.0
+    _healthy_reset_sec = 60.0
 
     def __init__(self, ctx, mode_id):
         self.ctx = ctx
         self.mode_id = mode_id
         self.state = TunnelState("stopped", mode_id, ephemeral=self.ephemeral)
         self.task = None
+        self._e2e_probe_active = False
+        self._health_confirmed_at: float | None = None
+        self._budget_reset_ready = False
 
     def current_state(self):
         return self.state
@@ -191,13 +210,63 @@ class SupervisedDriver:
         self.update("starting")
         self.task = asyncio.create_task(self.supervise(local_url, config))
 
+    def set_probe_notice(self, notice: str) -> None:
+        if self.state.probe_notice != notice:
+            self.state = replace(self.state, probe_notice=notice)
+            self.on_state(self.state)
+
+    @staticmethod
+    def _is_access_response(status: int, headers: Mapping[str, str]) -> bool:
+        lower = {str(k).lower(): str(v) for k, v in headers.items()}
+        if 300 <= status < 400:
+            loc_host = (urlsplit(lower.get("location", "")).hostname or "").lower()
+            if loc_host.endswith(".cloudflareaccess.com") or loc_host == "cloudflareaccess.com":
+                return True
+        if status in (301, 302, 303, 307, 308, 401, 403):
+            if any(k.startswith("cf-access") for k in lower) or lower.get("cf-mitigated"):
+                return True
+            if "cloudflareaccess" in lower.get("www-authenticate", "").lower():
+                return True
+        return False
+
+    async def probe_local_health(
+        self, local_url: str, *, timeout: float = 3.0
+    ) -> ProbeOutcome:
+        """Check local Neko /api/health to distinguish host draining or local faults from connector errors."""
+        http = getattr(self.ctx, "http", None)
+        if http is None or not local_url:
+            return ProbeOutcome("healthy", "skip")
+        try:
+            async with http.stream(
+                "GET",
+                f"{local_url.rstrip('/')}/api/health",
+                timeout=timeout,
+                max_response_bytes=8192,
+                allow_loopback=True,
+            ) as response:
+                status = response.status_code
+                try:
+                    body = await response.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and (
+                    body.get("status") == "draining"
+                    or body.get("draining_for_restart") is True
+                ):
+                    return ProbeOutcome("host_draining", f"本机宿主排空中（HTTP {status}）")
+                if status == 200 and isinstance(body, dict) and body.get("status") == "ok":
+                    return ProbeOutcome("healthy", "ok")
+                return ProbeOutcome("local_fault", f"本机健康接口异常（HTTP {status}）")
+        except (PluginHttpError, PluginHttpLimitError, OSError, TimeoutError, ValueError) as exc:
+            return ProbeOutcome("local_fault", f"本机健康检查失败（{exc.__class__.__name__}）")
+
     async def probe_public_health(
         self, url: str, *, is_private: bool = False, timeout: float = 8.0
-    ) -> tuple[bool, str]:
-        """Active anonymous E2E probe against <public_url>/api/health."""
+    ) -> ProbeOutcome:
+        """Active anonymous E2E probe against <public_url>/api/health with structured payload validation."""
         http = getattr(self.ctx, "http", None)
         if http is None or not url:
-            return True, "skip"
+            return ProbeOutcome("healthy", "skip")
         try:
             async with http.stream(
                 "GET",
@@ -206,25 +275,61 @@ class SupervisedDriver:
                 max_response_bytes=4096,
                 allow_private=is_private,
             ) as response:
-                # 200 confirms Neko directly; 3xx/401/403 confirm the tunnel reached
-                # an auth boundary (e.g. Cloudflare Access) rather than a 502/530 dead tunnel.
-                if response.status_code in {200, 301, 302, 303, 307, 308, 401, 403}:
-                    return True, f"HTTP {response.status_code}"
-                return False, f"HTTP {response.status_code}"
-        except (PluginHttpError, PluginHttpLimitError, OSError, TimeoutError, ValueError) as exc:
-            return False, exc.__class__.__name__
+                status = response.status_code
+                headers = getattr(response, "headers", None) or {}
+                if self._is_access_response(status, headers):
+                    return ProbeOutcome(
+                        "access_protected",
+                        f"Cloudflare Access 拦截（HTTP {status}）",
+                    )
+                if status == 200:
+                    try:
+                        body = await response.json()
+                    except ValueError:
+                        body = None
+                    if isinstance(body, dict) and body.get("status") == "ok":
+                        return ProbeOutcome("healthy", "ok")
+                    if isinstance(body, dict) and body.get("status") == "draining":
+                        return ProbeOutcome("host_draining", "宿主正在排空")
+                    return ProbeOutcome(
+                        "wrong_origin",
+                        "HTTP 200 响应不符合 Neko /api/health 结构",
+                    )
+                if status == 503:
+                    try:
+                        body = await response.json()
+                    except ValueError:
+                        body = None
+                    if isinstance(body, dict) and body.get("status") == "draining":
+                        return ProbeOutcome("host_draining", "宿主正在排空")
+                    return ProbeOutcome("connector_failed", "HTTP 503")
+                if status >= 500:
+                    return ProbeOutcome("connector_failed", f"HTTP {status}")
+                return ProbeOutcome("wrong_origin", f"HTTP {status}")
+        except (PluginHttpLimitError, ValueError) as exc:
+            return ProbeOutcome("local_fault", exc.__class__.__name__)
+        except (PluginHttpError, OSError, TimeoutError) as exc:
+            return ProbeOutcome("connector_failed", exc.__class__.__name__)
 
     async def watch_liveness(
-        self, url: str, config: Mapping, *, is_private: bool = False
+        self,
+        local_url: str,
+        url: str,
+        config: Mapping,
+        *,
+        is_private: bool = False,
     ) -> str:
-        """Continuously detect zombie/1033 tunnels, OS sleep/resume jumps, and NIC/VPN switches.
+        """Continuously detect connector failures, OS sleep/resume jumps, and NIC switches.
 
-        Returns a non-empty failure reason only when the tunnel must be killed and rebuilt.
+        Only confirms health (and unlocks retry-budget reset) on verified Neko JSON responses.
+        Separately reports Cloudflare Access interception and skips rebuilds during host draining
+        or local probe faults.
         """
         interval = float(config.get("e2e_probe_interval_sec", 30))
         if interval <= 0 or getattr(self.ctx, "http", None) is None or not url:
             await asyncio.Future()
             return ""
+        self._e2e_probe_active = True
         threshold = max(1, int(config.get("e2e_probe_fail_threshold", 2)))
         failures = 0
         last_wall = time.time()
@@ -257,22 +362,87 @@ class SupervisedDriver:
                 with suppress(Exception):
                     self.on_log(fast_reason)
 
-            ok, detail = await self.probe_public_health(url, is_private=is_private)
-            next_probe_at = time.monotonic() + interval
-            if ok:
+            outcome = await self.probe_public_health(url, is_private=is_private)
+            probe_done_mono = time.monotonic()
+            next_probe_at = probe_done_mono + interval
+
+            if outcome.kind == "healthy":
                 failures = 0
+                self.set_probe_notice("")
+                if self._health_confirmed_at is None:
+                    self._health_confirmed_at = probe_done_mono
+                if probe_done_mono - self._health_confirmed_at >= self._healthy_reset_sec:
+                    self._budget_reset_ready = True
+                    self.reset_retry_count()
                 continue
+
+            if outcome.kind == "host_draining":
+                failures = 0
+                with suppress(Exception):
+                    self.on_log("宿主正在排空或重启，暂停公网探活重建")
+                continue
+
+            if outcome.kind == "access_protected":
+                failures = 0
+                notice = (
+                    f"公网地址受 Cloudflare Access 访问控制保护（{outcome.detail}），"
+                    "匿名探活无法验证 Neko 健康接口，已跳过自动重建。"
+                )
+                if self.state.probe_notice != notice:
+                    with suppress(Exception):
+                        self.on_log(notice)
+                self.set_probe_notice(notice)
+                continue
+
+            if outcome.kind == "wrong_origin":
+                failures = 0
+                self._health_confirmed_at = None
+                self._budget_reset_ready = False
+                notice = (
+                    f"公网地址返回了非 Neko 响应（{outcome.detail}），"
+                    "请检查域名绑定与隧道路由配置。"
+                )
+                if self.state.probe_notice != notice:
+                    with suppress(Exception):
+                        self.on_log(notice)
+                self.set_probe_notice(notice)
+                continue
+
+            if outcome.kind == "local_fault":
+                with suppress(Exception):
+                    self.on_log(f"本机探活异常（{outcome.detail}），暂不判定为隧道连接器失效")
+                continue
+
+            # Remote connector failure: check local Neko before counting against connector budget.
+            local_outcome = await self.probe_local_health(local_url)
+            if local_outcome.kind == "host_draining":
+                failures = 0
+                with suppress(Exception):
+                    self.on_log("检测到本机宿主正在排空重启，暂不重建隧道")
+                continue
+            if local_outcome.kind == "local_fault":
+                with suppress(Exception):
+                    self.on_log(
+                        f"本机 Neko 不可达或响应异常（{local_outcome.detail}），暂不判定为隧道连接器失效"
+                    )
+                continue
+
+            self._health_confirmed_at = None
+            self._budget_reset_ready = False
             failures += 1
             with suppress(Exception):
                 self.on_log(
-                    f"公网端到端探活失败（{failures}/{threshold}，{detail}）"
+                    f"公网端到端探活失败（{failures}/{threshold}，{outcome.detail}）"
                 )
             if failures >= threshold:
-                return f"公网端到端探活连续 {failures} 次失败（{detail}），触发自动重建"
+                return f"公网端到端探活连续 {failures} 次失败（{outcome.detail}），触发自动重建"
 
     async def supervise(self, local_url, config):
         count = 0
         while True:
+            self._e2e_probe_active = False
+            self._health_confirmed_at = None
+            self._budget_reset_ready = False
             try:
                 await self.run_once(local_url, config, count)
                 error = "隧道进程已退出"
@@ -283,7 +453,10 @@ class SupervisedDriver:
                 error = str(exc) or "隧道等待就绪或端到端探活超时"
             except (OSError, ValueError):
                 error = "隧道进程启动失败或提前退出"
-            if self.state.started_at and time.monotonic() - self.state.started_at >= 60:
+            if self._e2e_probe_active:
+                if self._budget_reset_ready:
+                    count = 0
+            elif self.state.started_at and time.monotonic() - self.state.started_at >= self._healthy_reset_sec:
                 count = 0
             limit = int(config.get("max_restart_attempts", 0))
             if limit > 0 and count >= limit:

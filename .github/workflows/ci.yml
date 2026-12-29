@@ -33,6 +33,7 @@ jobs:
           repository: Browallia/neko-agent
           # Neko v1.8.2
           ref: a8da2c199ba2144433c82ca9b55942f5eebd3b06
+          fetch-depth: 0
           path: .ci-host
           persist-credentials: false
 
@@ -68,6 +69,9 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r "$PA_HOST/requirements.txt" ruff pytest
 
+      - name: Check plugin manifests against declared min_pa_version
+        run: python scripts/check_min_pa_version.py
+
       - name: Lint Python
         run: ruff check plugins scripts tests
 
@@ -93,3 +97,28 @@ jobs:
         run: |
           "$PA_HOST/frontend/node_modules/.bin/playwright" install --with-deps chromium
           npm run test:layout
+
+  windows-archive-check:
+    name: Windows archive reproducibility
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Enable core.autocrlf=true to verify .gitattributes LF enforcement
+        shell: pwsh
+        run: git config --global core.autocrlf true
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Check plugin registry and archives on Windows
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = '1'
+          python scripts/build_registry.py --check
+          python scripts/build_catalog.py --check
