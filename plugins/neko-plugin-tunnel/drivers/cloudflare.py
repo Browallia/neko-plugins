@@ -22,7 +22,10 @@ class CloudflareDriver(SupervisedDriver):
     binary_name = "cloudflared"
     exposes_public_internet = True
     minimum_version = (2025, 4, 0)
-    install_hint = "macOS: brew install cloudflared。Linux: https://pkg.cloudflare.com/"
+    install_hint = (
+        "macOS: brew install cloudflared。Linux: https://pkg.cloudflare.com/。"
+        "Windows: winget install --id Cloudflare.cloudflared"
+    )
 
     def __init__(self, ctx, mode_id):
         self.ephemeral = mode_id == "cloudflare_quick"
@@ -49,17 +52,19 @@ class CloudflareDriver(SupervisedDriver):
                     "Cloudflare Tunnel Token 格式无效，请从 Cloudflare 后台复制"
                 ) from exc
 
-    def command(self, local_url, config, directory):
+    def command(self, local_url, config, directory, *, use_logfile=True):
         args = [
             "tunnel",
             "--config",
             str(directory / "config.yml"),
             "--no-autoupdate",
-            "--logfile",
-            str(directory / "cloudflared.log"),
-            "--protocol",
-            config["cloudflare_protocol"],
         ]
+        if use_logfile:
+            args.extend(["--logfile", str(directory / "cloudflared.log")])
+        args.extend(["--protocol", config["cloudflare_protocol"]])
+        edge_ip = str(config.get("cloudflare_edge_ip_version") or "auto").strip()
+        if edge_ip in {"4", "6"}:
+            args.extend(["--edge-ip-version", edge_ip])
         if self.ephemeral:
             return [*args, "--url", local_url], None
         return [*args, "run"], {"TUNNEL_TOKEN": TOKEN_FIELD}
@@ -74,41 +79,37 @@ class CloudflareDriver(SupervisedDriver):
         # kills the writer on abrupt host exit and on_load removes old pipes.
         with tempfile.TemporaryDirectory(prefix="cf-", dir=runtime) as temp:
             directory = Path(temp)
-            (directory / "config.yml").write_text("{}\n")
-            fifo = directory / "cloudflared.log"
-            os.mkfifo(fifo, 0o600)
-            reader_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                # Keep a writer open so a delayed child open does not signal EOF.
-                keep_open = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            (directory / "config.yml").write_text("{}\n", encoding="utf-8")
+            if hasattr(os, "mkfifo"):
+                fifo = directory / "cloudflared.log"
+                os.mkfifo(fifo, 0o600)
+                reader_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
                 try:
-                    await self.run_logged(
-                        local_url, config, count, directory, reader_fd
-                    )
+                    # Keep a writer open so a delayed child open does not signal EOF.
+                    keep_open = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    try:
+                        await self.run_logged(
+                            local_url, config, count, directory, reader_fd
+                        )
+                    finally:
+                        os.close(keep_open)
                 finally:
-                    os.close(keep_open)
-            finally:
-                os.close(reader_fd)
+                    os.close(reader_fd)
+            else:
+                await self.run_piped(local_url, config, count, directory)
 
-    async def run_logged(self, local_url, config, count, directory, reader_fd):
-        loop = asyncio.get_running_loop()
-        ready = loop.create_future()
-        auth_failure = loop.create_future()
-        quick_url = ""
-        connected = False
+    def _make_line_parser(self, config, ready, auth_failure, shared=None):
+        """Return an isolated per-stream line parser sharing only connection readiness state."""
+        state = shared if shared is not None else {"quick_url": "", "connected": False}
         pending = bytearray()
         truncated = False
 
-        def drain():
-            nonlocal quick_url, connected, truncated
-            try:
-                chunk = os.read(reader_fd, 4096)
-            except BlockingIOError:
-                return False
+        def feed(chunk: bytes) -> bool:
+            nonlocal truncated
             for index, segment in enumerate(chunk.split(b"\n")):
                 if index:
                     if not truncated:
-                        line = pending.decode(errors="replace")
+                        line = pending.decode(errors="replace").rstrip("\r")
                         # Quick credentials are provider-generated and unknown
                         # to SecretStore; omit lines that could dump its API body.
                         if "Error unmarshaling QuickTunnel response" not in line:
@@ -116,14 +117,17 @@ class CloudflareDriver(SupervisedDriver):
                         if not auth_failure.done() and BAD_TOKEN.search(line):
                             auth_failure.set_result(None)
                         if self.ephemeral and (match := QUICK_URL.search(line)):
-                            quick_url = match[0]
-                        connected |= "Registered tunnel connection" in line
+                            state["quick_url"] = match[0]
+                        if "Registered tunnel connection" in line:
+                            state["connected"] = True
                         if not ready.done():
                             if auth_failure.done():
                                 ready.set_result("")
-                            elif connected and (quick_url or not self.ephemeral):
+                            elif state["connected"] and (
+                                state["quick_url"] or not self.ephemeral
+                            ):
                                 ready.set_result(
-                                    quick_url
+                                    state["quick_url"]
                                     or https_origin(
                                         config["cloudflare_public_hostname"]
                                     )
@@ -137,10 +141,125 @@ class CloudflareDriver(SupervisedDriver):
                     pending.extend(segment)
             return bool(chunk)
 
+        return feed
+
+    async def _drain_readers(self, readers: list[asyncio.Task]) -> None:
+        if not readers:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*readers, return_exceptions=True), timeout=2.0
+            )
+        except TimeoutError:
+            for task in readers:
+                task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+
+    async def run_piped(self, local_url, config, count, directory):
+        """Windows / non-FIFO fallback: read stdout and stderr with independent line buffers."""
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        auth_failure = loop.create_future()
+        shared = {"quick_url": "", "connected": False}
+
+        args, secret_env = self.command(local_url, config, directory, use_logfile=False)
+        process = None
+        exited = None
+        liveness = None
+        readers: list[asyncio.Task] = []
+        try:
+            process = await self.spawn(
+                config, args, secret_env=secret_env, capture_output=True
+            )
+
+            async def _pump(stream, feed):
+                if stream is None:
+                    return
+                while chunk := await stream.read(4096):
+                    feed(chunk)
+
+            for stream in (
+                getattr(process, "stderr", None),
+                getattr(process, "stdout", None),
+            ):
+                if stream is not None:
+                    stream_feed = self._make_line_parser(
+                        config, ready, auth_failure, shared=shared
+                    )
+                    readers.append(asyncio.create_task(_pump(stream, stream_feed)))
+
+            exited = asyncio.create_task(process.wait())
+            done, _ = await asyncio.wait(
+                {ready, exited, auth_failure},
+                timeout=25,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if exited in done:
+                await self._drain_readers(readers)
+            if auth_failure.done():
+                raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+            if not done:
+                raise TimeoutError
+            if ready in done and exited not in done:
+                public_url = ready.result()
+                self.update("running", count=count, url=public_url)
+                liveness = asyncio.create_task(
+                    self.watch_liveness(public_url, config, is_private=False)
+                )
+                done, _ = await asyncio.wait(
+                    {exited, auth_failure, liveness},
+                    timeout=60,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    self.reset_retry_count()
+                    done, _ = await asyncio.wait(
+                        {exited, auth_failure, liveness},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                if exited.done():
+                    await self._drain_readers(readers)
+                if auth_failure.done():
+                    raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+                if liveness.done() and not liveness.cancelled():
+                    reason = liveness.result()
+                    if reason:
+                        raise TimeoutError(reason)
+        finally:
+            try:
+                if liveness:
+                    liveness.cancel()
+                    await asyncio.gather(liveness, return_exceptions=True)
+                if process:
+                    await process.stop()
+                if exited:
+                    await exited
+            finally:
+                for task in readers:
+                    task.cancel()
+                if readers:
+                    await asyncio.gather(*readers, return_exceptions=True)
+                ready.cancel()
+                auth_failure.cancel()
+
+    async def run_logged(self, local_url, config, count, directory, reader_fd):
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        auth_failure = loop.create_future()
+        feed = self._make_line_parser(config, ready, auth_failure)
+
+        def drain():
+            try:
+                chunk = os.read(reader_fd, 4096)
+            except BlockingIOError:
+                return False
+            return feed(chunk)
+
         args, secret_env = self.command(local_url, config, directory)
         loop.add_reader(reader_fd, drain)
         process = None
         exited = None
+        liveness = None
         try:
             process = await self.spawn(config, args, secret_env=secret_env)
             exited = asyncio.create_task(process.wait())
@@ -157,23 +276,35 @@ class CloudflareDriver(SupervisedDriver):
             if not done:
                 raise TimeoutError
             if ready in done and exited not in done:
-                self.update("running", count=count, url=ready.result())
+                public_url = ready.result()
+                self.update("running", count=count, url=public_url)
+                liveness = asyncio.create_task(
+                    self.watch_liveness(public_url, config, is_private=False)
+                )
                 done, _ = await asyncio.wait(
-                    {exited, auth_failure},
+                    {exited, auth_failure, liveness},
                     timeout=60,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     self.reset_retry_count()
-                    await asyncio.wait(
-                        {exited, auth_failure}, return_when=asyncio.FIRST_COMPLETED
+                    done, _ = await asyncio.wait(
+                        {exited, auth_failure, liveness},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 if exited.done():
                     while drain():
                         pass
                 if auth_failure.done():
                     raise PermanentError("Cloudflare 拒绝连接，请检查 Tunnel Token")
+                if liveness.done() and not liveness.cancelled():
+                    reason = liveness.result()
+                    if reason:
+                        raise TimeoutError(reason)
         finally:
+            if liveness:
+                liveness.cancel()
+                await asyncio.gather(liveness, return_exceptions=True)
             try:
                 if process:
                     await process.stop()

@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-tunnel",
   "name": "家庭主机远程连接",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "高危：启动外部进程并开放远程访问。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
   "author": {
     "name": "Neko PA contributors"
@@ -27,7 +27,8 @@
     "host:info",
     "network:outbound:*",
     "process:spawn:cloudflared",
-    "process:spawn:tailscale"
+    "process:spawn:tailscale",
+    "events:publish:tunnel.online"
   ],
   "config_schema": {
     "type": "object",
@@ -119,9 +120,65 @@
       "acknowledge_quick_ephemeral": {
         "type": "boolean",
         "title": "我已知晓临时隧道重启会更换地址",
-        "description": "更换地址后，旧的主屏幕入口和快捷指令将失效。",
+        "description": "更换地址后，旧的主屏幕入口和快捷指令将失效（配合下方固定反代网关可保持入口不变）。",
         "default": false,
         "x-group": "Cloudflare 配置",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_quick"
+          ]
+        }
+      },
+      "cloudflare_edge_ip_version": {
+        "type": "string",
+        "title": "边缘节点协议栈",
+        "description": "配合系统静态直连路由绕开本机代理时，建议锁定 IPv4。",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "4",
+          "6"
+        ],
+        "x-widget": "select",
+        "x-group": "Cloudflare 配置",
+        "x-tier": "advanced",
+        "x-enum-labels": {
+          "auto": "自动协商",
+          "4": "仅 IPv4（推荐用于代理旁路）",
+          "6": "仅 IPv6"
+        },
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_named",
+            "cloudflare_quick"
+          ]
+        }
+      },
+      "origin_gateway_url": {
+        "type": "string",
+        "title": "固定反代网关地址（可选，零域名方案）",
+        "description": "填写自建固定边缘反代入口，隧道换址后自动同步，手机桌面入口无需重装。",
+        "default": "",
+        "x-widget": "url",
+        "x-group": "Cloudflare 配置",
+        "x-tier": "advanced",
+        "x-placeholder": "https://neko-gate.example.workers.dev",
+        "pattern": "^(?:https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?)?$",
+        "x-visible-when": {
+          "mode": [
+            "cloudflare_quick"
+          ]
+        }
+      },
+      "origin_gateway_secret": {
+        "type": "string",
+        "title": "固定反代网关签名密钥（可选）",
+        "description": "用于向固定反代网关签名推送最新临时隧道地址的共享密钥。",
+        "x-secret": true,
+        "x-group": "Cloudflare 配置",
+        "x-tier": "advanced",
+        "minLength": 16,
+        "maxLength": 256,
         "x-visible-when": {
           "mode": [
             "cloudflare_quick"
@@ -156,10 +213,40 @@
       "max_restart_attempts": {
         "type": "integer",
         "title": "异常崩溃最大自动重连次数",
-        "description": "子进程异常退出后会逐步延长重试间隔，达到上限后需手动检查。",
-        "default": 5,
+        "description": "设为 0 表示永不放弃的无限退避重连（最长间隔 60 秒）；设为正整数则在达到上限后停止重连。",
+        "default": 0,
         "minimum": 0,
         "maximum": 20,
+        "x-group": "高级与运维",
+        "x-tier": "advanced"
+      },
+      "e2e_probe_interval_sec": {
+        "type": "integer",
+        "title": "公网端到端探活周期（秒）",
+        "description": "定时检查公网健康接口以识别连接假死，并在系统休眠唤醒或网卡切换时立即核验；设为 0 关闭。",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 300,
+        "x-group": "高级与运维",
+        "x-tier": "advanced"
+      },
+      "e2e_probe_fail_threshold": {
+        "type": "integer",
+        "title": "公网探活连续失败重建阈值",
+        "description": "连续多少次公网健康检查失败后判定链路假死并自动重建隧道。",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 5,
+        "x-group": "高级与运维",
+        "x-tier": "advanced"
+      },
+      "online_debounce_sec": {
+        "type": "integer",
+        "title": "上线通知防抖稳定时间（秒）",
+        "description": "隧道就绪后等待指定秒数确认连接未闪断，再同步固定网关并推送上线提醒；设为 0 立即发送。",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 30,
         "x-group": "高级与运维",
         "x-tier": "advanced"
       }

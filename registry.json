@@ -189,11 +189,11 @@
       "description": "高危：启动外部进程并开放远程访问。支持 Tailscale 私网或 Cloudflare 远程地址，可检查连接并扫码打开。",
       "author": "Neko PA contributors",
       "license": "MIT",
-      "latest_version": "0.2.2",
+      "latest_version": "0.3.0",
       "min_pa_version": "1.5.0",
       "runtime_type": "python_inproc",
-      "download_url": "dist/neko-plugin-tunnel-0.2.2.tar.gz",
-      "sha256": "8bdeddd7f9866cb9b4b7d2d01f26a64e7d05c904fb13173ad73734ebc63a8de0",
+      "download_url": "dist/neko-plugin-tunnel-0.3.0.tar.gz",
+      "sha256": "2b55a4dc7efd7151ff0d03299987484a368319957aa4e5fce35e1fa4a6c81806",
       "permissions": [
         "network:loopback",
         "network:private",
@@ -202,7 +202,8 @@
         "host:info",
         "network:outbound:*",
         "process:spawn:cloudflared",
-        "process:spawn:tailscale"
+        "process:spawn:tailscale",
+        "events:publish:tunnel.online"
       ],
       "capabilities": [
         "service",
