@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from conftest import DEV_PROJECTS, enable, new_host
+from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
 from fastapi import FastAPI
 
 from backend.api.plugins import router
@@ -277,6 +277,7 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
 
     from backend.agent.tools import execute_tool
     from backend.runtime import runners, subtask_review, subtasks
+    from backend.safety.broker import get_approval_broker
     from backend.safety.policy import SafetyContext, safety_context
     from neko_plugin_sdk import RunnerResult
 
@@ -366,8 +367,18 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
 
             name = "plugin__" + DEV_PROJECTS + "__send_project_message"
             relay = dict(project_id=pid, request_id=str(uuid4()), text="只核对改动")
-            with safety_context(SafetyContext(message_id=5, user_message_id=5)):
-                ok, response, _, _ = await asyncio.to_thread(execute_tool, name, relay, {"id": 5})
+            with storage.database() as db:
+                mid = db.execute(
+                    "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',CURRENT_TIMESTAMP,0)",
+                    (relay["text"],),
+                ).lastrowid
+            async with asyncio.TaskGroup() as approvals:
+                with safety_context(SafetyContext(message_id=mid, user_message_id=mid)):
+                    relay_call = approvals.create_task(asyncio.to_thread(execute_tool, name, relay, {"id": mid}))
+                approval = await wait_for_approval(name, "main")
+                assert approval["risk_level"] == "L1"
+                await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
+                ok, response, _, _ = await asyncio.wait_for(relay_call, timeout=5)
                 assert ok, response
             assert (await results.get())[0] == relay["text"]
             await plugin.invoke_tool("send_project_message", dict(relay, request_id=str(uuid4())))

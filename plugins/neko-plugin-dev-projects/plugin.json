@@ -8,7 +8,7 @@
     "name": "Neko PA contributors"
   },
   "license": "MIT",
-  "min_pa_version": "1.7.0",
+  "min_pa_version": "1.8.1",
   "repository": "https://github.com/Browallia/neko-plugins",
   "runtime": {
     "type": "python_inproc",
@@ -66,7 +66,7 @@
       "codex_desktop_sync": {
         "type": "boolean",
         "title": "自动读取 ChatGPT 版本",
-        "default": true,
+        "default": false,
         "x-tier": "advanced",
         "description": "启用插件或保存设置时，读取这台 Mac 上安装的 ChatGPT 版本。关闭后仍可使用项目。",
         "x-group": "桌面应用与连接检查"
@@ -76,11 +76,6 @@
         "title": "ChatGPT 应用位置",
         "default": "/Applications/ChatGPT.app",
         "x-tier": "advanced",
-        "x-visible-when": {
-          "codex_desktop_sync": [
-            true
-          ]
-        },
         "description": "只有应用安装在其他位置时才需要修改。",
         "x-group": "桌面应用与连接检查"
       },
@@ -140,12 +135,7 @@
         {
           "id": "probe_desktop",
           "label": "查看 ChatGPT 版本",
-          "tier": "secondary",
-          "x-visible-when": {
-            "codex_desktop_sync": [
-              true
-            ]
-          }
+          "tier": "secondary"
         },
         {
           "id": "sync_copilot_bridge",

@@ -63,7 +63,7 @@ def set_owner_route(project_id: str, body: models.OwnerRouteChange):
     if store.read_preference(project_id)["revision"] != body.expected_revision:
         raise HTTPException(409, "模型设置已更改，请刷新后重试")
     if body.route:
-        owner_routes.resolve_override(body.route.model_dump(), owner_routes.directory())
+        owner_routes.resolve_override(body.route.model_dump(exclude_none=True), owner_routes.directory())
     return owner_routes.describe(store.save_preference(project_id, body))
 
 

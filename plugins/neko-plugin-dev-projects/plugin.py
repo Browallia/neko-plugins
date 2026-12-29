@@ -141,7 +141,7 @@ class Companion(PluginBase):
 
     def get_status_panel(self):
         lines = ["在主会话说出目标，或前往「项目」创建项目。无需配置桌面应用或 Copilot。"]
-        if self.ctx.config.get("codex_desktop_sync"):
+        if self.version or self.ctx.config.get("codex_desktop_sync"):
             lines.append(f"ChatGPT {self.version}" if self.version else "未读到 ChatGPT 版本，请检查应用位置。")
         if self.ctx.config.get("copilot_bridge_enabled"):
             lines.append(f"Copilot {self.bridge}")

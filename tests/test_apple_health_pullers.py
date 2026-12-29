@@ -12,7 +12,7 @@ from test_apple_health import shortcut
 
 from backend.plugins.manager import PluginError
 
-WEBDAV = "https://dav.example/dav/Health/"
+WEBDAV = "https://dav.jianguoyun.com/dav/Health/"
 PASSWORD = "app-test-password-1234"
 
 
@@ -164,11 +164,11 @@ def test_managed_outbound_rejects_mixed_dns_redirects_and_unsafe_dav(root, monke
             plugin = await enable(host, APPLE)
             module = plugin_module(plugin, "pullers")
             for bad in (
-                "http://dav.example",
-                "https://u:p@dav.example",
-                "https://dav.example/a%2fb",
-                "https://dav.example/../x",
-                "https://dav.example/#",
+                "http://dav.jianguoyun.com",
+                "https://u:p@dav.jianguoyun.com",
+                "https://dav.jianguoyun.com/a%2fb",
+                "https://dav.jianguoyun.com/../x",
+                "https://dav.jianguoyun.com/#",
             ):
                 with pytest.raises(module.PullError):
                     module.https_endpoint(bad)
@@ -179,7 +179,7 @@ def test_managed_outbound_rejects_mixed_dns_redirects_and_unsafe_dav(root, monke
 
             addresses = ["1.1.1.1", "169.254.169.254"]
             requests = []
-            mock_outbound(monkeypatch, plugin.ctx.http, redirect, dns={"dav.example": addresses})
+            mock_outbound(monkeypatch, plugin.ctx.http, redirect, dns={"dav.jianguoyun.com": addresses})
             puller = module.WebDAVPuller(plugin.ctx.http, WEBDAV, "user", PASSWORD)
             with pytest.raises(module.PullError, match="公网 HTTPS"):
                 await puller.list_files()
@@ -348,7 +348,7 @@ def test_webdav_managed_response_limit(root, monkeypatch, content_length):
             mock_outbound(
                 monkeypatch, plugin.ctx.http,
                 lambda _: httpx.Response(207, headers=headers, stream=Oversized()),
-                dns={"dav.example": ["1.1.1.1"]},
+                dns={"dav.jianguoyun.com": ["1.1.1.1"]},
             )
             puller = module.WebDAVPuller(plugin.ctx.http, WEBDAV, "user", PASSWORD)
             with pytest.raises(module.PullError, match="超过大小限制"):
@@ -463,6 +463,59 @@ def test_trim_remote_keeps_latest_5000_dav_cursors(root):
                 str(index) for index in range(1, 5001)
             }
             assert set(plugin.store.remote_cursors(other)) == {"keep"}
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_sync_upgrade_keeps_local_tools_and_allows_mode_changes(root):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            await enable(host, APPLE)
+            await host.configure(
+                APPLE, {"webdav_username": "user", "webdav_password": PASSWORD}, []
+            )
+            path = host.config_path(APPLE)
+            saved = json.loads(path.read_text())
+            saved.update(
+                webdav_url="https://legacy.example/dav/",
+                import_path="~/legacy.zip",
+                public_base_url="https://legacy.example:8443",
+                pull_interval_minutes=15,
+            )
+            path.write_text(json.dumps(saved))
+            await host.reload(APPLE)
+            package = host.get(APPLE)
+            assert not package.broken
+            plugin = package.instance
+            assert not plugin.pull_ready() and plugin.pull_task is None
+            assert "直连推送" in plugin.pull_state["webdav"]["last_error"]
+            assert (await plugin.invoke_tool("health_sync_status", {}))["ok"]
+            assert not (await plugin.import_local_export()).ok
+            assert plugin.import_task is None
+            await host.configure(APPLE, {"pull_interval_minutes": 0}, [])
+            await host.configure(APPLE, {"sync_mode": "webhook"}, [])
+            assert "access_url" not in plugin.get_status_panel()
+            await host.configure(
+                APPLE, {"public_base_url": "https://health.example"}, []
+            )
+            assert "access_url" in plugin.get_status_panel()
+            await host.configure(
+                APPLE,
+                {
+                    "sync_mode": "webdav",
+                    "webdav_url": WEBDAV,
+                    "public_base_url": "https://legacy.example:8443",
+                },
+                [],
+            )
+            assert plugin.pull_ready() and not plugin.pull_state
+            with pytest.raises(PluginError):
+                await host.configure(
+                    APPLE, {"webdav_url": "https://other.example/"}, []
+                )
         finally:
             await host.close()
 

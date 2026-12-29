@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import random
 import re
 import secrets
@@ -11,7 +12,6 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -26,9 +26,9 @@ from neko_plugin_sdk import (
 
 from . import analytics, views
 from .adapters import InputError, parse_payload, timezone_of
-from .apple_export import import_history
+from .apple_export import history_path, import_history
 from .db import Store
-from .pullers import PullError, WebDAVPuller, https_endpoint
+from .pullers import PullError, WebDAVPuller, https_endpoint, webdav_base
 from .sync import sync_webdav
 
 WEBDAV_LABEL = "基础版（坚果云同步，无需公网）"
@@ -58,7 +58,16 @@ def valid_origin(value):
             parsed.scheme == "https"
             and parsed.hostname
             and parsed.username is None
-            and parsed.port != 0
+            and parsed.port in {None, 443}
+            and not parsed.netloc.endswith(":")
+            and len(parsed.hostname) <= 253
+            and re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                r"(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})",
+                parsed.hostname,
+            )
+            and not parsed.hostname.endswith((".localhost", ".local", ".internal"))
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value)
             and parsed.path in ("", "/")
             and not parsed.query
             and not parsed.fragment
@@ -106,25 +115,31 @@ class PullReport:
 class AppleHealthPlugin(PluginBase):
     def validate_config(self, config):
         timezone_of(config["timezone"])
-        valid_origin(config["public_base_url"])
-        for name in ("webdav_url", "shortcut_install_url"):
-            if config.get(name):
-                https_endpoint(config[name])
-        if config.get("shortcut_install_url"):
-            url = urlsplit(config["shortcut_install_url"])
-            if (
-                url.hostname not in {"icloud.com", "www.icloud.com"}
-                or not re.fullmatch(r"/shortcuts/[a-fA-F0-9]{32}/?", url.path)
-                or url.port not in {None, 443}
-            ):
-                raise InputError("快捷指令共享链接须为 iCloud 的 /shortcuts/ 地址")
-        validate_webdav_credentials(
-            config.get("webdav_username", ""),
-            config.get("webdav_password", self.ctx.secrets.get("webdav_password", "")),
-        )
+        # The SDK also validates persisted settings before on_load. Do not
+        # strand upgrades on stale fields; recheck before any actual use.
+        old = self.ctx.config
+        if config["sync_mode"] == "webhook":
+            if config["public_base_url"] != old.get("public_base_url"):
+                valid_origin(config["public_base_url"])
+        else:
+            if config["webdav_url"] and config["webdav_url"] != old.get("webdav_url"):
+                webdav_base(config["webdav_url"])
+            if config.get("shortcut_install_url"):
+                https_endpoint(config["shortcut_install_url"])
+                url = urlsplit(config["shortcut_install_url"])
+                if (
+                    url.hostname not in {"icloud.com", "www.icloud.com"}
+                    or not re.fullmatch(r"/shortcuts/[a-fA-F0-9]{32}/?", url.path)
+                    or url.port not in {None, 443}
+                ):
+                    raise InputError("快捷指令共享链接须为 iCloud 的 /shortcuts/ 地址")
+            validate_webdav_credentials(
+                config.get("webdav_username", ""),
+                config.get("webdav_password", self.ctx.secrets.get("webdav_password", "")),
+            )
         path = config["import_path"]
-        if path and not Path(path).expanduser().is_absolute():
-            raise InputError("历史导入须使用主机绝对路径")
+        if path and path != old.get("import_path"):
+            history_path(path)
 
     @property
     def zone(self):
@@ -171,6 +186,8 @@ class AppleHealthPlugin(PluginBase):
             await self.import_task
 
     async def on_config_changed(self, old, new):
+        if old.get("import_path") != new.get("import_path"):
+            logging.getLogger(__name__).info("Health import path changed; configured=%s", bool(new.get("import_path")))
         self.pull_generation += 1
         await self.stop_pull_task()
         self.pull_state = {}
@@ -184,17 +201,23 @@ class AppleHealthPlugin(PluginBase):
     def sync_mode(self):
         return "webhook" if self.ctx.config.get("sync_mode") == "webhook" else "webdav"
 
-    def pull_ready(self):
+    def _pull_ready(self):
         if self.sync_mode != "webdav":
             return False
         config = self.ctx.config
         username = config["webdav_username"]
         password = self.ctx.secrets.get("webdav_password", "")
-        try:
-            validate_webdav_credentials(username, password)
-        except InputError:
+        if not config["webdav_url"]:
             return False
-        return bool(config["webdav_url"] and username and len(password) >= 8)
+        webdav_base(config["webdav_url"])
+        validate_webdav_credentials(username, password)
+        return bool(username and len(password) >= 8)
+
+    def pull_ready(self):
+        try:
+            return self._pull_ready()
+        except (InputError, PullError):
+            return False
 
     def make_puller(self):
         config = self.ctx.config
@@ -211,13 +234,20 @@ class AppleHealthPlugin(PluginBase):
         return f"webdav:{digest}"
 
     async def restore_pull_state(self):
-        if self.pull_ready():
+        try:
+            if not self._pull_ready():
+                return
             puller = self.make_puller()
-            latest = await asyncio.to_thread(
-                self.store.last_remote_success, self.source_key(puller.base)
-            )
-            if latest:
-                self.pull_state["webdav"] = {"last_payload_at": latest}
+        except (InputError, PullError):
+            self.pull_state["webdav"] = {
+                "last_error": "旧同步配置不可用，请修改坚果云目录和凭证，或切换到直连推送。"
+            }
+            return
+        latest = await asyncio.to_thread(
+            self.store.last_remote_success, self.source_key(puller.base)
+        )
+        if latest:
+            self.pull_state["webdav"] = {"last_payload_at": latest}
 
     def start_pull_task(self):
         if self.ctx.config["pull_interval_minutes"] and self.pull_ready():
@@ -489,6 +519,10 @@ class AppleHealthPlugin(PluginBase):
         path = self.ctx.config["import_path"]
         if not path:
             return ActionResult(False, error="请先设置主机上的历史导入文件路径")
+        try:
+            history_path(path)
+        except InputError as exc:
+            return ActionResult(False, error=str(exc))
         if self.import_task and not self.import_task.done():
             return ActionResult(False, error="已有历史导入正在运行")
         self.import_cancel.clear()
@@ -531,7 +565,11 @@ class AppleHealthPlugin(PluginBase):
     def get_status_panel(self):
         latest = self.last_success
         mode = self.sync_mode
-        origin = self.ctx.config["public_base_url"]
+        origin = self.ctx.config["public_base_url"] if mode == "webhook" else ""
+        try:
+            valid_origin(origin)
+        except InputError:
+            origin = ""
         configured = (
             len(self.ctx.secrets.get("ingest_token", "")) >= 24 and bool(origin)
             if mode == "webhook"

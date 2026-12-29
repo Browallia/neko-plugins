@@ -11,11 +11,12 @@ import pytest
 
 HOST = Path(os.environ.get("PA_HOST", ".")).resolve()
 if not (HOST / "neko_plugin_sdk/__init__.py").is_file():
-    raise pytest.UsageError("请用 PA_HOST 指向 Neko PA 1.4.0+ checkout")
+    raise pytest.UsageError("请用 PA_HOST 指向 Neko v1.8.1 checkout")
 sys.path.insert(0, str(HOST))
 
 from backend.core import config, storage  # noqa: E402
 from backend.plugins.manager import PluginManager  # noqa: E402
+from backend.safety.broker import get_approval_broker  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 APPLE = "neko-plugin-apple-health"
@@ -72,6 +73,34 @@ async def enable(host, plugin_id, kind="local"):
     state = await host.enable(plugin_id, True, state["fingerprint"], confirm=True)
     assert state["enabled"] and host.get(plugin_id).instance
     return host.get(plugin_id).instance
+
+
+async def wait_for_approval(tool, session):
+    async with asyncio.timeout(5):
+        while True:
+            with storage.database() as db:
+                row = db.execute(
+                    """SELECT id,risk_level FROM approvals
+                       WHERE status='pending' AND tool_name=? AND session_key=?""",
+                    (tool, session),
+                ).fetchone()
+            if row:
+                return row
+            await asyncio.sleep(0.02)
+
+
+async def approve_project_tool(turn, name, args, call_id, *, scope="once"):
+    """Play the human approver, keeping the host's policy and token checks intact."""
+    task = asyncio.create_task(turn.invoke(name, args, call_id))
+    try:
+        approval = await wait_for_approval(f"plugin__{DEV_PROJECTS}__{name}", f"lead:{turn.owner}")
+        assert approval["risk_level"] == "L1"
+        await asyncio.to_thread(get_approval_broker().resolve, approval["id"], scope)
+        return await asyncio.wait_for(task, timeout=25)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def mock_outbound(monkeypatch, http, handler, *, dns=None):

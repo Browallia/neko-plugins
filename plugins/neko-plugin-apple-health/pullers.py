@@ -80,10 +80,17 @@ def normalize_etag(value):
     return "W/" + value[2:] if value.startswith("w/") else value
 
 
+def webdav_base(value):
+    base = https_endpoint(value).rstrip("/") + "/"
+    if urlsplit(base).netloc != "dav.jianguoyun.com":
+        raise PullError("仅允许坚果云 WebDAV 官方 HTTPS 地址")
+    return base
+
+
 class WebDAVPuller:
     def __init__(self, http: PluginHttpPort, base, username, password):
         self.http = http
-        self.base = https_endpoint(base).rstrip("/") + "/"
+        self.base = webdav_base(base)
         credential = base64.b64encode(f"{username}:{password}".encode()).decode()
         self.headers = {"Authorization": "Basic " + credential}
 
@@ -91,13 +98,17 @@ class WebDAVPuller:
         self, method, url, expected, *, headers=None, body=None, limit=MAX_PAYLOAD
     ):
         url = https_endpoint(url)
+        headers = headers or {}
+        destination = https_endpoint(headers.get("Destination", self.base))
+        if not url.startswith(self.base) or not destination.startswith(self.base):
+            raise PullError("请求超出授权同步目录")
         try:
             # Read only approved response bodies. MKCOL/MOVE may return a body
             # even on success; those calls deliberately ignore it.
             async with self.http.stream(
                 method,
                 url,
-                headers={**self.headers, **(headers or {})},
+                headers={**self.headers, **headers},
                 content=body,
                 timeout=8,
                 connect_timeout=2,

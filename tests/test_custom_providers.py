@@ -37,6 +37,7 @@ def test_documented_provider_drafts(root, document):
             entries = []
             for draft in drafts:
                 for raw in draft:
+                    raw["base_url"] = raw["base_url"].replace("<port>", "12345")
                     discovery = raw["model_discovery"]
                     if discovery["mode"] == "catalog_file":
                         # Follow the guide: substitute a real file before validation.
@@ -558,6 +559,233 @@ def test_defaults_apply_to_existing_entries_and_empty_refresh_preserves_catalog(
             data.clear()
             assert (await registry.refresh_provider("my-gateway")).status == "degraded"
             assert registry.plugin_routes() == {"my-gateway": ["first"]}
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_auxiliary_opt_in_and_circuit(root, monkeypatch):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry()])
+            provider = plugin.instances["my-gateway"]
+            caps = provider.descriptor().capabilities
+            assert (
+                not caps.supports_auxiliary
+                and caps.supports_main_chat
+                and caps.supports_subtasks
+            )
+            with pytest.raises(ValueError):
+                await plugin.invoke_tool(
+                    "custom_provider_upsert", {"entry": entry(supports_auxiliary=True)}
+                )
+            with pytest.raises(ValueError):
+                plugin.store.check([entry(supports_auxiliary="true")])
+            await plugin._save([entry(supports_auxiliary=True)])
+            provider = plugin.instances["my-gateway"]
+            assert provider.descriptor().capabilities.supports_auxiliary
+            calls = []
+
+            async def fail():
+                calls.append(1)
+                raise TimeoutError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(provider, "_probe", fail)
+                for _ in range(4):
+                    assert not (await provider.health_check()).available
+                assert len(calls) == 2
+                generation = provider.generation
+                await provider.list_models()
+                assert provider.generation == generation
+            provider.retry_at = 0
+            mock_client(monkeypatch, plugin, lambda _: httpx.Response(405))
+            assert (await provider.health_check()).available
+            assert not provider.failures
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("protocol", ["openai-chat", "codex-cli-profile"])
+def test_legacy_aux_turn_declined_before_io(root, protocol, monkeypatch):
+    from neko_plugin_sdk import RuntimeTurn
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry(protocol)])
+            provider = plugin.instances["my-gateway"]
+            runner = provider.create_runner()
+            marker = object()
+
+            class FakeAdapter:
+                def stream(self, turn, cancel_event):
+                    return marker
+
+            monkeypatch.setattr(runner, "runner", FakeAdapter())
+            turn = RuntimeTurn(
+                [], model="sample", auxiliary=True, stream_response=False
+            )
+            events = [e async for e in runner.stream(turn)]
+            assert events[0].value == {"exit_code": 1, "skipped": "auxiliary_disabled"}
+            assert runner.stream(RuntimeTurn([], auxiliary=True)) is marker
+            assert runner.stream(RuntimeTurn([], stream_response=False)) is marker
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_cold_codex_probe_retries_and_allows_slow_start(root, monkeypatch):
+    from backend.runtime.adapters.base import RuntimeHealth
+    from backend.runtime.adapters.codex import CodexAppServerAdapter
+
+    attempts = []
+
+    async def cold_probe(adapter):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError
+        await asyncio.sleep(4.1)
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(CodexAppServerAdapter, "probe_health", cold_probe)
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry("codex-cli-profile")])
+            assert len(attempts) == 2
+            assert registry.get("my-gateway").health.available
+            assert plugin.instances["my-gateway"].failures == 0
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["health_check_all", "refresh_all_models", "custom_provider_test", "rotate"],
+)
+def test_manual_recovery_clears_both_cooldowns(root, monkeypatch, action):
+    import time
+
+    name = "provider_my-gateway_api_key"
+    old, new = secrets.token_hex(16), secrets.token_hex(16)
+    item = entry(
+        auth={"type": "api_key", "secret_name": name},
+        model_discovery={"mode": "models_endpoint"},
+    )
+    attempts = []
+
+    def request(req):
+        attempts.append(req.headers["Authorization"])
+        if len(attempts) <= 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"data": [{"id": "sample"}]})
+
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            mock_client(monkeypatch, plugin, request)
+            await plugin.ctx.secret_vault.set(name, old)
+            await plugin._save([item])
+            pid = item["id"]
+            await registry.refresh_provider(pid)
+            provider = plugin.instances[pid]
+            assert provider.retry_at > time.monotonic()
+            await registry.refresh_provider(pid)
+            assert len(attempts) == 2
+            if action == "rotate":
+                await manager.configure(
+                    PLUGIN,
+                    {
+                        "quick_edit_json": json.dumps([item]),
+                        "credential_name": name,
+                        "credential_value": new,
+                    },
+                    [],
+                )
+                assert (await plugin.import_from_config()).ok
+            elif action == "custom_provider_test":
+                assert (await plugin.invoke_tool(action, {"id": pid}))["ok"]
+            else:
+                assert (await getattr(plugin, action)()).ok
+            assert attempts == ["Bearer " + old] * 2 + [
+                "Bearer " + (new if action == "rotate" else old)
+            ]
+            assert plugin.instances[pid] is not provider
+            assert not plugin.instances[pid].retry_at
+            assert registry.get(pid).health.available
+            for _ in range(5):
+                provider.record_failure()
+            assert 590 < provider.retry_at - time.monotonic() <= 600
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_unauthenticated_aux_binding_is_settings_only(root):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            item = entry(supports_auxiliary=True)
+            await plugin._save([item])
+            for change in [
+                {"base_url": "https://other.example/v1"},
+                {"protocol": "openai-responses"},
+                {"custom_headers": {"X-Route": "other"}},
+                {
+                    "model_discovery": {
+                        "mode": "static_list",
+                        "static_models": ["other"],
+                    }
+                },
+                {"model_discovery": {"mode": "models_endpoint"}},
+            ]:
+                with pytest.raises(ValueError):
+                    await plugin.invoke_tool(
+                        "custom_provider_upsert",
+                        {"entry": {"id": item["id"], **change}},
+                    )
+            assert (
+                plugin.instances[item["id"]].entry
+                == plugin.store.check([item])[item["id"]]
+            )
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_provider_deleted_while_manual_probe_waits_for_lock(root):
+    async def run():
+        manager = await new_host(root)
+        try:
+            plugin = await enable(manager, PLUGIN)
+            await plugin._save([entry()])
+            async with plugin.lock:
+                check = asyncio.create_task(
+                    plugin.invoke_tool("custom_provider_test", {"id": "my-gateway"})
+                )
+                refresh = asyncio.create_task(plugin.refresh_all_models())
+                await asyncio.sleep(0)
+                assert not check.done() and not refresh.done()
+                await plugin._save([])
+            assert await check == {"ok": False}
+            assert (await refresh).ok
+            assert not plugin.instances
         finally:
             await manager.close()
 

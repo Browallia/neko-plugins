@@ -102,6 +102,7 @@ class WatchExternal(ExternalUrls):
 
 
 class OwnerModel(Body):
+    effort: str | None = Field(default=None, min_length=1, max_length=32)
     provider: str = Field(min_length=1, max_length=80)
     model: str = Field(min_length=1, max_length=1024)
 

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { resolveLocalNekoEndpoint } from "../plugins/neko-plugin-dev-projects/local_endpoint.mjs";
 
 const bridge = fileURLToPath(new URL("../plugins/neko-plugin-dev-projects/desktop_app_server.mjs", import.meta.url));
 const native = fileURLToPath(new URL("native-codex.mjs", import.meta.url));
@@ -75,6 +79,35 @@ test("non-server commands pass arguments unchanged", () => {
     const output = execFileSync(bridge, args, { env: { PATH: process.env.PATH, NEKO_REAL_CODEX_BIN: native } });
     assert.deepEqual(JSON.parse(output), args);
   }
+});
+
+test("stdio bridges require an explicit origin or a valid host record and never read .env", t => {
+  const home = mkdtempSync(path.join(tmpdir(), "neko-bridge-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { PERSONAL_AGENT_HOME: home };
+  const dir = path.join(home, "runtime");
+  const record = path.join(dir, "server.json");
+  mkdirSync(dir);
+  assert.equal(resolveLocalNekoEndpoint(env), null);
+  const source = path.join(home, "source.json");
+  writeFileSync(source, JSON.stringify({ host: "::", port: 19877, project_root: home }));
+  writeFileSync(path.join(home, ".env"), "AGENT_TOKEN=must-not-read\n");
+  symlinkSync(source, record);
+  assert.equal(resolveLocalNekoEndpoint(env), null);
+  rmSync(record);
+  writeFileSync(record, JSON.stringify({ host: "::", port: 19877, project_root: home }));
+  const found = resolveLocalNekoEndpoint(env);
+  assert.equal(found.base.origin, "http://[::1]:19877");
+  assert.equal(found.token, "");
+  assert.equal(resolveLocalNekoEndpoint({ ...env, NEKO_AGENT_TOKEN: "test-only" }).token, "test-only");
+  for (const url of ["https://example.test", "http://localhost:0", "http://localhost/nested",
+    "http://user:password@localhost", "http://localhost/?x=1"]) {
+    assert.equal(resolveLocalNekoEndpoint({ ...env, NEKO_AGENT_URL: url }), null);
+  }
+  writeFileSync(record, JSON.stringify({ host: "example.test", port: 19877 }));
+  assert.equal(resolveLocalNekoEndpoint(env), null);
+  writeFileSync(record, " ".repeat(16385));
+  assert.equal(resolveLocalNekoEndpoint(env), null);
 });
 
 test("native provider args, model picker, draft override, titles and sidebar", { timeout: 8000 }, async t => {

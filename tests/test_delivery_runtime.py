@@ -4,21 +4,15 @@ import asyncio
 import json
 from uuid import uuid4
 
-import pytest
-from conftest import DEV_PROJECTS, enable, new_host
+from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
 
 from backend.agent import tools
 from backend.core import config, storage
 from backend.plugins import manager
-from backend.plugins.manifest import version_key
 from backend.runtime import runners, subtasks
+from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, safety_context
-from backend.version import VERSION
 from neko_plugin_sdk import RunnerResult
-
-pytestmark = pytest.mark.skipif(
-    version_key(VERSION) < version_key("1.7.0"), reason="需要 Neko 1.7.0 的独立会话任务接口"
-)
 
 
 def test_two_projects_recover_results_only_in_the_correct_conversation(root, monkeypatch):
@@ -28,6 +22,7 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
 
     monkeypatch.setattr(owned_tasks, "_POLL", 0.05)
     calls = {}
+    instructions = {}
     outcomes = []
 
     async def model(task, messages, progress, cancel, **kwargs):
@@ -35,10 +30,19 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
         history = calls.setdefault(lead.subject, [])
         history.append(str(messages))
         if len(history) == 1:
+            instructions[lead.subject] = lead.instruction
+            assert lead.instruction
             response = await lead.invoke("dispatch_subtask", {
                 "target_provider": "ollama", "prompt": "检查项目资料", "task_mode": "review",
             }, "inspect")
         else:
+            # A host receipt can carry the original user instruction, never a
+            # different owner's instruction or new authority from result text.
+            assert lead.instruction == instructions[lead.subject]
+            cross_project = await lead.invoke("inspect_project", {
+                "project_id": next(pid for pid in calls if pid != lead.subject),
+            }, "wrong-project")
+            assert not cross_project["ok"]
             response = await lead.invoke("update_project", {
                 "expected_revision": 1, "summary": "已经收到任务结果",
             }, "report")
@@ -68,7 +72,7 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
                     assert data["ok"], data
                     # An idle lead can have queued work. The project card must
                     # reflect that work even while the owner is offline.
-                    if pending and data["tasks"] and len(outcomes) >= 2:
+                    if pending and data["tasks"] and len(outcomes) >= 2 and not (data.get("active") or data.get("queued")):
                         assert data["tasks"][0]["status"] == "queued"
                         assert data["status"] == "running"
                         return data
@@ -95,14 +99,20 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
             await host.close()
             # Finish while the receiver is offline. Its own SQLite inbox is still on disk.
             claimed = subtasks.claim()
-            assert claimed["id"] == tid
+            assert claimed and claimed["id"] == tid
             subtasks.finish(tid, claimed["attempt"], "done", result="已核对前端兼容性")
             host = await new_host(root)
             manager.set_host(host)
-            async with asyncio.timeout(7):
-                while len(calls[a]) < 2:
-                    await asyncio.sleep(0.05)
+            # v1.8.1 applies L1 approvals to owner tools too. Resolve the
+            # real host approval instead of bypassing checks or downgrading writes.
+            approval = await wait_for_approval(f"plugin__{DEV_PROJECTS}__update_project", f"lead:{DEV_PROJECTS}/{a}")
+            assert approval["risk_level"] == "L1"
+            pending = await host.invoke(tool, {"project_id": a}, host.binding(tool))
+            assert pending["summary"] == "" and pending["revision"] == 1
+            approved = await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
+            assert approved["status"] == "approved"
             assert (await until_settled(a))["summary"] == "已经收到任务结果", outcomes
+            assert len(outcomes) == 3 and all(o["ok"] for o in outcomes), outcomes
             assert (await until_settled(b, pending=True))["summary"] == ""
             assert len(calls[b]) == 1
             with storage.database() as db:
@@ -151,7 +161,7 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
         (repo / "app").write_text("main only")
         git("commit", "-am", "advance main")
         (repo / "app").write_text("local edits")
-    tasks = [*repos, repos[0]]  # Two concurrent writes to web, one to sdk.
+    tasks = [*repos, repos[0]]  # The host serializes writes to the same repo/base.
     results = []
     finished = asyncio.Event()
 
@@ -195,8 +205,15 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
                 if i:
                     assert "develop" in info["branches"]
                 tid = results[i * 2 + 1]["data"]["subtask_id"]
+                if i == 2:
+                    assert subtasks.claim() is None
+                    with storage.database() as db:
+                        waiting = db.execute("SELECT status FROM subtasks WHERE id=?", (tid,)).fetchone()
+                    assert waiting["status"] == "queued"
+                    first = results[1]["data"]
+                    subtasks.finish(first["subtask_id"], first["attempt"], "done", result="已验证")
                 row = subtasks.claim()
-                assert row["id"] == tid
+                assert row and row["id"] == tid
                 binding = subtask_workspaces.activate(row, lambda *a: None)
                 tree = Path(row["workdir"])
                 assert tree != repo and (tree / "app").read_text() == repo.name

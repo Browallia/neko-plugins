@@ -37,14 +37,15 @@ export type Project = {
   codex_sessions?: string[];
   stale?: boolean;
 };
-export type OwnerModel = { provider: string; model: string };
+export type OwnerModel = { provider: string; model: string; effort?: string };
 export type TurnRoute = OwnerModel & { mode: "global" | "project"; route_revision: number };
 export type OwnerRoute = {
   revision: number;
   override: OwnerModel | null;
   global_default: OwnerModel | null;
   global_availability: "available" | "unavailable" | "unknown";
-  items: OwnerModel[];
+  items: (OwnerModel & { efforts?: string[] })[];
+  effective_effort?: string | null;
   error?: string;
 };
 

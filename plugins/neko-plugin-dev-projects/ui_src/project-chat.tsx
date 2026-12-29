@@ -1,5 +1,5 @@
 import { useCallback, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { MessageCircle } from "lucide-react";
+import { Check, ChevronDown, Gauge, MessageCircle } from "lucide-react";
 import { CatThinking, Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
 import { ProjectRequestError, type OwnerModel, type OwnerRoute, type TurnRoute, PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
 import { GitChanges } from "./project-git";
@@ -59,7 +59,7 @@ const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
 });
 
 function modelLabel(route?: OwnerModel | null) {
-  return route ? route.provider + " · " + route.model : "暂不可用";
+  return route ? [route.provider, route.model, route.effort].filter(Boolean).join(" · ") : "暂不可用";
 }
 
 function turnLabel(route: TurnRoute) {
@@ -76,12 +76,31 @@ function OwnerSelector({ project, client }: Pick<ChatProps, "project" | "client"
   const active = project.active;
   useEffect(() => setNotice(""), [active?.message_id]);
 
+  const picker = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!picker.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [open]);
+
   async function change(model: OwnerModel | null) {
     if (!data || busy) return;
+    setOpen(false);
+    trigger.current?.focus();
     setBusy(true);
     setNotice("");
     try {
-      const route = model ? { provider: model.provider, model: model.model } : null;
+      const route = model ? { provider: model.provider, model: model.model, effort: model.effort } : null;
       accept(await client.setOwnerRoute(project.id, data.revision, route));
       setNotice(active ? "已保存，本轮不变，下一轮生效。" : "已保存，下一轮生效。");
     } catch (e) {
@@ -95,21 +114,54 @@ function OwnerSelector({ project, client }: Pick<ChatProps, "project" | "client"
   }
 
   const selected = data?.override;
-  const index = data?.items.findIndex(r => r.provider === selected?.provider && r.model === selected?.model);
-  const warning = data?.global_availability === "unavailable" ? "（不可用）"
-    : data?.global_availability === "unknown" ? "（暂不可验证）" : "";
-  return <div className="pr-owner" aria-label="负责人模型请求目标">
-    {!data && !error && <div>正在读取负责人模型…</div>}
-    {active && <div>本轮请求目标 · {active.owner_route ? turnLabel(active.owner_route) : "等待路由信息"}</div>}
-    {data && <label>{active ? "下一轮" : "请求目标"}
-      <select aria-label="项目负责人模型" disabled={busy || project.status === "archived"}
-        value={selected ? String(index) : "global"}
-        onChange={e => void change(e.target.value === "global" ? null : data.items[Number(e.target.value)])}>
-        <option value="global">{selected ? "恢复跟随全局默认" : "跟随全局"} · {modelLabel(data.global_default)}{warning}</option>
-        {selected && index === -1 && <option value="-1" disabled>项目指定 · {modelLabel(selected)}</option>}
-        {data.items.map((item, i) => <option key={i} value={i}>项目指定 · {modelLabel(item)}</option>)}
-      </select>
-    </label>}
+  const current = selected ?? data?.global_default;
+  const matches = (item: OwnerModel) => item.provider === current?.provider && item.model === current?.model;
+  const levels = data?.items.find(matches)?.efforts ?? [];
+  const visible = data?.items.filter(item => modelLabel(item).toLowerCase().includes(query.trim().toLowerCase()));
+  const levelName = (value?: string | null) => value === "xhigh" ? "XHigh"
+    : value ? value[0].toUpperCase() + value.slice(1) : "默认";
+  const short = (item?: OwnerModel | null) => item?.model.split("/").pop() || "暂不可用";
+  return <div className="pr-owner">
+    {!data && !error && <div>正在读取模型…</div>}
+    {active && <div>本轮请求目标 · {active.owner_route ? turnLabel(active.owner_route) : "等待选择模型"}</div>}
+    {data && <div className="pr-picker" ref={picker} onKeyDown={event => {
+      if (open && event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }}>
+      <button type="button" ref={trigger} aria-expanded={open} aria-label="项目负责人模型"
+        title={modelLabel(current)} disabled={busy} onClick={() => { setQuery(""); setOpen(!open); }}>
+        {active && "下一轮"}{!selected && <small>跟随全局</small>}
+        <strong>{short(current)}</strong>
+        {!!levels.length && <><Gauge size={15} />{levelName(data.effective_effort)}</>}
+        <ChevronDown size={14} />
+      </button>
+      {open && <div className="pr-model-panel" role="group" aria-label="项目会话模型">
+        {!!levels.length && current && <div className="pr-levels" role="group" aria-label="推理强度">
+          <span>推理强度</span>
+          {["", ...levels.filter(Boolean)].map(level => <button type="button" key={level}
+            aria-pressed={(selected?.effort || "") === level}
+            onClick={() => change({ ...current, effort: level || undefined })}>{levelName(level)}</button>)}
+          {!selected && <small>调整强度会为本项目固定当前模型</small>}
+        </div>}
+        {data.items.length > 6 && <input type="search" aria-label="搜索模型" placeholder="搜索模型"
+          value={query} onChange={event => setQuery(event.target.value)} />}
+        <div className="pr-model-list">
+          <button type="button" aria-pressed={!selected} onClick={() => change(null)}>
+            <span>跟随全局<small>{modelLabel(data.global_default)}{data.global_availability !== "available" && " · 请检查配置"}</small></span>
+            {!selected && <Check size={16} />}
+          </button>
+          {visible?.map(item => <button type="button" title={modelLabel(item)} key={modelLabel(item)}
+            aria-pressed={!!selected && matches(item)} onClick={() => change(matches(item) && selected ? selected : item)}>
+            <span>{short(item)}<small>{[item.provider, ...item.model.split("/").slice(0, -1)].join(" · ")}</small></span>
+            {selected && matches(item) && <Check size={16} />}
+          </button>)}
+          {!visible?.length && query && <p>没有匹配的模型</p>}
+        </div>
+      </div>}
+    </div>}
     {notice && <div role="status">{notice}</div>}
     {(error || data?.error) && <div role="alert" className="pr-warn">{error || data?.error}
       <button type="button" onClick={() => reload(n => n + 1)}>刷新模型</button>

@@ -637,20 +637,20 @@ test("owner model changes affect the next turn, preserve full IDs and refresh on
         override = body.route;
       }
       return Response.json({ revision, override, global_default: global, global_availability: "available",
-        items: [{ ...choice, label: "custom" }] });
+        items: [{ ...choice, label: "custom", efforts: ["medium", "high"] }] });
     });
-  const selector = ui.host.querySelector("select[aria-label=项目负责人模型]")!;
-  const choose = (value: string) => act(async () => {
-    selector.value = value;
-    selector.dispatchEvent(new window.Event("change", { bubbles: true }));
-  });
+  const choose = async (value: string) => {
+    await act(async () => ui.host.querySelector("button[aria-label=项目负责人模型]")!.click());
+    await act(async () => ui.host.querySelectorAll(".pr-model-list button")[value === "global" ? 0 : 1].click());
+  };
   assert.equal(ui.host.querySelectorAll(".pr-route-tag").length, 1);
   await choose("0");
   assert.match(ui.host.textContent, /本轮请求目标 · 跟随全局 · codex · default/);
   assert.match(ui.host.textContent, /本轮不变，下一轮生效/);
-  await choose("global");
+  await act(async () => ui.host.querySelector("button[aria-label=项目负责人模型]")!.click());
+  await act(async () => ui.host.querySelectorAll(".pr-levels button")[1].click());
   assert.match(ui.host.textContent, /其他窗口已修改/);
   await choose("global");
   assert.deepEqual(writes, [{ expected_revision: 0, route: choice },
-    { expected_revision: 1, route: null }, { expected_revision: 2, route: null }]);
+    { expected_revision: 1, route: { ...choice, effort: "medium" } }, { expected_revision: 2, route: null }]);
 });

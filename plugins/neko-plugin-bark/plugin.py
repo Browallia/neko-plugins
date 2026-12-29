@@ -1,7 +1,7 @@
 """Bark notification channel for Neko PA."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -47,6 +47,59 @@ def in_quiet_hours(start, end, now=None):
     return current >= start or current < end
 
 
+def event_key(event, data):
+    key = data.get("dedup_key")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    if event.startswith("subtask."):
+        return f"{event}:{data['subtask_id']}:{data.get('attempt', 0)}"
+    if event == "decision.required":
+        return f"decision:{data['message_id']}"
+    if event == "approval.required":
+        return f"approval:{data['approval_id']}"
+    if event == "echo.due":
+        return f"echo:{data['echo_id']}:{data['due_date']}"
+    if event == "todo.due":
+        return f"todo:{data['task_id']}:{data.get('due_at') or data['day']}"
+    if event == "dreaming.report_ready":
+        return f"dreaming:{data['day']}"
+    raise ValueError("未知通知事件")
+
+
+@dataclass(frozen=True)
+class Receipt(DeliveryResult):
+    suppressed_by: str = ""
+    status: str = field(init=False)
+
+    def __post_init__(self):
+        status = (self.skipped_reason or "sent") if self.ok else "failed"
+        object.__setattr__(self, "status", status)
+
+
+def normalize(result):
+    if isinstance(result, Receipt):
+        return result
+    reason = result.skipped_reason
+    source = ""
+    if reason in {
+        "quiet_hours",
+        "gate:quiet_hours",
+        "gate:quiet_hours_feed",
+        "quiet_hours_suppressed",
+    }:
+        reason, source = "quiet_hours_suppressed", "host"
+    elif reason in {"gate:dedup_24h", "gate:deduplicated"}:
+        reason = "deduplicated"
+    return Receipt(
+        result.ok,
+        result.channel_id,
+        provider_message_id=result.provider_message_id,
+        skipped_reason=reason,
+        error=result.error,
+        suppressed_by=source,
+    )
+
+
 class BarkPlugin(PluginBase):
     channel_id = "bark_ios"
 
@@ -59,15 +112,18 @@ class BarkPlugin(PluginBase):
         cfg = self.ctx.config
         key = self.ctx.secrets.get("device_key")
         if not key:
-            return DeliveryResult(
-                False, self.channel_id, error="请先配置 Bark Device Key"
-            )
+            return Receipt(False, self.channel_id, error="请先配置 Bark Device Key")
         if (
             cfg["quiet_hours_enabled"]
             and not message.bypass_quiet_hours
             and in_quiet_hours(cfg["quiet_hours_start"], cfg["quiet_hours_end"])
         ):
-            return DeliveryResult(True, self.channel_id, skipped_reason="quiet_hours")
+            return Receipt(
+                True,
+                self.channel_id,
+                skipped_reason="quiet_hours_suppressed",
+                suppressed_by="plugin",
+            )
         title = redact(message.title)
         body = redact(message.body)
         group = redact(message.group or cfg["default_group"] or "Neko")
@@ -86,9 +142,7 @@ class BarkPlugin(PluginBase):
             try:
                 validate_url(url)
             except ValueError:
-                return DeliveryResult(
-                    False, self.channel_id, error="无效的通知跳转地址"
-                )
+                return Receipt(False, self.channel_id, error="无效的通知跳转地址")
             payload["url"] = url
         endpoint = cfg["server_url"].rstrip("/") + "/push"
         loopback = urlsplit(endpoint).hostname in {"localhost", "127.0.0.1", "::1"}
@@ -106,20 +160,20 @@ class BarkPlugin(PluginBase):
                 response.raise_for_status()
                 data = response.json()
                 if isinstance(data, dict) and data.get("code") == 200:
-                    return DeliveryResult(True, self.channel_id)
-                return DeliveryResult(
+                    return Receipt(True, self.channel_id)
+                return Receipt(
                     False, self.channel_id, error="Bark 拒绝推送，请检查设备配置"
                 )
             except PluginHttpConnectError:
                 if delay is not None:
                     await asyncio.sleep(delay)
             except PluginHttpTimeoutError:
-                return DeliveryResult(False, self.channel_id, error="Bark 请求超时")
+                return Receipt(False, self.channel_id, error="Bark 请求超时")
             except (PluginHttpError, ValueError):
-                return DeliveryResult(
+                return Receipt(
                     False, self.channel_id, error="Bark 请求失败，请检查服务地址"
                 )
-        return DeliveryResult(False, self.channel_id, error="无法连接到 Bark 服务")
+        return Receipt(False, self.channel_id, error="无法连接到 Bark 服务")
 
     async def test_connection(self):
         return await self.send(
@@ -147,6 +201,7 @@ class BarkPlugin(PluginBase):
         )
         return {
             "ok": result.ok,
+            "status": result.status,
             "skipped": result.skipped_reason,
             "error": result.error,
         }
@@ -157,7 +212,6 @@ class BarkPlugin(PluginBase):
         if event == "decision.required":
             if not cfg["notify_pending_decisions"]:
                 return None
-            key = f"decision:{data['message_id']}"
             group = "需确认"
             message = NotificationMessage(
                 f"[需确认] {data['title']}",
@@ -167,10 +221,7 @@ class BarkPlugin(PluginBase):
         elif event not in cfg["subscribed_events"]:
             return None
         elif category == "subtask":
-            task = data["subtask_id"]
-            attempt = data.get("attempt", 0)
             title = data.get("title", "")
-            key = f"{event}:{task}:{attempt}"
             group = "任务"
             if event == "subtask.completed":
                 summary = data.get("summary")
@@ -207,7 +258,6 @@ class BarkPlugin(PluginBase):
                     severity="warning",
                 )
         elif event == "approval.required":
-            key = f"approval:{data['approval_id']}"
             group = "审批"
             message = NotificationMessage(
                 "[安全审批] 需要你的确认",
@@ -216,20 +266,14 @@ class BarkPlugin(PluginBase):
                 bypass_quiet_hours=True,
             )
         elif event == "echo.due":
-            key = f"echo:{data['echo_id']}:{data['due_date']}"
             group = "复盘"
             message = NotificationMessage(
                 "[复盘] 决策复盘已到期", data["decision_quote"]
             )
         elif event == "todo.due":
-            key = data.get("dedup_key")
-            if not key:
-                due = data.get("due_at") or data["day"]
-                key = f"todo:{data['task_id']}:{due}"
             group = "待办"
             message = NotificationMessage("[待办提醒]", data["content"])
         elif event == "dreaming.report_ready":
-            key = f"dreaming:{data['day']}"
             group = "手记"
             message = NotificationMessage(
                 "[手记] 夜间整理手记已生成", data["summary"], severity="info"
@@ -238,12 +282,13 @@ class BarkPlugin(PluginBase):
             return None
         suffix = f" · {group}"
         base = cfg["default_group"] or "Neko"
-        return await self.ctx.deliver_with_dedup(
+        result = await self.ctx.deliver_with_dedup(
             self,
             replace(
                 message,
                 category=category,
-                dedup_key=key,
+                dedup_key=event_key(event, data),
                 group=base[: 32 - len(suffix)] + suffix,
             ),
         )
+        return normalize(result)

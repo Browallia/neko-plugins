@@ -1735,7 +1735,7 @@ def test_shortcut_default_url_and_skill_files_valid(root):
         default_url
         == "https://www.icloud.com/shortcuts/964ae16fddc2493496b65bbef2d4d562"
     )
-    assert manifest["min_pa_version"] == "1.4.0"
+    assert manifest["min_pa_version"] == "1.5.0"
     assert {"skills", "views", "digest"} <= set(manifest["capabilities"])
     assert [s["slug"] for s in manifest["bundled_skills"]] == [
         "health-daily-coach",
@@ -1764,7 +1764,7 @@ def test_manifest_skills_and_host_loading(root):
 
     pkg = REPO / "plugins" / APPLE
     manifest = load_manifest(pkg)
-    assert manifest["min_pa_version"] == "1.4.0"
+    assert manifest["min_pa_version"] == "1.5.0"
     assert {"skills", "views", "digest"} <= set(manifest["capabilities"])
     assert manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "hooks" not in manifest
@@ -2148,6 +2148,51 @@ def test_v050_views_render_and_tool_ui_view(root):
             assert resolved["view_id"] == "daily_dashboard"
             assert resolved["rendered"] is True
             assert resolved["status"] == "ok"
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_import_and_network_boundaries(root, caplog):
+    async def scenario():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, APPLE)
+            for field, value in [
+                ("import_path", str(root / ".." / "private.xml")),
+                ("import_path", "relative.xml"),
+                ("webdav_url", "https://dav.jianguoyun.com.other.example/"),
+                ("public_base_url", "https://health.example:"),
+                ("public_base_url", "https://" + "a." * 126 + "cn"),
+                ("public_base_url", "https://127.0.0.1"),
+                ("public_base_url", "https://health.example:8080"),
+                ("public_base_url", "https://health.example@evil.example"),
+            ]:
+                with pytest.raises(ValueError):
+                    mode = "webhook" if field == "public_base_url" else "webdav"
+                    plugin.validate_config(
+                        dict(plugin.ctx.config, sync_mode=mode, **{field: value})
+                    )
+            plugin.validate_config(
+                dict(
+                    plugin.ctx.config,
+                    sync_mode="webhook",
+                    public_base_url="https://health.xn--fiqs8s",
+                )
+            )
+            secret = "sensitive-test-marker"
+            (root / "actual").mkdir()
+            (root / "actual" / (secret + ".xml")).write_bytes(XML)
+            (root / "alias").symlink_to(root / "actual", target_is_directory=True)
+            with caplog.at_level("INFO"):
+                await host.configure(
+                    APPLE, {"import_path": str(root / "alias" / (secret + ".xml"))}, []
+                )
+                await host.action(APPLE, "import_local_export")
+                await plugin.import_task
+            assert plugin.import_state["status"] == "error"
+            assert secret not in caplog.text + str(plugin.import_state)
         finally:
             await host.close()
 

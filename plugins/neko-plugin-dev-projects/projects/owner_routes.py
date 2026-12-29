@@ -29,9 +29,14 @@ def directory():
 
 
 def catalog(routes):
+    # Reasoning levels are optional. A capability lookup failure must not hide the model list.
+    try:
+        efforts = host.ctx.runtime.supported_efforts(routes) if routes else {}
+    except Exception:
+        efforts = {}
     return dict(
         items=[
-            dict(provider=provider, model=model, label=model)
+            dict(provider=provider, model=model, label=model, efforts=efforts.get(provider, {}).get(model, []))
             for provider, models in (routes or {}).items()
             for model in models
         ],
@@ -63,7 +68,9 @@ def resolve_override(route, routes):
         raise HTTPException(503, UNKNOWN) from exc
     except Exception as exc:
         raise HTTPException(500, UNKNOWN) from exc
-    if resolved != route:
+    if route.get("effort") and result.get("effort") != route["effort"]:
+        raise HTTPException(422, "该模型不支持所选推理强度，请重新选择。")
+    if resolved != target(route):
         raise HTTPException(422, OFFLINE)
     return result
 
@@ -77,7 +84,8 @@ def resolve_turn(preference):
 def describe(preference):
     routes = directory()
     try:
-        default = target(host.ctx.runtime.resolve_route("review"))
+        effective = host.ctx.runtime.resolve_route("review")
+        default = target(effective)
     except Exception:
         default = None
     if not default or default["provider"] in BLOCKED:
@@ -90,6 +98,7 @@ def describe(preference):
         global_status = "available"
 
     override = preference["override"]
+    effort = effective.get("effort") if default else None
     status = global_status
     error = {
         "unknown": "全局默认模型暂不可验证。",
@@ -97,13 +106,14 @@ def describe(preference):
     }.get(status)
     if override:
         try:
-            resolve_override(override, routes)
+            effort = resolve_override(override, routes).get("effort")
             status, error = "available", None
         except HTTPException as exc:
             status = "unknown" if exc.status_code >= 500 else "unavailable"
             error = exc.detail
     return dict(
         **preference,
+        effective_effort=effort if not error else None,
         **catalog(routes),
         mode="project" if override else "global",
         global_default=default,

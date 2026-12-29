@@ -813,7 +813,7 @@ def test_owner_api_and_migration(project, owner):
     assert {r["provider"] for r in first["items"]} == {"codex", "unknown-plugin"}
     other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
     before = store.read(pid)
-    for invalid in [{}, {"route": dict(OWNER_PAIR, effort="high")},
+    for invalid in [{}, {"route": dict(OWNER_PAIR, effort="unsupported")},
                     {"route": dict(OWNER_PAIR, provider="claude", model="x")},
                     {"route": dict(OWNER_PAIR, model="Model-A")}]:
         assert client.patch(path, json=dict(expected_revision=0, **invalid)).status_code == 422
@@ -1128,3 +1128,23 @@ def test_owner_resolution_error_keeps_preference(project, owner, monkeypatch, fa
         project.api.set_owner_route(owner.pid, change)
     assert exc.value.status_code == code and SECRET not in exc.value.detail
     assert project.store.read_preference(owner.pid) == dict(override=None, revision=0)
+
+
+def test_owner_effort_roundtrip(project, owner):
+    change = project.models.OwnerRouteChange
+    route = dict(OWNER_PAIR, effort="high")
+    project.api.set_owner_route(owner.pid, change(expected_revision=0, route=route))
+    project.host.initialize(project.host.ctx)
+    assert project.api.owner_route(owner.pid)["override"] == route
+    assert project.api.owner_route(owner.pid)["effective_effort"] == "high"
+    assert project.api.set_owner_route(owner.pid, change(expected_revision=1, route=OWNER_PAIR))["override"] == OWNER_PAIR
+
+
+def test_missing_effort_catalog_keeps_models(project, owner, monkeypatch):
+    def unavailable(*args):
+        raise OSError("offline")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "supported_efforts", unavailable)
+    items = project.api.owner_route(owner.pid)["items"]
+    assert any(item["provider"] == "unknown-plugin" for item in items)
+    assert all(item["efforts"] == [] for item in items)

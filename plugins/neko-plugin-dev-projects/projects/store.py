@@ -553,9 +553,11 @@ def update(pid, body, *, owner=False, decision=None):
 
 def owner_preference(db, pid):
     row = db.execute(
-        "SELECT provider,model,revision FROM project_owner_routes WHERE project_id=?", (pid,)
+        "SELECT provider,model,effort,revision FROM project_owner_routes WHERE project_id=?", (pid,)
     ).fetchone()
     override = dict(provider=row["provider"], model=row["model"]) if row and row["provider"] else None
+    if override and row["effort"]:
+        override["effort"] = row["effort"]
     return dict(revision=row["revision"] if row else 0, override=override)
 
 
@@ -572,12 +574,12 @@ def save_preference(pid, change):
             raise HTTPException(409, "模型设置已在其他窗口修改，请刷新后重试")
         route = change.route
         db.execute(
-            """INSERT INTO project_owner_routes(project_id,provider,model,revision,updated_at)
-               VALUES(?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
-               provider=excluded.provider, model=excluded.model,
+            """INSERT INTO project_owner_routes(project_id,provider,model,effort,revision,updated_at)
+               VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
+               effort=excluded.effort, provider=excluded.provider, model=excluded.model,
                revision=excluded.revision, updated_at=excluded.updated_at""",
             (pid, route.provider if route else None, route.model if route else None,
-             change.expected_revision + 1, now()),
+             route.effort if route else None, change.expected_revision + 1, now()),
         )
         return owner_preference(db, pid)
 

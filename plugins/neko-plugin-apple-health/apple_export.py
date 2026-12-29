@@ -76,12 +76,29 @@ class BoundedXML:
                 return content[:cutoff]
 
 
-@contextmanager
-def xml_stream(path):
-    path = Path(path).expanduser()
+def history_path(value):
+    path = Path(value)
+    if not path.is_absolute() or path.anchor != "/" or ".." in path.parts or "\\" in str(path) or "\0" in str(path):
+        raise InputError("历史导入须使用无目录穿越的主机绝对路径")
     if path.suffix.lower() not in {".zip", ".xml"}:
         raise InputError("仅支持本地 .xml 或 .zip 文件")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    return path
+
+
+@contextmanager
+def xml_stream(path):
+    path = history_path(path)
+    # Resolve one component at a time relative to pinned directory handles.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
     with os.fdopen(fd, "rb") as source:
         details = os.fstat(source.fileno())
         if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_EXPANDED:

@@ -76,6 +76,8 @@ def initialize(context):
             );
             CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id);
         """)
+        if "effort" not in {row["name"] for row in db.execute("PRAGMA table_info(project_owner_routes)")}:
+            db.execute("ALTER TABLE project_owner_routes ADD COLUMN effort TEXT")
         if "materials_hash" not in {row["name"] for row in db.execute("PRAGMA table_info(project_threads)")}:
             db.execute("ALTER TABLE project_threads ADD COLUMN materials_hash TEXT")
         if "owner_route" not in {row["name"] for row in db.execute("PRAGMA table_info(project_messages)")}:

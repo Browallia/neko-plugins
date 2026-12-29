@@ -1,10 +1,10 @@
-# Neko 1.4.0 插件开发规范与协议手册（Protocol v2.0）
+# Neko 插件开发规范与协议手册（Protocol v2.0 / SDK 1.5，宿主 v1.8.1）
 
 [← 返回仓库首页](../README.md)
 
-本文档为 **[Neko](https://github.com/Browallia/neko-agent) 1.4.0（Protocol v2.0 / `neko_plugin_sdk 1.4`）** 的完整插件开发协议、权限模型、安全红线与发布规范，面向插件开发者与 AI Coding Agent。
+本文档面向插件开发者与 AI Coding Agent，以 **[Neko v1.8.1](https://github.com/Browallia/neko-agent/tree/v1.8.1)** 为本仓开发和全量验证基线。各插件仍按实际使用的能力和权限声明 `min_pa_version`；已有插件可保留较早的兼容下限，不能仅凭 SDK 版本判断兼容性。
 
-协议核心原则为 **「主会话轻量、端口授权、按需隔离」**：进程内零新增常驻子进程、工具强制 `secondary`、唯一公开 SDK 边界、统一摘要/Dreaming 隐私门禁与沙箱工作台默认隔离。
+协议核心原则为 **「主会话轻量、端口授权、按需隔离」**：受信代码可在进程内运行，需要隔离时由宿主管理沙箱进程；工具强制 `secondary`，统一使用公开 SDK、摘要/Dreaming 隐私门禁与默认隔离的沙箱工作台。
 
 ## 目录
 
@@ -12,10 +12,11 @@
 - [六条工程红线（静态 + 运行时强制）](#六条工程红线静态--运行时强制)
 - [清单契约（`plugin.json`）](#清单契约pluginjson)
   - [`schema_version`: `"2.0"` vs `"1.0"` 差异](#schema_version-20-vs-10-差异)
+  - [运行时与升级权限复核](#运行时与升级权限复核)
   - [能力与最低宿主版本矩阵](#能力与最低宿主版本矩阵)
   - [最小权限与三层网络权限表](#最小权限与三层网络权限表)
 - [核心接口规范](#核心接口规范)
-  - [1. `neko_plugin_sdk 1.4` 与受管 `ctx.http`](#1-neko_plugin_sdk-14-与受管-ctxhttp)
+  - [1. `neko_plugin_sdk 1.5` 与受管 `ctx.http`](#1-neko_plugin_sdk-15-与受管-ctxhttp)
   - [2. 统一摘要（`DigestProvider`）与 Dreaming 三层隐私门禁](#2-统一摘要digestprovider与-dreaming-三层隐私门禁)
   - [3. 独立工作台隔离与 `HostBridge v1`](#3-独立工作台隔离与-hostbridge-v1)
   - [4. 其余能力速查规范](#4-其余能力速查规范)
@@ -34,13 +35,19 @@ neko-plugins/
 ├── assets/                     # 根 README 与 DEVELOPMENT.md 使用的 2× PNG 架构图（不打包进任何插件）
 ├── plugins/<plugin-id>/        # 目录名必须与 plugin.json 的 id 一致
 │   ├── plugin.json             # 清单（契约、能力、权限、config_schema）
-│   ├── plugin.py               # 入口（继承 neko_plugin_sdk.PluginBase）
+│   ├── plugin.py               # Python 插件入口（静态主题无入口）
 │   ├── LICENSE / README.md     # 独立许可证与开发者文档
 │   ├── skills/*.md             # 可选：插件 Skill（≤ 4 个，单文件 ≤ 16 KiB）
 │   ├── ui/ & ui_src/           # 可选：工作台产物（ui_src/ 打包自动排除）
 │   └── docs/                   # 推荐：用户图文教程（仅 PNG/JPEG/WebP）
 ├── dist/ & registry.json       # scripts/build_registry.py 生成的归档与索引
-├── scripts/                    # build_registry.py 与前端构建脚本
+├── catalog.json                # build_catalog.py 生成的双语展示目录，不用于安装
+├── scripts/
+│   ├── build_registry.py       # 打包与安装索引生成
+│   ├── build_catalog.py        # 展示目录生成与一致性校验
+│   ├── catalog_metadata.json   # 展示名称、简介、分类等维护数据
+│   ├── check_pr_redlines.py    # PR 红线校验（含历史归档保护）
+│   └── build_dev_projects_ui.mjs
 └── tests/                      # 基于宿主 PluginManager 的契约与边界测试
 ```
 
@@ -48,8 +55,8 @@ neko-plugins/
 
 ## 六条工程红线（静态 + 运行时强制）
 
-1. **进程内轻量运行（`python_inproc`）**：宿主复制独立快照并在独立模块命名空间加载；`timeout_sec` 限定 `1–120` 秒（默认 `15`）；运行期连续失败 **`FAILURE_LIMIT = 5`** 次自动熔断为 `degraded`。
-2. **唯一公开 SDK（`neko_plugin_sdk 1.4`）**：**严禁**导入任何 `backend.*` 私有模块、非字面量动态 import、裸 HTTP 客户端（`httpx` / `requests` / `aiohttp` / `urllib.request` / `http.client`）以及裸 `socket.create_connection` / `asyncio.create_subprocess_exec`（由 `tests/test_sdk_boundary.py` AST 强校验）。
+1. **只用宿主提供的运行时**：受信 Python 代码使用 `python_inproc`；需要硬超时或崩溃隔离时，可在 `1.8.1` 使用宿主沙箱 `python_process`。升级扩权须复核 `permission_diff` 和新指纹。
+2. **唯一公开 SDK（`neko_plugin_sdk 1.5`）**：**严禁**导入任何 `backend.*` 私有模块、非字面量动态 import、裸 HTTP 客户端（`httpx` / `requests` / `aiohttp` / `urllib.request` / `http.client`）以及裸 `socket.create_connection` / `asyncio.create_subprocess_exec`（由 `tests/test_sdk_boundary.py` AST 强校验）。
 3. **工具强制 `secondary` 与 L2 自动升格**：所有工具必须声明 `"exposure": "secondary"`，全名 `plugin__<plugin-id>__<tool-name>` **≤ 64 字符**；从市场/本地安装的非内置包若声明 `network:outbound*` 或 `network:private`，其 `uses_network: true` 或 `side_effect` 为 `write`/`external_write` 的 `L0`/`L1` 工具自动升格为 **`L2`**（触发主聊审批）。
 4. **受管出站网络（`ctx.http`）**：全部外呼走 `ctx.http`，按 `outbound` / `private` / `loopback` 三层最小权限放行，内置 DNS Pinning 与 SSRF/元数据硬拦截。
 5. **配置页极简**：默认展开区只放主路径必填项；低频项用 `"x-tier": "advanced"` 或 `"x-collapsed": true`；多模式用 `x-visible-when` / `x-required-when` 动态联动；多选用 `type: "array"` + `items.enum`；禁止往表单描述塞长教程。
@@ -65,15 +72,21 @@ neko-plugins/
 
 | 维度 | `"2.0"`（Neko `1.4.0+` 推荐） | `"1.0"`（兼容 Neko `1.3.0+`） |
 | --- | --- | --- |
-| `min_pa_version` | 强制 `≥ 1.4.0` | 按所选能力最低版本声明 |
+| `min_pa_version` | 解析器下限 `≥ 1.4.0`；按所用能力提高版本 | 按所选能力最低版本声明 |
 | 摘要与 Dreaming | 声明 `digest`（`daily` / `weekly` / `dreaming`），**禁止与 `briefing` 混写** | 声明 `briefing`（由 `V1BriefingAdapter` 接入 `daily`/`weekly`） |
 | 工作台默认隔离 | `workspace.nav.isolation` 默认 **`"sandbox_iframe"`**（可显式 `"trusted_esm"`） | 默认 `"trusted_esm"` |
-| 顶层字段变更 | 新增 `optional_capabilities`（与 `capabilities` 互斥）；**移除 `i18n`** | 允许 `i18n` |
+| 顶层字段变更 | 新增 `optional_capabilities`（条目不得与 `capabilities` 重复）；**移除 `i18n`** | 允许 `i18n` |
 | 严格规范字段 | `settings.status_card` 须用 `"mode": "status_panel"`；禁用 `renderer`、`parameters`、`supports_daily`/`supports_weekly` 旧别名 | 兼容上述旧别名 |
+
+### 运行时与升级权限复核
+
+- **`python_inproc`**：宿主从校验后的独立快照加载到独立模块命名空间，不提供 Python 安全沙箱，只用于受信代码。`timeout_sec` 为 `1–120` 秒（默认 `15`）；超时不会强制终止同步线程。运行期连续失败 5 次可熔断为 `degraded`。
+- **`python_process`（宿主 `1.8.1`）**：在 `runtime` 中声明 `type: "python_process"`、`entry`、可选的 `timeout_sec` 和 `max_concurrency`（`1–16`，默认 `4`，超额拒绝）。宿主使用 Bubblewrap 或通过 `NEKO_PLUGIN_SANDBOX_IMAGE` 指定的受信本地 Linux 容器镜像，走标准输入输出上的 JSON-RPC 2.0，不回退到进程内执行。每代进程串行处理调用；超时或协议异常会终止该代，不重放请求。支持工具、事件钩子、设置动作以及 API 型 provider；现有插件不可仅靠改类型迁移，不能假定进程内 SDK 端口都可用。
+- **`permission_diff`（宿主 `1.8.1`）**：升级时以最近一次获批的授权为基准，而非市场预览或尚未启用的版本。若新增工具、事件、域名、进程或宿主接口等授权，插件保持停用；用户须核对差异与当前包的 SHA-256 指纹后重新确认。降权后再次启用会收窄后续比较的基准。
 
 ### 能力与最低宿主版本矩阵
 
-顶层声明了对应扩展字段时，必须在 `capabilities` 中声明该能力（`runtime_providers` → `runtime_provider`，`bundled_skills` → `skills`）。协议 2.0 覆盖 12 项核心能力（另保留 `briefing` 供 Manifest 1.0 兼容）：
+顶层声明了对应扩展字段时，必须在 `capabilities` 中声明该能力（`runtime_providers` → `runtime_provider`，`bundled_skills` → `skills`）。协议 2.0 覆盖 13 项能力（另保留 `briefing` 供 Manifest 1.0 兼容）。表中的版本是能力引入历史，不替代当前的测试基线：
 
 | 能力 | 清单字段 | 宿主回调 / 入口 | 最低宿主 | 关键限制 |
 | --- | --- | --- | --- | --- |
@@ -84,12 +97,13 @@ neko-plugins/
 | `service` | — | `ctx.services.spawn/probe` | `0.6.0` | 需 `process:spawn:<bin>`；看门狗托管，禁凭证进 `argv` |
 | `webhooks` | `webhooks[]` | `async <handler>(WebhookRequest)` | `0.8.0` | `POST /api/plugins/<id>/webhooks/<ep>`；`bearer_secret`；≤ 10 MiB / 600 rpm |
 | `skills` | `bundled_skills[]` | `skills/*.md` | `0.9.0` | ≤ 4 个、单文件 ≤ 16 KiB；`<id>:<slug>` 只读热加载 |
-| `views` | `views[]` | `render_view(id, params, ctx)` | `0.9.0` | ≤ 8 个；`declarative`（6 块）+ `sandbox_html`（≤ 256 KiB 离线 CSP） |
+| `views` | `views[]` | `render_view(id, params, ctx)` | `0.9.0`；`stacked_bars` 需 `1.5.0+` | ≤ 8 个；`declarative`（7 种块）+ `sandbox_html`（≤ 256 KiB 离线 CSP） |
 | `briefing` | `briefing` | `build_briefing_section` | `0.9.0` | 旧版周期简报（3.0s 超时）；Manifest 2.0 请改用 `digest` |
 | `runtime_provider` | `runtime_providers` | `get_runtime_providers()` | `1.1.0` | 需 `runtime:provider`；1–32 实例；Codex Profile 需 `runtime:codex_profile` |
 | `api` | — | `get_api_router() -> APIRouter` | `1.2.0` | 挂载 `/api/plugins/<id>/api/*`；宿主鉴权 + 流式凭证脱敏 |
 | `attention` | — | `ctx.attention` + `resolve_attention_decision` | `1.2.0` | 必须与 `attention:publish` 成对声明；4 级语义 |
 | `digest` | `digest` | `collect_digest(DigestRequest)` | `1.4.0` | 统一 `daily`/`weekly`/`dreaming`；三层隐私门禁 + `dedup_keys` |
+| `theme` | `theme` | `static_theme`（无代码入口） | `1.5.0`（包内 CSS） | 仅 Manifest 2.0；`capabilities: ["theme"]`，`permissions: []` |
 
 ### 最小权限与三层网络权限表
 
@@ -100,8 +114,13 @@ neko-plugins/
 | `host:info` | `ctx.host_info` | 读取绑定地址、端口与 `AGENT_TOKEN` 强度（`require_token()`） |
 | `http:webhook` | Webhook 路由门禁 | 必须同时声明 `webhooks` 能力与 `secrets:own` |
 | `events:subscribe:<pat>` | Hook 事件路由白名单 | 如 `subtask.*`、`todo.due`、`decision.required`、`dreaming.report_ready` |
+| `events:publish:<namespace>.<event>` | `ctx.emit_domain_event` | 1.5.0+；仅可发布本插件命名空间内已授权的事件，不得冒用宿主保留命名空间；走宿主脱敏、限流与防环 |
+| `continuation:signal` | `ctx.continuations` | 1.7.0+；来源插件可报告已授权的一次性等待结果或撤回等待；普通提醒用 Attention |
 | `process:spawn:<bin>` | `ctx.services` 白名单 | 仅 `service` 能力可用；**严禁**声明 `process:spawn:codex(.exe)` |
 | `runtime:provider` / `runtime:codex_profile` | 执行器注册 / `ctx.codex_profiles` | 1.1.0+；Codex 隔离配置须经宿主工厂创建 |
+| `runtime:owner` | `ctx.runtime.bind_session_input` / `run_turn` / `list_tasks`；插件回调 `on_task_delivery` | 1.7.0+；同时声明 `runtime:invoke`，按 owner 隔离，宿主核对用户输入并管理任务及审批 |
+| `runtime:repository` | `ctx.runtime.inspect_repository` | 1.7.0+；受信进程内插件同时声明 `runtime:invoke`，只读检查用户指定 Git 仓库，远程信息不含凭据 |
+| `runtime:codex_history` | `ctx.runtime.codex_history_home` | 1.7.0+；受信进程内插件同时声明 `runtime:invoke`，仅只读查阅用户指定会话，不读取凭据，也不授予发消息权限 |
 | `runtime:invoke` / `attention:publish` | `ctx.runtime` / `ctx.attention` | 1.2.0+；复用宿主模型回合 / 发布主会话提醒 |
 | `network:outbound` / `network:outbound:<host\|*.domain\|*>` | `ctx.http` 公网层 | 仅 HTTPS；DNS 解析后按校验 IP 直连；通配符 `*.domain` 需 `1.3.0+` |
 | `network:private` | `ctx.http` 私网层（`1.3.0+`） | 仅 HTTPS；RFC1918 / CGNAT / ULA；调用须传 `allow_private=True` |
@@ -111,9 +130,11 @@ neko-plugins/
 
 ## 核心接口规范
 
-### 1. `neko_plugin_sdk 1.4` 与受管 `ctx.http`
+**项目会话与任务**：插件使用 `owner_binding` 隐藏由宿主注入的项目 ID；服务端仍须校验主体、写入范围和文档修订号。`bind_session_input` 只绑定当前经宿主验证的输入。`on_task_delivery` 以 `delivery_id` 去重，返回当前持久化状态，不等待模型。回执或 Git 评论不授予新权限；只有宿主可为匹配任务恢复原交办。v1.8.1 会审批独立会话内的 L1/L2 操作，L3 不可批准。代码写任务的工作树、仓库/基线资源锁和任务状态归宿主管理，插件不得绕过。
 
-所有插件入口类继承 `neko_plugin_sdk.PluginBase`，通过 `self.ctx` 使用已授权端口与纯函数（`redact`、`redact_secrets`、`atomic_write_text`、`validate_provider_endpoint` 等）：
+### 1. `neko_plugin_sdk 1.5` 与受管 `ctx.http`
+
+Python 插件入口类继承 `neko_plugin_sdk.PluginBase`，通过 `self.ctx` 使用已授权端口，并可调用 SDK 纯函数（如 `redact`、`redact_secrets`）与辅助函数（如 `atomic_write_text`、`validate_provider_endpoint`）。以下为进程内插件示例：
 
 ```python
 from neko_plugin_sdk import PluginBase, PluginHttpError
@@ -170,7 +191,7 @@ class DemoPlugin(PluginBase):
 
 ```json
 "schema_version": "2.0",
-"min_pa_version": "1.4.0",
+"min_pa_version": "1.8.1",
 "capabilities": ["tools", "digest"],
 "digest": {
   "domain": "health",
@@ -227,12 +248,15 @@ class DemoPlugin(PluginBase):
 | **`hooks`** | `event` 不含通配符且须匹配已声明的 `events:subscribe:<pat>`；支持 `filter` 精确键值过滤；回调须幂等轻量，避免阻塞 64 槽异步队列 |
 | **`webhooks`** | 仅支持 `POST` 与 `auth: {"type": "bearer_secret", "secret_field": "<x-secret>"}`；`handler` 禁重名生命周期方法；默认 2 MiB / 60 rpm（上限 10 MiB / 600 rpm） |
 | **`service`** | 通过 `ctx.services.probe` / `spawn` 启动白名单二进制；凭证仅通过 `secret_env` 注入，严禁拼接进 `argv`；宿主退出自动回收子进程 |
-| **`views`** | 优先 `mode: "declarative"`（6 种标准块：`kpi_grid`、`bar_line_chart`、`stacked_bar`、`heatmap_calendar`、`alert_list`、`data_table`）；`sandbox_html` 须严格离线零外链、禁 9 类标签（`meta`/`base`/`iframe`/`frame`/`frameset`/`object`/`embed`/`applet`/`link`）、使用 `--neko-*` 变量、≤ 256 KiB、必带 `fallback_markdown` |
+| **`views`** | 优先 `mode: "declarative"`（7 种标准块：`kpi_grid`、`bar_line_chart`、`stacked_bar`、`heatmap_calendar`、`alert_list`、`data_table`、`stacked_bars`）；`stacked_bars`（1.5.0+）为多列堆叠柱状图，不同于横向构成条 `stacked_bar`；看板用 `type: "stacked_bars"`，摘要趋势用 `kind: "stacked_bars"`。`sandbox_html` 须严格离线零外链、禁 9 类标签（`meta`/`base`/`iframe`/`frame`/`frameset`/`object`/`embed`/`applet`/`link`）、使用 `--neko-*` 变量、≤ 256 KiB、必带 `fallback_markdown` |
+| **`theme`** | 使用 `runtime: {"type": "static_theme"}`，只提供色板与可选的包内 CSS，不声明 Python 入口或权限；安装并确认指纹后可在外观选择器使用 |
 | **`skills`** | 位于 `skills/*.md`（单插件 ≤ 4 个、单文件 ≤ 16 KiB），首行带 JSON 注释元数据 `<!-- {"title":..., "trigger":..., "executor":...} -->`；确定性计算交由 `tools`，Skill 只做编排、缺数降级与免责声明 |
 | **`runtime_provider`** | 导出 `RuntimeProvider`（`descriptor`/`health_check`/`list_models`/`create_runner`/`aclose`）；`provider_id` 禁撞宿主内置 ID；多实例密钥仅存 `ctx.secret_vault`；Codex 隔离实例必须走 `ctx.codex_profiles.create_adapter(CodexProfileSpec(...))` |
 | **`attention`** | `ctx.attention.upsert(item_key, revision=..., level=...)` 严格递增乐观锁；4 级：`badge`（角标）/ `digest`（当期简报投影）/ `followup`（1.5s 合并展示卡，**永不触发主模型**）/ `decision`（跨端决策卡，回调 `resolve_attention_decision` 校验 `expected_revision`） |
 | **`config_schema`** | `x-secret: true` 必须为无 `default`/`enum`/`const` 的 `string` 并配 `secrets:own`；支持 `x-tier`（`primary`/`advanced`）、`x-collapsed`、`x-group`、`x-widget`（`segmented`/`select`/`url`/`textarea`）、`x-enum-labels`、`x-visible-when`、`x-required-when` |
 | **`docs/`** | `docs.entry` 指向 `docs/*.md`（单文件 ≤ 256 KiB）；按模式拆分 `topics` 与 `match_config`；每步 ≤ 3 行，仅允许真实脱敏 PNG/JPEG/WebP，严禁 SVG 与占位图 |
+
+**辅助模型路由**：获得用户明确授权后，provider 实例才可设置 `ProviderCapabilities(supports_auxiliary=True)`；默认关闭，支持主聊或子任务不等于获准用于摘要、整理等后台任务。清单只能收紧授权，不能替实例开启。宿主 `1.8.1` 连续两次快照刷新失败后会抑制探测并跳过该辅助路由 10 分钟，不把故障实例自动加入回退列表。
 
 ---
 
@@ -241,31 +265,33 @@ class DemoPlugin(PluginBase):
 ### 1. 本地检查与测试
 
 ```bash
-export PA_HOST=/path/to/neko-agent   # 指向已安装依赖的 Neko 1.4.0+ 宿主仓库
+# Python 3.11 / Node.js 22；宿主 SHA：0dc8e090cbbc58b9935e261f8d9caae9ed1c91e5
+export PA_HOST=/path/to/neko-agent
+export PERSONAL_AGENT_HOME="$(mktemp -d)"
 
 # 前端工作台构建与 Node UI / stdio 测试
 npm ci
+npm ci --prefix "$PA_HOST/frontend"
 npm run build:ui
 npm run test:ui
-# 使用主仓的 Playwright 和本机 Chrome。可选 NEKO_PREVIEW_DIR 指向已有目录，保存桌面和手机截图
-PLAYWRIGHT_CHANNEL=chrome npm run test:layout
+"$PA_HOST/frontend/node_modules/.bin/playwright" install chromium
+npm run test:layout
 
 # 打包一致性、静态规范与全量插件集成测试（含 SDK AST 边界检测）
 python3 scripts/build_registry.py --check
 python3 scripts/build_catalog.py --check
-"$PA_HOST/.venv/bin/ruff" check plugins scripts tests
-"$PA_HOST/.venv/bin/pytest" -q
+python3 scripts/check_pr_redlines.py --base-ref origin/main
+ruff check plugins scripts tests
+pytest -q
 ```
-
-改动提醒、摘要或图表时，用同一组数据对照主会话和插件页。提醒说清变化和是否要处理，概览保留现状，明细按需展开。状态要能追溯到记录，缺失值不能当作零或成功。可参考 `tests/summary-layout.browser.mts`，用真实组件补充普通数据、异常数据、长文本和空值样例。自动检查链接、交互和溢出，发布前再看截图核对层次、单位、图例和可读性。
 
 ### 2. 发布步骤与历史归档保护红线
 
 > **历史归档保护红线**：`dist/<plugin-id>-<version>.tar.gz` 一经发布即不可变。`scripts/build_registry.py` 会拒绝覆盖内容变化的已有归档，**严禁删除或覆写 `dist/` 中的历史版本包**。
 
 1. **递增版本**：修改 `plugins/<plugin-id>/plugin.json` 的 `version`（SemVer）；如改了工作台源码，先执行 `npm run build:ui`。
-2. **生成归档与索引**：运行 `python3 scripts/build_registry.py`（自动排除 `ui_src/`、`node_modules/`、`__pycache__/` 与隐藏目录），再运行 `python3 scripts/build_catalog.py` 更新展示目录。两者均用 `--check` 复核；新增权限时补齐中英文权限说明。
-3. **全量回归**：跑通 `ruff`、`pytest`、`npm run test:ui` 与 `npm run test:layout`，确认 `test_sdk_boundary.py` 0 违规。
+2. **生成归档与索引**：运行 `python3 scripts/build_registry.py`（自动排除 `ui_src/`、`node_modules/`、`__pycache__/` 与隐藏目录），再运行 `python3 scripts/build_catalog.py` 更新 `catalog.json`。两者均用 `--check` 复核；展示文案维护在 `scripts/catalog_metadata.json`，新增权限时补齐中英文权限说明。
+3. **全量回归**：执行上面的本地校验与测试（含 `check_pr_redlines.py`），确认 `test_sdk_boundary.py` 0 违规。
 4. **宿主核验**：在 Neko 插件详情页更新或通过单插件目录/`registry.json` 安装（若开发仓执行过 `npm ci`，本地目录安装请填单个插件目录 `plugins/<plugin-id>`，切勿填含 `node_modules/` 的仓库根目录），核对 SHA-256 与功能正常。
 
 ---
@@ -286,9 +312,9 @@ python3 scripts/build_catalog.py --check
 
 ### 3. 打包与 `dist/` 不可变纪律
 
-- **三处版本号严格一致**：仓库根 `README.md`（官方插件一览表）、`plugins/<plugin-id>/plugin.json`、`registry.json` 三处的 `version` 与 `min_pa_version` 必须完全一致。
+- **四处版本信息严格一致**：仓库根 `README.md`（官方插件一览表）、`plugins/<plugin-id>/plugin.json`、`registry.json` 与 `catalog.json` 的插件版本与最低宿主版本必须一致。以清单为准，重新生成安装索引和展示目录，不手工修补生成文件；`catalog.json` 供展示，不能代替 `registry.json` 或归档内清单。
 - **`dist/` 仅保留正式发布归档**：历史版本 `.tar.gz` 一经发布即不可删除或覆写；同时**严禁在 `dist/` 中混入 PR 迭代期未发布的中间 `.tar.gz` 废包**（同一 PR 反复修订时应保持单一目标版本，合入前清理掉迭代期残余的中间版本归档）。
-- **全绿验证门禁**：每次改动提交前，必须本地完整通过 `python3 scripts/build_registry.py`（及 `--check`）、`ruff check plugins scripts tests` 与 `pytest -q`（含 `tests/test_sdk_boundary.py`）；若改动前端工作台，同步通过 `npm run build:ui` 与 `npm run test:ui`。
+- **全绿验证门禁**：每次改动提交前，必须通过归档与目录 `--check`、`python3 scripts/check_pr_redlines.py --base-ref origin/main`、`ruff check plugins scripts tests` 与 `pytest -q`（含 `tests/test_sdk_boundary.py`）；若改动前端工作台，同步通过 `npm run build:ui` 与 `npm run test:ui`。
 
 ### 4. 配置页与文档纪律
 
@@ -300,6 +326,6 @@ python3 scripts/build_catalog.py --check
 - [ ] `min_pa_version` 与已发布宿主版本真实能力对齐，未提前声明未发布权限或宿主接口。
 - [ ] 清单坚持最小权限原则，工具全部为 `"exposure": "secondary"` 且全名 ≤ 64 字符。
 - [ ] 未清空 `contextvars.Context()` 绕过事件防环，未越过 SDK 边界私拉阻塞子进程或读写敏感外部库。
-- [ ] `README.md`、`plugin.json`、`registry.json` 三处版本号一致，`dist/` 无历史篡改、无 PR 中间废包。
-- [ ] `scripts/build_registry.py --check`、`scripts/build_catalog.py --check`、`ruff`、`pytest`（及前端 `build:ui`/`test:ui`）全部通过。
+- [ ] `README.md`、`plugin.json`、`registry.json`、`catalog.json` 的插件版本与最低宿主版本一致，`dist/` 无历史篡改、无 PR 中间废包。
+- [ ] `scripts/build_registry.py --check`、`scripts/build_catalog.py --check`、`scripts/check_pr_redlines.py --base-ref origin/main`、`ruff`、`pytest`（及前端 `build:ui`/`test:ui`）全部通过。
 - [ ] 配置页极简无长教程/源码；用户教程与开发文档分离，无占位图/SVG，配图满足 ASCII 命名与体积限制。

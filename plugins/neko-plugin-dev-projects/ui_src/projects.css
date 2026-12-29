@@ -371,19 +371,54 @@ dialog.modal-dialog.pr-sheet.pr-action-sheet[open] { height: fit-content; min-he
 }
 .pr-route-tag { margin-bottom: 6px; }
 .pr-owner { padding: 4px var(--inset) 8px; min-width: 0; }
-.pr-owner label { display: flex; align-items: center; gap: 8px; }
-.pr-owner select {
-  flex: 1;
-  min-width: 0;
-  padding: 6px;
-  color: inherit;
-  font: inherit;
-  background: var(--bg-primary);
+.pr-picker { position: relative; }
+.pr-picker button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-primary);
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+.pr-picker svg, .pr-picker small { flex: none; color: var(--text-secondary); }
+.pr-picker small { font-size: 12px; display: block; }
+.pr-picker > button {
+  max-width: 100%;
+  border-radius: 20px;
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.pr-owner button { margin-inline-start: 8px; text-decoration: underline; }
+.pr-picker strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.pr-picker button:hover, .pr-picker button[aria-pressed=true], .pr-picker button[aria-expanded=true] {
+  background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  color: var(--accent-primary);
+}
+.pr-model-panel {
+  position: absolute;
+  top: calc(100% + 5px);
+  z-index: 5;
+  width: min(360px, 100%);
+  max-height: min(440px, 48dvh);
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  gap: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  box-shadow: 0 10px 32px #0002;
+  overflow: auto;
+}
+.pr-model-panel input { padding: 7px 10px; width: 100%; font-size: 13px; }
+.pr-model-list { overflow: auto; min-height: 64px; }
+.pr-model-list button { width: 100%; justify-content: space-between; text-align: start; }
+.pr-levels { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 4px 9px; border-bottom: 1px solid var(--border-subtle); }
+.pr-levels span, .pr-levels small { width: 100%; padding-inline: 5px; }
+.pr-levels button { padding: 5px 8px; }
 @media (max-width: 760px) {
-  .pr-owner select { min-height: 40px; }
+  .pr-picker button { min-height: 40px; }
 }
+.pr-model-list span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-model-list small { overflow: hidden; text-overflow: ellipsis; }
