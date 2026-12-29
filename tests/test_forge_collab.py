@@ -2551,3 +2551,91 @@ async def test_delivery_wire_budget(root, monkeypatch, target):
         assert [k for data in sent for k in data["event_keys"]] == [e.event_key for e in events]
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+async def test_pr_snapshot_metadata_reuses_poll_response(forge):
+    from forge.inbox import analysis, snapshot_facts
+
+    if forge == "github":
+        source_type, endpoint, path = GitHubSource, "https://api.github.com", "/repos/org/app/pulls/7"
+        body = {"user": {"login": "opener"}, "head": {"ref": "topic"}, "base": {"ref": "base"},
+                "additions": 19, "deletions": 2, "changed_files": 3, "body": "Summary"}
+        expected = {"additions": 19, "deletions": 2, "changed_files": 3}
+    else:
+        source_type, endpoint, path = GitLabSource, "https://gitlab.example.com", "/api/v4/projects/org%2Fapp/merge_requests/7"
+        body = {"author": {"username": "opener"}, "source_branch": "topic", "target_branch": "base",
+                "changes_count": "3", "description": "Summary"}
+        expected = {"changed_files": 3}
+
+    def handler(url, _):
+        assert url == endpoint + path
+        return FakeResponse(200, {"title": "Title", "state": "closed", **body})
+
+    http = FakeHttpPort(handler)
+    source = source_type(endpoint, "fake-token", http=http)
+    ref = WorkRef(forge, source.host, "org/app", "mr", 7)
+    snap = await source.fetch_item(ref)
+    facts = analysis([{"ref_key": ref.key, "payload": {"action": "review_requested", "author": "notifier",
+                      "title": "Title", "source_branch": "old"}, "created_at": "", "summary": "",
+                      "current": snapshot_facts(snap)}])["facts"]
+    assert len(http.calls) == 1
+    assert facts["context_refs"] == [ref.key]
+    (fact,) = facts["events"]
+    assert fact["author"] == "@notifier" and fact["branch"] == "old"
+    assert fact["current"] == {"author": "opener", "branch": {"head": "topic", "base": "base"},
+                              "diff_stat": expected, "body": "Summary", "state": "closed",
+                              "updated_at": "", "checks": "", "draft": False, "head": ""}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+async def test_review_context_only_configured_gets_and_bounded_data(root, forge):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        token = "opaque-configured-access-token"
+        if forge == "github":
+            source_type, endpoint, path = GitHubSource, "https://api.github.com", "/repos/org/app/pulls/7"
+            files_path, file_name, patch_field, expected_calls = path + "/files", "filename", "patch", 5
+            head = {"head": {"sha": "abc"}, "state": "open"}  # must not request checks
+        else:
+            source_type, endpoint, path = GitLabSource, "https://gitlab.example.com", "/api/v4/projects/org%2Fapp/merge_requests/7"
+            files_path, file_name, patch_field, expected_calls = path + "/diffs", "new_path", "diff", 3
+            head = {"sha": "abc"}
+
+        def handler(url, kwargs):
+            assert url.startswith(endpoint + "/") and kwargs["follow_redirects"] is False
+            if url == endpoint + path:
+                return FakeResponse(200, {"title": "PR", **head})
+            assert kwargs["params"] == {"page": 1, "per_page": 20}
+            if url == endpoint + files_path:
+                return FakeResponse(200, [{file_name: f"file-{i}", patch_field: token + "\n" + "<文>" * 6000}
+                                          for i in range(25)], {"x-next-page": "2"})
+            if url.endswith("/reviews"):
+                return FakeResponse(403)
+            return FakeResponse(200, [{"body": token + " note"}])
+
+        http = FakeHttpPort(handler)
+        source = source_type(endpoint, token, http=http)
+        git.sensor.source = source
+        ref = WorkRef(forge, source.host, "org/app", "mr", 7)
+        result = await git.fetch_event_context(ref.key)
+        assert result["metadata"]["ref"] == ref.key and result["metadata"]["head_sha"] == "abc"
+        assert result["files"][0]["path"] == "file-0" and len(result["files"]) == 20
+        assert len(result["diff"]) < len(result["files"])
+        assert len(result["diff"][0]["patch"].encode()) <= 4200
+        assert any("note" in rows[0]["body"] for rows in result["comments"].values() if rows)
+        if forge == "github":
+            assert result["comments"]["reviews"] is None
+        serialized = json.dumps(result, ensure_ascii=False)
+        assert len(serialized.replace("<", "\\u003c").replace(">", "\\u003e").encode()) < 32000
+        assert token not in serialized
+        with pytest.raises(ValueError):
+            await git.fetch_event_context(f"{forge}:other.example.com:org/app:mr:7")
+        assert await git.fetch_event_context(replace(ref, kind="issue").key) is None
+        assert len(http.calls) == expected_calls
+        assert all("fetch_event_context" not in tool["name"] for tool in host.get(FORGE).manifest["tools"])
+    finally:
+        await host.close()

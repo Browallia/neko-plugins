@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
   "author": {
     "name": "Neko PA contributors"

@@ -10,12 +10,14 @@ Design invariants:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 import time
 from typing import Any
 
-from neko_plugin_sdk import PluginHttpError, PluginHttpPort
+from neko_plugin_sdk import PluginHttpError, PluginHttpPort, redact
 
 from .types import (
     InboxEntry,
@@ -94,6 +96,80 @@ def _header(headers: Any, name: str) -> str | None:
         if str(k).lower() == target:
             return str(v)
     return None
+
+
+def _evidence_size(value):
+    encoded = json.dumps(value, ensure_ascii=False)
+    # The host escapes angle brackets in the untrusted prompt envelope.
+    return len(encoded.encode()) + 5 * (encoded.count("<") + encoded.count(">"))
+
+
+def _bounded_text(value, limit, token):
+    # Redact before truncating so a recognizable secret cannot straddle the cut.
+    text = str(value if value is not None else "")
+    if token:
+        text = redact(text, (token,))
+    text = safe_text(text).encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+    # Fit serialization and envelope escaping in the same per-field byte budget.
+    lo, hi = 0, len(text)
+    while _evidence_size(text[:hi]) > limit:
+        mid = (lo + hi) // 2
+        if _evidence_size(text[:mid]) > limit:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo <= 1:
+            return text[:lo]
+    return text[:hi]
+
+
+def _rows(rows, fields, budget, text):
+    result = []
+    for row in rows[:20]:
+        if not isinstance(row, dict):
+            continue
+        item = {name: text(row.get(key), limit) for name, key, limit in fields}
+        budget -= _evidence_size(item) + 2
+        if budget < 0:
+            break
+        result.append(item)
+    return result
+
+
+async def _review_context(source, ref, files_path, file_fields, comment_paths):
+    # One page per endpoint; no comment-driven requests, pagination or redirects.
+    # Keep separately budgeted file names even when a patch is exceptionally large.
+    async def first_page(path):
+        try:
+            data, _ = await source._get(path, params={"per_page": 20, "page": 1})
+            return data if isinstance(data, list) else None
+        except (PluginHttpError, ValueError):
+            return None
+
+    async with asyncio.timeout(10):
+        snap = await source.fetch_item(ref, **({"checks": False} if ref.forge == "github" else {}))
+        files, *comments = await asyncio.gather(first_page(files_path), *(first_page(p) for p in comment_paths.values()))
+
+    def text(value, limit):
+        return _bounded_text(value, limit, source._token)
+
+    patch_key = "patch" if ref.forge == "github" else "diff"
+    return {
+        "metadata": {
+            "ref": text(ref.key, 512), "url": text(ref.web_url, 720), "title": text(snap.title, 300),
+            "author": text(snap.author, 128), "state": text(snap.state, 32),
+            "head": text(snap.head_branch, 160), "base": text(snap.base_branch, 160),
+            "head_sha": text(snap.head_sha, 64), "diff_stat": snap.diff_stat(),
+            "body": text(snap.body, 1400),
+        },
+        "files": None if files is None else _rows(files, file_fields, 5000, text),
+        "diff": None if files is None else _rows(files, (*file_fields, ("patch", patch_key, 4200)), 13000, text),
+        "comments": {kind: None if rows is None else _rows(
+            rows, (("body", "body", 900), ("path", "path", 160)), 1900, text,
+        ) for kind, rows in zip(comment_paths, comments, strict=True)},
+        "coverage": "First-page excerpts only; fields and lists can be truncated. Null means unavailable. "
+                    "A missing patch does not imply an unchanged file.",
+    }
 
 
 class GitLabSource:
@@ -228,7 +304,21 @@ class GitLabSource:
             unmergeable=unmergeable,
             user_notes_count=int(data.get("user_notes_count") or 0),
             project_id=data.get("project_id") if isinstance(data.get("project_id"), int) else None,
+            head_branch=str(data.get("source_branch") or ""),
+            base_branch=str(data.get("target_branch") or ""),
+            # GitLab can return e.g. "1000+"; do not report it as an exact count.
+            additions=data.get("additions"),
+            deletions=data.get("deletions"),
+            changed_files=int(count) if (count := str(data.get("changes_count", ""))).isascii()
+            and count.isdigit() and len(count) <= 9 else None,
+            body=str(data.get("description") or ""),
         )
+
+    async def fetch_review_context(self, ref: WorkRef) -> dict:
+        path = f"projects/{_project_path(ref.repo)}/merge_requests/{ref.iid}"
+        return await _review_context(self, ref, f"{path}/diffs", (
+            ("path", "new_path", 240), ("previous_path", "old_path", 240),
+        ), {"notes": f"{path}/notes"})
 
     async def fetch_notes_since(
         self, ref: WorkRef, after_note_id: int, *, after_review_note_id: int = 0
@@ -438,7 +528,7 @@ class GitHubSource:
             )
         return entries
 
-    async def fetch_item(self, ref: WorkRef) -> ItemSnapshot:
+    async def fetch_item(self, ref: WorkRef, *, checks=True) -> ItemSnapshot:
         seg = "pulls" if ref.kind == "mr" else "issues"
         data, _ = await self._get(f"repos/{ref.repo}/{seg}/{ref.iid}")
         state = "merged" if data.get("merged_at") else str(data.get("state") or "open")
@@ -449,7 +539,7 @@ class GitHubSource:
         unmergeable = data.get("mergeable") is False or mergeable_state == "dirty"
         sha = str(head.get("sha") or "")
         pipeline_status = pipeline_id = ""
-        if ref.kind == "mr" and state == "opened" and sha:
+        if checks and ref.kind == "mr" and state == "opened" and sha:
             try:
                 pipeline_status, pipeline_id = await self._check_status(ref.repo, sha)
             except PluginHttpError as exc:
@@ -470,6 +560,12 @@ class GitHubSource:
             ),
             web_url=str(data.get("html_url") or ref.web_url),
             head_sha=sha,
+            head_branch=str(head.get("ref") or ""),
+            base_branch=str((data.get("base") or {}).get("ref") or ""),
+            additions=data.get("additions"),
+            deletions=data.get("deletions"),
+            changed_files=data.get("changed_files"),
+            body=str(data.get("body") or ""),
             pipeline_status=pipeline_status,
             pipeline_id=pipeline_id,
             merge_commit_sha=str(data.get("merge_commit_sha") or ""),
@@ -477,6 +573,13 @@ class GitHubSource:
             unmergeable=unmergeable,
             user_notes_count=int(data.get("comments") or 0) + int(data.get("review_comments") or 0),
         )
+
+    async def fetch_review_context(self, ref: WorkRef) -> dict:
+        path = f"repos/{ref.repo}/pulls/{ref.iid}"
+        return await _review_context(self, ref, f"{path}/files", (
+            ("path", "filename", 240), ("previous_path", "previous_filename", 240), ("status", "status", 32),
+        ), {"discussion": f"repos/{ref.repo}/issues/{ref.iid}/comments",
+            "inline": f"{path}/comments", "reviews": f"{path}/reviews"})
 
     async def _check_status(self, repo: str, sha: str) -> tuple[str, str]:
         running = passed = False

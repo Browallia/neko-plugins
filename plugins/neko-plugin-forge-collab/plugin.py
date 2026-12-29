@@ -287,6 +287,8 @@ class ForgeCollabPlugin(PluginBase):
                 if watch["follow_mode"] == "analyze" and callable(getattr(self.ctx.attention, "analyze", None)):
                     facts = {"url": ref.web_url, "state": watch["last_state"], "checks": watch["last_ci_status"],
                              "changes": [_change_text(e) for e in matched]}
+                    if ref.kind == "mr" and len(ref.key) <= 512:
+                        facts["context_refs"] = [ref.key]
                     if not await asyncio.to_thread(
                         self.ctx.attention.analyze, f"{target_id}:{event_id}", revision=1,
                         title="Git 关注有更新", summary=summary, facts=facts,
@@ -509,6 +511,13 @@ class ForgeCollabPlugin(PluginBase):
     def _inbox_cards(self):
         return json.loads(self.store.get_meta("inbox_cards", "{}"))
 
+    async def fetch_event_context(self, reference: str) -> dict | None:
+        """Optional host-only SDK hook; never registered as a model-facing tool."""
+        ref = self._parse_ref(reference)
+        if ref.kind != "mr" or ref.iid < 1 or not self.sensor:
+            return None
+        return await self.sensor.source_for(ref).fetch_review_context(ref)
+
     async def _prepare_analysis(self, fresh):
         # Match using local project goals, never a target suggested by the notification.
         # Keep one match request and at most twelve status lookups per poll.
@@ -535,9 +544,7 @@ class ForgeCollabPlugin(PluginBase):
                 source = self.sensor.source_for(ref)
                 async with limit, asyncio.timeout(3):
                     snap = await source.fetch_item(ref)
-                return dict(state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
-                            checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft,
-                            head=safe_text(snap.head_sha)[:12])
+                return inbox.snapshot_facts(snap)
             except Exception:
                 return {"state": "unknown"}
 

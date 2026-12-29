@@ -175,6 +175,16 @@ class ItemSnapshot:
     user_notes_count: int = 0
     project_id: int | None = None
     pipeline_id: str = ""
+    head_branch: str = ""
+    base_branch: str = ""
+    additions: int | None = None
+    deletions: int | None = None
+    changed_files: int | None = None
+    body: str = ""
+
+    def diff_stat(self) -> dict[str, int]:
+        return {name: value for name in ("additions", "deletions", "changed_files")
+                if type(value := getattr(self, name)) is int and 0 <= value <= 10**9}
 
 
 @dataclass(frozen=True)
@@ -232,6 +242,7 @@ class ForgeSource(Protocol):
     async def probe_identity(self) -> str: ...
     async def fetch_inbox(self) -> list[InboxEntry]: ...
     async def fetch_item(self, ref: WorkRef) -> ItemSnapshot: ...
+    async def fetch_review_context(self, ref: WorkRef) -> dict: ...
     async def fetch_notes_since(
         self, ref: WorkRef, after_note_id: int, *, after_review_note_id: int = 0
     ) -> list[NoteItem]: ...

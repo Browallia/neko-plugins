@@ -189,9 +189,18 @@ def preview(rows):
     return max(reversed(rows), key=priority)
 
 
+def snapshot_facts(snap):
+    return dict(state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
+                checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft, head=safe_text(snap.head_sha)[:12],
+                author=plain(snap.author, 100),
+                branch={"head": plain(snap.head_branch, 150), "base": plain(snap.base_branch, 150)},
+                diff_stat=snap.diff_stat(), body=plain(snap.body, 500))
+
+
 def analysis(events):
     """Keep each notification and its source together, even for the same issue."""
     facts = []
+    context_refs = []
     # Leave room for the host's JSON envelope and redaction within 64 KiB.
     budget = 60 * 1024
     for event in events:
@@ -205,16 +214,20 @@ def analysis(events):
             excerpt_truncated=bool(payload.get("excerpt_truncated") or len(quote) > INBOX_EXCERPT_LIMIT),
             url=notification_url(ref, payload), current=event.get("current", {"state": "unknown"}),
         )
-        budget -= len(json.dumps(fact, ensure_ascii=False).encode())
+        key = fact["ref_key"] if fact["kind"] == "mr" and len(fact["ref_key"]) <= 512 else None
+        new_ref = key and key not in context_refs
+        budget -= len(json.dumps(fact, ensure_ascii=False).encode()) + (len(key.encode()) + 8 if new_ref else 0) + 2
         if facts and budget < 0:
             break
         facts.append(fact)
+        if new_ref:
+            context_refs.append(key)
     count = len(facts)
     objects = len({row["ref_key"] for row in facts})
     return dict(
         title=f"Git 新动态 · {objects} 项",
         summary=f"收到 {count} 条未关联会话的 Git 通知。标题和正文摘录来自外部，原文链接随附。",
-        facts=dict(count=count, events=facts),
+        facts=dict(count=count, events=facts, context_refs=context_refs),
     )
 
 
