@@ -187,6 +187,7 @@ class GitLabSource:
                     ref=ref,
                     author=str((row.get("author") or {}).get("username") or ""),
                     title=str(target.get("title") or ""),
+                    source_branch=str(target.get("source_branch") or ""),
                     body=str(row.get("body") or ""),
                     created_at=str(row.get("created_at") or ""),
                     url=str(row.get("target_url") or ref.web_url),

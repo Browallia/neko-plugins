@@ -189,7 +189,17 @@ def context(row, msg, history, *, resumed=False, previous_hash=None):
             "关联会话用 inspect_project(codex_session_id=会话ID) 查阅，更早内容用 before=next_before。"
             "引用任务验收时写成“任务 #12”，用 get_subtask_result 核对执行和交付均已通过。"
             "重要成果、跨项目协调或准备验收时随新 summary 发送相应提醒，普通更新不提醒。"
-            "用 follow_git 跟进 Git 链接，待确认或检查失败时不得声称已接通。"
+            "查看关注用 inspect_project 的 watches 分页。新增或取消关注用 follow_git。"
+            "待确认或检查失败时不得声称已接通。"
+        )
+        if getattr(host.ctx.runtime, "supports_session_followup", False):
+            guidance += "用户明确要求有更新后继续工作时，新增关注传 continue_work=true，并核实 continuing 为真。"
+    if background:
+        guidance += (
+            "先结合项目进度核实变化，区分已解决、可继续和确需用户判断的事项。"
+            "有原交办时只继续其中明确要求的工作，遵守之后的更正和停止要求，不重复派发。"
+            "无交办时只读核查并简述影响、建议与原文链接。常规动态留在项目里，不要求用户选择处理方式。"
+            "查看关注用 inspect_project 的 watches 分页。"
         )
     labels = {
         "user": "用户在项目中发来的消息",
@@ -275,6 +285,8 @@ class Worker:
             target_effort=route["effort"],
         )
 
+        if msg.get("forge") and getattr(port, "supports_session_followup", False):
+            task["followup_id"] = forge.followup_id(msg["forge"])
         if thread:
             task.update(native_session_id=thread, require_session=True)
 

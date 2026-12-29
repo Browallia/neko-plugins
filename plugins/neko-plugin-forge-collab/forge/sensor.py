@@ -31,6 +31,7 @@ from .types import (
 )
 
 logger = logging.getLogger(__name__)
+INBOX_EXCERPT_LIMIT = 1200
 DEFAULT_BOTS = (
     "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]"
 )
@@ -169,6 +170,8 @@ def format_leader_batch(
                 tags.append(tag)
         except ValueError:
             tag = ""
+        if kind == "inbox_item" and payload.get("excerpt"):
+            text += f" · @{payload.get('author') or '通知'}：{payload['excerpt']}"
         if kind == "comment_added":
             text = f"@{payload.get('author')} 评论 {tag}"
             if loc := payload.get("location"):
@@ -219,7 +222,7 @@ class ForgeSensor:
         redeliver_after_sec: int = 600,
         min_wakeup_interval_sec: int = 300,
         on_batch: Callable[[str, list[dict[str, Any]], str], Awaitable[bool]] | None = None,
-        on_unassigned: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_unassigned: Callable[..., Awaitable[None]] | None = None,
         on_exhausted: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
     ):
         self.store = store
@@ -303,6 +306,15 @@ class ForgeSensor:
             raise ValueError("未能读取评审记录，请检查连接和读取权限后重试")
         return notes + reviews
 
+    async def inbox_baseline(self, ref):
+        source = self.source_for(ref)
+        me = await self.ensure_identity(source)
+        snap = await source.fetch_item(ref)
+        if snap.state in ("merged", "closed"):
+            return {"snapshot": snap}
+        notes = await self._baseline(source, ref, require_reviews=True)
+        return dict(snapshot=snap, intent=_infer(snap, me), follow_mode="continuous", **_cursors(notes, ref, {}))
+
     async def bind(
         self,
         target_id: str,
@@ -377,7 +389,7 @@ class ForgeSensor:
                 children.append(mr)
         return children
 
-    async def poll_once(self) -> dict[str, Any]:
+    async def poll_once(self, *, manual=False) -> dict[str, Any]:
         async with self._poll_lock:
             # Forget errors for removed or disabled watches.
             if self.failed_refs or self.checked_at:
@@ -405,7 +417,7 @@ class ForgeSensor:
             except Exception as exc:
                 logger.warning("Forge presence: %s", safe_text(str(exc))[:140])
             try:
-                delivered = await self._dispatch_pending()
+                delivered = await self._dispatch_pending(manual=manual)
                 if self.on_exhausted:
                     exhausted = await asyncio.to_thread(
                         self.store.exhausted_events, max_attempts=self.max_delivery_attempts,
@@ -535,6 +547,8 @@ class ForgeSensor:
                                 continue
                 if any(self._matches(entry, ev) for ev in inserted):
                     continue
+            body = safe_text(entry.body)
+            excerpt_limit = 300 if watch else INBOX_EXCERPT_LIMIT
             fallback.append(
                 ForgeEvent(
                     f"inbox:{entry.ref.forge}:{entry.ref.host}:{entry.inbox_id}",
@@ -544,9 +558,13 @@ class ForgeSensor:
                     f"{_tag(entry.ref)} {_ACTION_LABELS.get(entry.action, '有新通知')}：{safe_text(entry.title)[:100]}",
                     {
                         "inbox_id": entry.inbox_id,
+                        "self_assigned": bool(me and entry.author.lower() == me),
+                        "title": safe_text(entry.title)[:200],
+                        "source_branch": entry.source_branch,
                         "action": entry.action,
                         "author": entry.author,
-                        "excerpt": safe_text(entry.body)[:300],
+                        "excerpt": body[:excerpt_limit],
+                        **({"excerpt_truncated": True} if not watch and len(body) > excerpt_limit else {}),
                         "url": entry.url or entry.ref.web_url,
                         "intent": (watch["intent"] or "mention_only") if watch else "",
                     },
@@ -757,7 +775,7 @@ class ForgeSensor:
             if (changed and snap.pipeline_status == "manual" and not snap.draft
                     and intent == "delegate"):
                 add("mr_manual_ci", "mr_updated", f"新提交 {sha[:10]} 待触发手动 CI")
-            if watch.get("follow_mode") == "continuous" and sha and sha != watch["last_head_sha"]:
+            if watch.get("follow_mode") in ("continuous", "analyze") and sha and sha != watch["last_head_sha"]:
                 add("new_commit", "mr_updated", f"新提交 {sha[:10]}")
             if changed and snap.pipeline_status == "failed":
                 add("ci_fail", "mr_attention", f"流水线失败（{sha[:10]}）")
@@ -800,11 +818,12 @@ class ForgeSensor:
             )
         return await asyncio.to_thread(self.store.enqueue_events, events)
 
-    async def _dispatch_pending(self) -> list[str]:
+    async def _dispatch_pending(self, *, manual=False, immediate=None) -> list[str]:
         async with self._dispatch_lock:
-            return await self._dispatch_batches()
+            return await self._dispatch_batches(manual=manual, immediate=immediate)
 
-    async def _dispatch_batches(self) -> list[str]:
+    async def _dispatch_batches(self, *, manual=False, immediate=None) -> list[str]:
+        await asyncio.to_thread(self.store.reconcile_inbox)
         pending = await asyncio.to_thread(
             self.store.pending_events,
             max_attempts=self.max_delivery_attempts,
@@ -813,14 +832,23 @@ class ForgeSensor:
         by_target = defaultdict(list)
         for ev in pending:
             by_target[owner_key(ev["target_id"])].append(ev)
-        unassigned = [ev for ev in by_target.pop("", []) if not ev["attempts"]]
-        if unassigned and self.on_unassigned:
-            await self.on_unassigned(unassigned)
-            await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in unassigned])
+        unassigned = by_target.pop("", [])
+        if self.on_unassigned and (
+            unassigned or await asyncio.to_thread(self.store.get_meta, "inbox_cards", "{}") != "{}"
+        ):
+            try:
+                await self.on_unassigned(unassigned, **({"manual": True} if manual else {}))
+            except (ValueError, RuntimeError, OSError) as exc:
+                # A failed card must not block delivery to other conversations.
+                logger.warning("Git 通知暂时无法显示：%s", safe_text(str(exc))[:140])
         delivered = []
         for owner, batch in by_target.items():
             # Keep bursts inside the host event budget and the ack API's key limit.
             # The domain bus has a 64 KiB limit, including encoded keys.
+            # Do not let one confirmed follow-up apply to a different assignment.
+            # Leave other groups pending for the next delivery to this owner.
+            scope = batch[0]["payload"].get("followup_id")
+            batch = [ev for ev in batch if ev["payload"].get("followup_id") == scope]
             batch = batch[:50 if owner.startswith("thread:") else 12]
             target = batch[0]["target_id"]  # Keep legacy project ids on the wire.
             if not self.on_batch or await asyncio.to_thread(
@@ -829,7 +857,7 @@ class ForgeSensor:
                 cooldown_sec=self.redeliver_after_sec,
             ):
                 continue
-            if await asyncio.to_thread(
+            if target != immediate and await asyncio.to_thread(
                 self.store.recently_woken,
                 target,
                 min_interval_sec=self.min_wakeup_interval_sec,
@@ -849,6 +877,7 @@ class ForgeSensor:
             if await asyncio.to_thread(self.store.has_meta, f"archived:{owner}"):
                 continue
             if await self.on_batch(target, batch, message):
-                await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in batch])
+                # A missing-project receipt can arrive before this write.
+                await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in batch], target_id=target)
                 delivered.append(target)
         return delivered

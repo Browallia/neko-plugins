@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作",
-  "version": "0.3.5",
+  "version": "0.7.1",
   "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
   "author": {
     "name": "Neko PA contributors"
@@ -36,7 +36,11 @@
     "events:subscribe:dev_projects.unwatch_requested",
     "network:outbound:*",
     "network:private",
-    "continuation:signal"
+    "continuation:signal",
+    "events:publish:forge_collab.match_requested",
+    "events:subscribe:dev_projects.match_resolved",
+    "events:publish:forge_collab.intake_requested",
+    "events:subscribe:dev_projects.intake_resolved"
   ],
   "hooks": [
     {
@@ -57,6 +61,20 @@
     {
       "event": "dev_projects.unwatch_requested",
       "handler": "on_unwatch_requested"
+    },
+    {
+      "event": "dev_projects.match_resolved",
+      "handler": "on_match_resolved",
+      "receipt_for": [
+        "forge_collab.match_requested"
+      ]
+    },
+    {
+      "event": "dev_projects.intake_resolved",
+      "handler": "on_intake_resolved",
+      "receipt_for": [
+        "forge_collab.intake_requested"
+      ]
     }
   ],
   "docs": {
@@ -304,6 +322,12 @@
           "tier": "primary"
         },
         {
+          "id": "open_inbox",
+          "label": "查看 Git 收件箱",
+          "tier": "primary",
+          "requires_configured": false
+        },
+        {
           "id": "test_connection",
           "label": "测试账号连接",
           "tier": "secondary"
@@ -326,8 +350,21 @@
       }
     },
     {
+      "name": "list_git_watches",
+      "description": "查看主会话已关注的 Git 合并请求和议题，返回本机记录的链接、条件和跟进方式。无需联网。",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "risk_level": "L0",
+      "side_effect": "none",
+      "exposure": "secondary",
+      "uses_network": false
+    },
+    {
       "name": "follow_git",
-      "description": "关注 PR、MR 或议题。默认一次性等待 PR 合入或议题动态。持续跟进用 mode=continuous，默认接收相关动态。只等下一批动态用 when=activity。仅单条一次性关注且用户明确授权后续动作时填 continue_with。list 查看，remove 取消。",
+      "description": "关注 PR、MR 或议题。默认一次性等待 PR 合入或议题动态。让主会话结合历史和工具持续跟进并推进用 mode=analyze。明确只要持续提醒用 mode=continuous。只等下一批动态用 when=activity。仅单条一次性关注且用户明确授权后续动作时填 continue_with。remove 取消。主会话查看已有关注用 list_git_watches。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -335,7 +372,6 @@
             "type": "string",
             "enum": [
               "add",
-              "list",
               "remove"
             ]
           },
@@ -360,7 +396,8 @@
             "type": "string",
             "enum": [
               "once",
-              "continuous"
+              "continuous",
+              "analyze"
             ]
           },
           "continue_with": {
@@ -386,6 +423,10 @@
     "dev_projects.unwatch_requested": "项目请求取消 Git 关注",
     "dev_projects.watch_requested": "项目请求关注 Git 动态",
     "forge_collab.watches_updated": "Git 关注状态更新",
-    "forge_collab.batch_ready": "Git 协作新动态"
+    "forge_collab.batch_ready": "Git 协作新动态",
+    "forge_collab.match_requested": "查找相关的本机会话和项目",
+    "dev_projects.match_resolved": "查找相关的本机会话和项目的结果",
+    "forge_collab.intake_requested": "关联会话或新建只读评审项目",
+    "dev_projects.intake_resolved": "关联会话或新建只读评审项目的结果"
   }
 }

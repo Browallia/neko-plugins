@@ -307,10 +307,10 @@
       "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects",
       "author": "Neko PA contributors",
       "official": true,
-      "version": "2.1.1",
+      "version": "2.4.0",
       "min_pa_version": "1.8.1",
-      "sha256": "ecad588fd95ce8bbb011060eff2dd409f1e6f5c59557e5cb270f1ef138904645",
-      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.1.tar.gz",
+      "sha256": "0db86df1a015f11e8d343d609dbe5eb7808212f06d90f69cb0dada6446d47241",
+      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.4.0.tar.gz",
       "permissions_summary": [
         "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
         "storage:own — 读写插件专属数据目录。",
@@ -325,7 +325,11 @@
         "events:publish:dev_projects.watch_requested — 向已订阅的插件发布 dev_projects.watch_requested 事件。",
         "events:publish:dev_projects.branch_watch_requested — 向已订阅的插件发布 dev_projects.branch_watch_requested 事件。",
         "events:publish:dev_projects.unwatch_requested — 向已订阅的插件发布 dev_projects.unwatch_requested 事件。",
-        "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。"
+        "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。",
+        "events:publish:dev_projects.match_resolved — 向已订阅的插件发布 dev_projects.match_resolved 事件。",
+        "events:subscribe:forge_collab.match_requested — 订阅匹配 forge_collab.match_requested 的宿主事件。",
+        "events:publish:dev_projects.intake_resolved — 向已订阅的插件发布 dev_projects.intake_resolved 事件。",
+        "events:subscribe:forge_collab.intake_requested — 订阅匹配 forge_collab.intake_requested 的宿主事件。"
       ],
       "i18n": {
         "zh-CN": {
@@ -338,10 +342,10 @@
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "2.1.1",
+          "version": "2.4.0",
           "min_pa_version": "1.8.1",
-          "sha256": "ecad588fd95ce8bbb011060eff2dd409f1e6f5c59557e5cb270f1ef138904645",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.1.tar.gz",
+          "sha256": "0db86df1a015f11e8d343d609dbe5eb7808212f06d90f69cb0dada6446d47241",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.4.0.tar.gz",
           "permissions_summary": [
             "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
             "storage:own — 读写插件专属数据目录。",
@@ -356,7 +360,11 @@
             "events:publish:dev_projects.watch_requested — 向已订阅的插件发布 dev_projects.watch_requested 事件。",
             "events:publish:dev_projects.branch_watch_requested — 向已订阅的插件发布 dev_projects.branch_watch_requested 事件。",
             "events:publish:dev_projects.unwatch_requested — 向已订阅的插件发布 dev_projects.unwatch_requested 事件。",
-            "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。"
+            "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。",
+            "events:publish:dev_projects.match_resolved — 向已订阅的插件发布 dev_projects.match_resolved 事件。",
+            "events:subscribe:forge_collab.match_requested — 订阅匹配 forge_collab.match_requested 的宿主事件。",
+            "events:publish:dev_projects.intake_resolved — 向已订阅的插件发布 dev_projects.intake_resolved 事件。",
+            "events:subscribe:forge_collab.intake_requested — 订阅匹配 forge_collab.intake_requested 的宿主事件。"
           ],
           "downloads": null
         },
@@ -370,10 +378,10 @@
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "2.1.1",
+          "version": "2.4.0",
           "min_pa_version": "1.8.1",
-          "sha256": "ecad588fd95ce8bbb011060eff2dd409f1e6f5c59557e5cb270f1ef138904645",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.1.1.tar.gz",
+          "sha256": "0db86df1a015f11e8d343d609dbe5eb7808212f06d90f69cb0dada6446d47241",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-dev-projects-2.4.0.tar.gz",
           "permissions_summary": [
             "network:loopback — Allows HTTP and HTTPS requests to loopback services through the managed HTTP interface.",
             "storage:own — Reads and writes the plugin's own data directory.",
@@ -388,7 +396,11 @@
             "events:publish:dev_projects.watch_requested — Publishes dev_projects.watch_requested events to subscribed plugins.",
             "events:publish:dev_projects.branch_watch_requested — Publishes dev_projects.branch_watch_requested events to subscribed plugins.",
             "events:publish:dev_projects.unwatch_requested — Publishes dev_projects.unwatch_requested events to subscribed plugins.",
-            "continuation:signal — Reports results of authorized waits to the main session or withdraws them."
+            "continuation:signal — Reports results of authorized waits to the main session or withdraws them.",
+            "events:publish:dev_projects.match_resolved — Publishes dev_projects.match_resolved events to subscribed plugins.",
+            "events:subscribe:forge_collab.match_requested — Subscribes to host events matching forge_collab.match_requested.",
+            "events:publish:dev_projects.intake_resolved — Publishes dev_projects.intake_resolved events to subscribed plugins.",
+            "events:subscribe:forge_collab.intake_requested — Subscribes to host events matching forge_collab.intake_requested."
           ],
           "downloads": null
         }
@@ -406,10 +418,10 @@
       "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-forge-collab",
       "author": "Neko PA contributors",
       "official": true,
-      "version": "0.3.5",
+      "version": "0.7.1",
       "min_pa_version": "1.7.0",
-      "sha256": "6b786f289e8b486535145f5e948033c1a826d962151b38219314add4d82fa850",
-      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.3.5.tar.gz",
+      "sha256": "e70bd6874dbff3ec62ca81bfb9304979fc61bfe82f8e1688445397872057ae0a",
+      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.7.1.tar.gz",
       "permissions_summary": [
         "storage:own — 读写插件专属数据目录。",
         "secrets:own — 读写插件专属凭证库。",
@@ -422,7 +434,11 @@
         "events:subscribe:dev_projects.unwatch_requested — 订阅匹配 dev_projects.unwatch_requested 的宿主事件。",
         "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
         "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
-        "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。"
+        "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。",
+        "events:publish:forge_collab.match_requested — 向已订阅的插件发布 forge_collab.match_requested 事件。",
+        "events:subscribe:dev_projects.match_resolved — 订阅匹配 dev_projects.match_resolved 的宿主事件。",
+        "events:publish:forge_collab.intake_requested — 向已订阅的插件发布 forge_collab.intake_requested 事件。",
+        "events:subscribe:dev_projects.intake_resolved — 订阅匹配 dev_projects.intake_resolved 的宿主事件。"
       ],
       "i18n": {
         "zh-CN": {
@@ -435,10 +451,10 @@
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-forge-collab",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "0.3.5",
+          "version": "0.7.1",
           "min_pa_version": "1.7.0",
-          "sha256": "6b786f289e8b486535145f5e948033c1a826d962151b38219314add4d82fa850",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.3.5.tar.gz",
+          "sha256": "e70bd6874dbff3ec62ca81bfb9304979fc61bfe82f8e1688445397872057ae0a",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.7.1.tar.gz",
           "permissions_summary": [
             "storage:own — 读写插件专属数据目录。",
             "secrets:own — 读写插件专属凭证库。",
@@ -451,7 +467,11 @@
             "events:subscribe:dev_projects.unwatch_requested — 订阅匹配 dev_projects.unwatch_requested 的宿主事件。",
             "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
             "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
-            "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。"
+            "continuation:signal — 向主会话报告已授权等待事项的结果，或撤回等待。",
+            "events:publish:forge_collab.match_requested — 向已订阅的插件发布 forge_collab.match_requested 事件。",
+            "events:subscribe:dev_projects.match_resolved — 订阅匹配 dev_projects.match_resolved 的宿主事件。",
+            "events:publish:forge_collab.intake_requested — 向已订阅的插件发布 forge_collab.intake_requested 事件。",
+            "events:subscribe:dev_projects.intake_resolved — 订阅匹配 dev_projects.intake_resolved 的宿主事件。"
           ],
           "downloads": null
         },
@@ -465,10 +485,10 @@
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-forge-collab",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "0.3.5",
+          "version": "0.7.1",
           "min_pa_version": "1.7.0",
-          "sha256": "6b786f289e8b486535145f5e948033c1a826d962151b38219314add4d82fa850",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.3.5.tar.gz",
+          "sha256": "e70bd6874dbff3ec62ca81bfb9304979fc61bfe82f8e1688445397872057ae0a",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.7.1.tar.gz",
           "permissions_summary": [
             "storage:own — Reads and writes the plugin's own data directory.",
             "secrets:own — Reads and writes the plugin's own credential vault.",
@@ -481,7 +501,11 @@
             "events:subscribe:dev_projects.unwatch_requested — Subscribes to host events matching dev_projects.unwatch_requested.",
             "network:outbound:* — Allows HTTPS requests to any public host through the managed HTTP interface.",
             "network:private — Allows HTTPS requests to private-network services through the managed HTTP interface.",
-            "continuation:signal — Reports results of authorized waits to the main session or withdraws them."
+            "continuation:signal — Reports results of authorized waits to the main session or withdraws them.",
+            "events:publish:forge_collab.match_requested — Publishes forge_collab.match_requested events to subscribed plugins.",
+            "events:subscribe:dev_projects.match_resolved — Subscribes to host events matching dev_projects.match_resolved.",
+            "events:publish:forge_collab.intake_requested — Publishes forge_collab.intake_requested events to subscribed plugins.",
+            "events:subscribe:dev_projects.intake_resolved — Subscribes to host events matching dev_projects.intake_resolved."
           ],
           "downloads": null
         }

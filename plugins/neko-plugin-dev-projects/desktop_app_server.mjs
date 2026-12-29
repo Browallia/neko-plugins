@@ -36,8 +36,7 @@ function binary() {
   throw new BridgeError("找不到原生 Codex，请配置 NEKO_REAL_CODEX_BIN");
 }
 
-async function request(endpoint, body, signal = AbortSignal.timeout(2000)) {
-  const endpointConfig = resolveLocalNekoEndpoint();
+async function request(endpoint, body, signal = AbortSignal.timeout(2000), endpointConfig = resolveLocalNekoEndpoint()) {
   if (!endpointConfig) throw new BridgeError("请设置有效的 Neko 本机回环地址");
   const { base, token } = endpointConfig;
   const headers = token ? { Authorization: "Bearer " + token } : {};
@@ -109,12 +108,16 @@ function thread(row) {
   };
 }
 
+function includesLocalThreads(params) {
+  return !params.cursor && !params.archived && !params.sectionId && !params.parentThreadId &&
+    !params.ancestorThreadId && !params.attachedToThreadId;
+}
+
 function mergeThreads(result, params, sidebar, listing) {
   const hidden = new Set(Array.isArray(sidebar?.hidden_thread_ids) ? sidebar.hidden_thread_ids : []);
   const data = result.data.filter(row => !hidden.has(row.id ?? row.threadId ?? row) ||
     row.status?.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)));
-  if (Array.isArray(listing?.threads) && !params.cursor && !params.archived && !params.sectionId && !params.parentThreadId &&
-      !params.ancestorThreadId && !params.attachedToThreadId) {
+  if (Array.isArray(listing?.threads) && includesLocalThreads(params)) {
     const seen = new Set(data.map(row => row.id));
     const dirs = [params.cwd].flat().filter(Boolean);
     for (const row of listing.threads.map(thread)) {
@@ -260,6 +263,23 @@ function qualifyCopilotResult(payload, copilotThreads) {
 
 function proxy(child, online, copilotProvider) {
   const pending = new Map();
+  // Share only concurrent local list reads in this bridge. Every native RPC,
+  // including its cursor and filters, is still answered separately.
+  const reads = new Map();
+  function readList(endpoint) {
+    const config = resolveLocalNekoEndpoint();
+    if (!config) return null;
+    const current = reads.get(endpoint);
+    if (current?.origin === config.base.origin && current.token === config.token) return current.result;
+    const result = request(endpoint, undefined, undefined, config)
+      .then(response => response.json())
+      .catch(() => null)
+      .finally(() => {
+        if (reads.get(endpoint)?.result === result) reads.delete(endpoint);
+      });
+    reads.set(endpoint, { origin: config.base.origin, token: config.token, result });
+    return result;
+  }
   const titleThreads = new Set();
   const copilotThreads = new Map();
   const copilotLoaded = new Set();
@@ -306,9 +326,9 @@ function proxy(child, online, copilotProvider) {
         ? { ...p, modelProviders: [] } : p;
       const [response, catalog, sidebar, listing] = await Promise.all([
         native(method, nativeParams),
-        method === "model/list" && !p.cursor ? api("models").catch(() => null) : null,
-        method === "thread/list" ? api("sidebar?sync=true").catch(() => null) : null,
-        method === "thread/list" && !p.cursor ? api("threads").catch(() => null) : null,
+        method === "model/list" && !p.cursor ? readList("models") : null,
+        method === "thread/list" ? readList("sidebar?sync=true") : null,
+        method === "thread/list" && includesLocalThreads(p) ? readList("threads") : null,
       ]);
       if (response.error) return reply(msg, { error: response.error });
       let result = copilotProvider ? qualifyCopilotResult(response.result, copilotThreads) : response.result;

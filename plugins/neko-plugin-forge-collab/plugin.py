@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,6 +23,7 @@ from neko_plugin_sdk import (
     PluginHttpError,
 )
 
+from .forge import inbox
 from .forge.sensor import DEFAULT_BOTS, ForgeSensor, _tag
 from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _clean_host
 from .forge.store import ForgeStore
@@ -54,6 +56,8 @@ class _AckBody(BaseModel):
 def _change_text(event):
     payload = event.get("payload") or {}
     summary = safe_text(event["summary"])
+    if event["kind"] == "inbox_item" and payload.get("excerpt"):
+        summary += " · " + safe_text(payload["excerpt"])
     if payload.get("review_state"):
         # Partial retries are reconstructed from changes alone by the recipient.
         link = safe_text(payload.get("url") or "")
@@ -63,49 +67,16 @@ def _change_text(event):
     return summary.strip()[:300]
 
 
-def _human_event_line(ev: dict[str, Any]) -> str:
-    """Render a single forge event into a concise, human-readable line without raw event_key noise."""
-    payload = ev.get("payload") or {}
-    summary = str(ev.get("summary") or "").strip()
-    url = str(payload.get("url") or "").strip()
-    try:
-        ref = WorkRef.parse(str(ev.get("ref_key") or ""))
-        short_repo = ref.repo.rsplit("/", 1)[-1]
-        tag = _tag(ref)
-    except ValueError:
-        ref = None
-        short_repo = ""
-        tag = ""
-    kind_label = {
-        "comment_added": "新评论",
-        "mr_discovered": "新 PR/MR",
-        "mr_updated": "合并请求更新",
-        "mr_attention": "需关注",
-        "mr_merged": "已合入",
-        "item_closed": "已关闭",
-        "peer_hold": "对方等待",
-        "inbox_item": "新通知",
-    }.get(str(ev.get("kind") or ""), "动态")
-    clean_summary = summary
-    if ref is not None and ref.repo in clean_summary:
-        clean_summary = clean_summary.replace(ref.repo, short_repo)
-    line = f"- **[{kind_label}]** {clean_summary or tag}"
-    if url:
-        line += f"（{url}）"
-    return line
-
-
 class ForgeCollabPlugin(PluginBase):
     store: ForgeStore | None = None
     sensor: ForgeSensor | None = None
     _poll_task: asyncio.Task | None = None
     _stop_event: asyncio.Event | None = None
-    _card_events: dict[str, list[str]]
 
     def __init__(self, ctx):
         super().__init__(ctx)
         self._follow_lock = asyncio.Lock()
-        self._card_events = {}
+        self._requests = {}
         self.sources: dict[SourceKey, ForgeSource] = {}
         self._last_watch_digests: dict[str, str] = {}
 
@@ -118,35 +89,6 @@ class ForgeCollabPlugin(PluginBase):
         invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
         if callable(invalidate):
             invalidate()
-
-    def _card_meta_key(self, item_key: str) -> str:
-        return f"card_events:{item_key}"
-
-    def _load_card_events(self, item_key: str) -> list[str]:
-        if item_key in self._card_events:
-            return list(self._card_events[item_key])
-        if self.store is None:
-            return []
-        raw = self.store.get_meta(self._card_meta_key(item_key), "")
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return []
-        return [str(k) for k in parsed if isinstance(k, str) and k] if isinstance(parsed, list) else []
-
-    def _save_card_events(self, item_key: str, keys: list[str]) -> None:
-        self._card_events[item_key] = list(keys)
-        if self.store is not None:
-            self.store.set_meta(self._card_meta_key(item_key), json.dumps(keys))
-
-    def _pop_card_events(self, item_key: str) -> list[str]:
-        keys = self._load_card_events(item_key)
-        self._card_events.pop(item_key, None)
-        if self.store is not None:
-            self.store.set_meta(self._card_meta_key(item_key), "[]")
-        return keys
 
     def _poll_delay(self, errors=0):
         seconds = max(30, int(self.ctx.config.get("poll_interval_sec") or 180))
@@ -189,6 +131,7 @@ class ForgeCollabPlugin(PluginBase):
                     "iid": w["iid"],
                     "title": (w.get("title") or "")[:120],
                     "enabled": (w["forge"], w["host"]) in self.sensor.sources,
+                    "continuing": bool(w.get("followup_id")),
                     "checked_at": self.sensor.checked_at.get(w["ref_key"]),
                     "check_failed": w["ref_key"] in self.sensor.failed_refs,
                     "intent": w.get("intent") or "",
@@ -305,35 +248,22 @@ class ForgeCollabPlugin(PluginBase):
         title: str,
         events: list[dict[str, Any]],
         options: list[dict[str, Any]],
-    ) -> None:
+        question="", lead="", allow_custom=False, deep_link="",
+    ):
         if self.ctx.attention is None or not events:
             return
-        keys = [str(e["event_key"]) for e in events]
-        if self._load_card_events(item_key) == keys:
-            return
-        self._save_card_events(item_key, keys)
-        lines = [_human_event_line(e) for e in events[:6]]
-        if len(events) > 6:
-            lines.append(f"- ……其余 {len(events) - 6} 条")
-        body_text = "\n".join(lines)
         rev = self._next_card_revision(item_key)
-        self.ctx.attention.upsert(
-            item_key,
-            level="decision",
-            revision=rev,
-            title=title,
-            summary=f"{title}（{len(events)} 条）",
-            facts={"count": len(events)},
-            decision={
-                "title": title,
-                "allow_custom": False,
-                "question": body_text,
-                "options": options,
-            },
+        shown = self.ctx.attention.upsert(
+            item_key, level="decision", revision=rev, title=title[:80],
+            summary=inbox.summary(events), deep_link=deep_link, facts={"count": len(events)},
+            decision=dict(title=title[:80], lead=lead, allow_custom=allow_custom,
+                          question=question or f"这 {len(events)} 条通知要怎么处理？", options=options),
         )
+        if shown is not False:
+            return rev
 
     async def _deliver_batch(self, target_id: str, events: list[dict[str, Any]], message: str) -> bool:
-        """Decoupled delivery via host domain event bus; falls back to host attention if no subscriber."""
+        """Notify directly or hand a batch to its owner for acknowledgement."""
         event_keys = [e["event_key"] for e in events]
         if target_id.startswith(("personal:", "notify:")):
             watch = await asyncio.to_thread(self.store.find_watch, events[0]["ref_key"])
@@ -347,7 +277,15 @@ class ForgeCollabPlugin(PluginBase):
                 prefix = link if len(link) <= 300 else _tag(ref)
                 summary = (prefix + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
                 event_id = hashlib.sha256(matched[0]["event_key"].encode()).hexdigest()
-                if target_id.startswith("personal:"):
+                if watch["follow_mode"] == "analyze" and callable(getattr(self.ctx.attention, "analyze", None)):
+                    facts = {"url": ref.web_url, "state": watch["last_state"], "checks": watch["last_ci_status"],
+                             "changes": [_change_text(e) for e in matched]}
+                    if not await asyncio.to_thread(
+                        self.ctx.attention.analyze, f"{target_id}:{event_id}", revision=1,
+                        title="Git 关注有更新", summary=summary, facts=facts,
+                    ):
+                        return False
+                elif target_id.startswith("personal:"):
                     result = await asyncio.to_thread(self.ctx.continuations.signal, target_id.split(":")[1],
                         event_id=event_id, summary=summary)
                     if result == "retry":
@@ -376,22 +314,12 @@ class ForgeCollabPlugin(PluginBase):
             # Keep summaries aligned with keys so a receiver can discard a
             # partial replay without feeding old actions to the project again.
             payload["changes"] = [
-                {"ref": e["ref_key"], "kind": e["kind"], "text": _change_text(e)}
+                {"ref": e["ref_key"], "kind": e["kind"], "text": _change_text(e),
+                 **({"followup_id": e["payload"]["followup_id"]} if e["payload"].get("followup_id") else {})}
                 for e in events
             ]
-        routed = self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
-        if not routed:
-            short_target = target_id.removeprefix("project:").removeprefix("thread:")[:12]
-            await asyncio.to_thread(
-            self._upsert_decision_card,
-                f"batch:{target_id}",
-                title=f"Git 新动态（会话 {short_target}）",
-                events=events,
-                options=[
-                    {"id": "dismiss", "label": "已知悉并归档", "recommended": True},
-                    {"id": "keep", "label": "暂留待处理"},
-                ],
-            )
+        # Unavailable recipients use the same bounded redelivery and failure inbox.
+        self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
         return True
 
     async def on_delivery_settled(self, event: str, data: dict[str, Any]) -> None:
@@ -406,10 +334,13 @@ class ForgeCollabPlugin(PluginBase):
         if status == "archived":
             await asyncio.to_thread(self.store.archive_target, target_id)
             self._invalidate_digest()
+        elif status in ("missing", "unavailable") and keys:
+            # Terminal receipt: the next poll owns candidate lookup and card publication.
+            if await asyncio.to_thread(self.store.return_to_inbox, keys, target_id):
+                self._invalidate_digest()
         elif status in ("accepted", "done") and keys:
             if await asyncio.to_thread(self.store.mark_done, keys, target_id=target_id, accepted=True):
                 self._invalidate_digest()
-                await self._publish_watch_summaries({target_id})
         elif status == "failed" and keys:
             await asyncio.to_thread(self.store.mark_retryable, keys)
 
@@ -522,44 +453,324 @@ class ForgeCollabPlugin(PluginBase):
             self._invalidate_digest()
             await self._publish_watch_summaries({target_id})
 
-    async def _publish_unassigned(self, events: list[dict[str, Any]]) -> None:
-        await asyncio.to_thread(
-            self._upsert_decision_card,
-            "unassigned:inbox",
-            title="未关联会话的 Git 通知",
-            events=events,
-            options=[
-                {"id": "dismiss", "label": "忽略并清空", "recommended": True},
-                {"id": "keep", "label": "仅关闭卡片"},
-            ],
+    async def _request(self, topic, **payload):
+        rid = str(uuid4())
+        future = asyncio.get_running_loop().create_future()
+        self._requests[topic, rid] = future
+        try:
+            if self.ctx.emit_domain_event(f"forge_collab.{topic}_requested", dict(payload, request_id=rid)):
+                return await asyncio.wait_for(future, 1.5)
+        except (TimeoutError, ValueError, RuntimeError, OSError):
+            pass
+        finally:
+            self._requests.pop((topic, rid), None)
+        return {}
+
+    def _receipt(self, topic, data):
+        # Terminal hooks only complete a waiter. The caller owns any subsequent publish.
+        future = self._requests.get((topic, data.get("request_id")))
+        if future and not future.done():
+            future.set_result(data)
+
+    async def on_match_resolved(self, event, data):
+        self._receipt("match", data)
+
+    async def on_intake_resolved(self, event, data):
+        self._receipt("intake", data)
+
+    def _inbox_cards(self):
+        return json.loads(self.store.get_meta("inbox_cards", "{}"))
+
+    async def _prepare_analysis(self, fresh):
+        # Match using local project goals, never a target suggested by the notification.
+        refs = {e["ref_key"]: inbox.describe(e) for e in fresh}
+        selected = list(refs.values())[:inbox.ANALYSIS_BATCH_SIZE]
+        response = await self._request("match", refs=selected, projects_only=True)
+        matches = response.get("matches", {})
+        for ref in selected:
+            project = matches.get(ref["key"], {}).get("goal_project")
+            if isinstance(project, str) and re.fullmatch(r"proj-[a-f0-9]{32}", project):
+                group = [e["event_key"] for e in fresh if e["ref_key"] == ref["key"]]
+                await asyncio.to_thread(self.store.reassign_events, group, "project:" + project)
+        pending = {e["event_key"] for e in await asyncio.to_thread(self.store.unassigned_events)}
+        fresh = [e for e in fresh if e["event_key"] in pending]
+
+        # A bounded read per object helps distinguish stale mentions from open requests.
+        limit = asyncio.Semaphore(3)
+
+        async def current(key):
+            try:
+                ref = WorkRef.parse(key)
+                source = self.sensor.source_for(ref)
+                async with limit, asyncio.timeout(3):
+                    snap = await source.fetch_item(ref)
+                return dict(state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
+                            checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft,
+                            head=safe_text(snap.head_sha)[:12])
+            except Exception:
+                return {"state": "unknown"}
+
+        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
+        snapshots = dict(zip(keys, await asyncio.gather(*(current(k) for k in keys)), strict=True))
+        for event in fresh:
+            event["current"] = snapshots.get(event["ref_key"], {"state": "unknown"})
+        return fresh
+
+    def _analyze_unassigned(self, analyze, fresh, keys):
+        # A host may accept a batch before we lose its reply. Retry that exact
+        # batch first, even if more notifications arrived during the outage.
+        pending = json.loads(self.store.get_meta("inbox_analyzing", "[]"))
+        remaining = {e["event_key"]: e for e in fresh}
+        while remaining:
+            batch = [k for k in pending if k in remaining] or list(remaining)[:inbox.ANALYSIS_BATCH_SIZE]
+            pending = []
+            data = inbox.analysis(remaining[k] for k in batch)
+            batch = batch[:data["facts"]["count"]]
+            self.store.set_meta("inbox_analyzing", json.dumps(batch))
+            identity = hashlib.sha256(json.dumps(sorted(batch)).encode()).hexdigest()
+            try:
+                if not analyze(f"inbox:{identity}", revision=1, **data):
+                    return
+            except Exception as exc:
+                # Keep unrelated watch deliveries running. Never downgrade a failed analysis to a digest.
+                logger.warning("Git 通知分析暂未确认，稍后重试（%s）", type(exc).__name__)
+                return
+            for key in batch:
+                del remaining[key]
+            self.store.set_meta("inbox_seen", json.dumps([k for k in keys if k not in remaining]))
+        self.store.set_meta("inbox_analyzing", "[]")
+
+    async def _publish_unassigned(self, events, *, manual=False):
+        """Analyze new direct notifications without consuming the manual inbox."""
+        if not self.ctx.attention:
+            return
+        seen = set(json.loads(await asyncio.to_thread(self.store.get_meta, "inbox_seen", "[]")))
+        keys = [e["event_key"] for e in events]
+        cards = await asyncio.to_thread(self._inbox_cards)
+        for card in cards.values():
+            if card.get("keys") and not card["target"] and not set(card["keys"]).issubset(keys):
+                await asyncio.to_thread(self._retire_cards, cards)
+                break
+        if seen == set(keys):
+            return
+        fresh = [e for e in events if e["event_key"] not in seen and inbox.priority(e)]
+        if fresh:
+            analyze = getattr(self.ctx.attention, "analyze", None)
+            if callable(analyze):
+                fresh = await self._prepare_analysis(fresh)
+                if not fresh:
+                    await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(keys))
+                    return
+                await asyncio.to_thread(self._analyze_unassigned, analyze, fresh, keys)
+                return
+            title, summary = inbox.digest(fresh)
+            if not await asyncio.to_thread(
+                self.ctx.attention.upsert, "notice:inbox", level="followup",
+                revision=await asyncio.to_thread(self._next_card_revision, "notice:inbox"),
+                title=title, summary=summary, facts={"batch": hashlib.sha256(json.dumps(keys).encode()).hexdigest()},
+            ):
+                return
+        await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(keys))
+
+    async def _mail(self):
+        failed = await asyncio.to_thread(
+            self.store.exhausted_events, max_attempts=self.sensor.max_delivery_attempts,
+            redeliver_after_sec=self.sensor.redeliver_after_sec,
         )
+        return await asyncio.to_thread(self.store.unassigned_events) + failed
+
+    async def _show_inbox(self, events, start=0):
+        groups = inbox.grouped(events)
+        if len(groups) == 1:
+            return await self._show_item(next(iter(groups.values())))
+        key = f"unassigned:page:{start}"
+        page = list(groups)[start:start + inbox.PAGE_SIZE]
+        options = {f"open_{i}": ref for i, ref in enumerate(page, start + 1)}
+        rev = await asyncio.to_thread(
+            self._upsert_decision_card, key, events=[inbox.preview(groups[k]) for k in reversed(page)],
+            **inbox.menu(groups, start),
+        )
+        if not rev:
+            return None
+        return {key: dict(rev=rev, entries=options, next=start + len(page))}
+
+    async def _show_item(self, rows):
+        key = inbox.item_key(rows[-1]["ref_key"])
+        target = rows[-1]["target_id"]
+        match = None
+        if not target:
+            matches = (await self._request("match", refs=[inbox.describe(rows[-1])])).get("matches")
+            match = matches.get(rows[-1]["ref_key"]) if isinstance(matches, dict) else None
+        params, targets = inbox.decision(
+            key, rows, match, can_review=callable(getattr(self.ctx.attention, "analyze", None))
+        )
+        rev = await asyncio.to_thread(self._upsert_decision_card, key, events=rows, **params)
+        if not rev:
+            return None
+        return {key: dict(rev=rev, keys=[e["event_key"] for e in rows], targets=targets, target=target)}
+
+    def _retire_cards(self, cards):
+        for key, card in cards.items():
+            self.ctx.attention.resolve(key, revision=card["rev"], summary="通知仍保存在 Git 收件箱。")
+        self.store.set_meta("inbox_cards", "{}")
+
+    async def open_inbox(self) -> ActionResult:
+        if not self.sensor or not self.ctx.attention:
+            return ActionResult(False, error="Git 收件箱暂不可用。")
+        async with self.sensor._dispatch_lock:
+            events = await self._mail()
+            cards = await asyncio.to_thread(self._inbox_cards)
+            if cards:
+                await asyncio.to_thread(self._retire_cards, cards)
+            if not events:
+                return ActionResult(True, "没有待处理的 Git 通知。")
+            cards = await self._show_inbox(events)
+            if not cards:
+                return ActionResult(False, error="暂时无法打开，请重试。")
+            await asyncio.to_thread(self.store.set_meta, "inbox_cards", json.dumps(cards))
+            return ActionResult(True, "已在主会话打开 Git 收件箱。")
+
+    async def _intake(self, rows, action):
+        ref = WorkRef.parse(rows[-1]["ref_key"])
+        async with self._follow_lock:
+            watch = await asyncio.to_thread(self.store.find_watch, ref.key)
+            if watch:
+                # A concurrent follow wins. Never send a card to a different destination.
+                return False
+            # Validate access and establish the cursor before creating a project.
+            baseline = await self.sensor.inbox_baseline(ref)
+            if baseline["snapshot"].state in ("merged", "closed"):
+                return None
+            reply = await self._request("intake", ref=inbox.describe(rows[-1]),
+                intake_id=hashlib.sha256(rows[0]["event_key"].encode()).hexdigest(), **action)
+            target = reply.get("target_id", "")
+            if action["action"] == "create_project":
+                valid = re.fullmatch(r"project:proj-[a-f0-9]{32}", target)
+            elif action["action"] == "assign_project":
+                valid = target == "project:" + action["project_id"]
+            else:
+                valid = target == "thread:" + action["thread_id"]
+            if not valid:
+                return False
+            watch = await asyncio.to_thread(self.store.upsert_watch, ref, target, **baseline)
+            target = watch["target_id"]
+            if not await asyncio.to_thread(self.store.reassign_events, [e["event_key"] for e in rows], target):
+                return False
+        await self._publish_watch_summaries({target})
+        return target
+
+    async def _resolve_inbox(self, key, option, text, mode, revision):
+        target = None
+        result = {"ok": True}
+        cards = await asyncio.to_thread(self._inbox_cards)
+        card = cards.get(key)
+        if not card or card["rev"] != revision:
+            return {"ok": False}, None
+        next_cards = {}
+        if mode in ("cancel", "dismiss") or option == "later":
+            result["feedback"] = "已保留在 Git 收件箱。"
+        elif "entries" in card:
+            events = await self._mail()
+            groups = inbox.grouped(events)
+            if option == "next" and card["next"] < len(groups):
+                next_cards = await self._show_inbox(events, card["next"])
+            elif (selected := card["entries"].get(option)) in groups:
+                next_cards = await self._show_item(groups[selected])
+            if not next_cards:
+                return {"ok": False}, None
+            result["feedback"] = "已打开所选通知。" if option != "next" else "已显示下一页。"
+        else:
+            keys = set(card["keys"])
+            rows = [e for e in await self._mail()
+                    if e["event_key"] in keys and e["target_id"] == card["target"]]
+            if not rows or len(rows) != len(keys):
+                return {"ok": False}, None
+            action = card["targets"].get(option)
+            if mode == "custom":
+                sid = re.fullmatch(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text.strip())
+                if inbox.clear_requested(text, rows[-1]):
+                    option = "dismiss"
+                elif sid and card["targets"]:
+                    action = dict(action="wake_codex_thread", thread_id=sid[0].lower())
+                else:
+                    return {"ok": False, "error": "请选择处理方式，或填写“清除”或完整的 Codex 会话 ID。"}, None
+            elif mode != "option":
+                return {"ok": False}, None
+            if card["target"]:
+                if option == "retry":
+                    await asyncio.to_thread(self.store.reset_for_retry, card["keys"])
+                    target = card["target"]
+                    result["feedback"] = "已安排重新投递。"
+                elif option == "dismiss":
+                    await asyncio.to_thread(self.store.mark_done, card["keys"], target_id=card["target"])
+                    result["feedback"] = "已忽略这批通知，未取消后续关注。"
+                else:
+                    return {"ok": False}, None
+            elif option in ("dismiss", "review_in_chat"):
+                if option == "review_in_chat":
+                    excerpts = inbox.review_prompt(rows)
+                    analyze = getattr(self.ctx.attention, "analyze", None)
+                    if not callable(analyze) or not await asyncio.to_thread(
+                        analyze, "review:" + key, revision=revision, title="评审通知摘录",
+                        summary="", facts={"excerpts": excerpts}, review_only=True,
+                    ):
+                        return {"ok": False}, None
+                    result["feedback"] = "已安排评审这批通知摘录。"
+                else:
+                    result["feedback"] = "已清除本次本地提醒，未修改 Git 平台。"
+                await asyncio.to_thread(self.store.dismiss_unassigned, card["keys"])
+            elif action:
+                target = await self._intake(rows, action)
+                if target is None:
+                    result["feedback"] = "该事项已合并或关闭，未建立关注。通知保留在 Git 收件箱。"
+                elif not target:
+                    return {"ok": False}, None
+                else:
+                    name = "Codex 会话" if target.startswith("thread:") else "项目"
+                    result["feedback"] = f"已关联{name}（{target.split(':')[-1][:12]}），已安排投递并持续跟进。"
+            else:
+                return {"ok": False}, None
+        await asyncio.to_thread(self.store.set_meta, "inbox_cards", json.dumps(next_cards))
+        self._invalidate_digest()
+        return result, target
 
     async def _publish_exhausted(self, events: list[dict[str, Any]]) -> None:
-        await asyncio.to_thread(
-            self._upsert_decision_card,
-            "exhausted:delivery",
-            title="会话通知未能送达",
-            events=events,
-            options=[
-                {"id": "retry", "label": "再试一次", "recommended": True},
-                {"id": "dismiss", "label": "忽略并归档"},
-            ],
-        )
+        if not self.ctx.attention:
+            return
+        # One notice per affected destination until a delivery succeeds.
+        new = set()
+        for target in {e["target_id"] for e in events}:
+            if not await asyncio.to_thread(self.store.has_meta, "failed:" + target):
+                new.add(target)
+        if not new:
+            return
+        rows = [e for e in events if e["target_id"] in new]
+        if await asyncio.to_thread(
+            self.ctx.attention.upsert, "notice:failed", level="followup",
+            revision=await asyncio.to_thread(self._next_card_revision, "notice:failed"),
+            title=f"{len(new)} 个会话未收到 Git 通知",
+            summary=inbox.lead(rows) + "。可从 Git 协作设置打开收件箱，重新投递或忽略本次通知。",
+            facts={"batch": hashlib.sha256(json.dumps([r["event_key"] for r in rows]).encode()).hexdigest()},
+        ):
+            for target in new:
+                await asyncio.to_thread(self.store.set_meta, "failed:" + target, "1")
 
     async def resolve_attention_decision(
         self, item_key, *, option_id, resolution_text, mode, expected_revision
     ):
         if self.store is None:
             return {"ok": False}
-        keys = await asyncio.to_thread(self._pop_card_events, item_key)
-        if option_id == "dismiss" and keys:
-            await asyncio.to_thread(self.store.mark_done, keys)
-            self._invalidate_digest()
-        elif option_id == "retry" and keys:
-            await asyncio.to_thread(self.store.reset_for_retry, keys)
-            if self.sensor is not None:
-                await self.sensor._dispatch_pending()
-        return {"ok": True}
+        if item_key.startswith("unassigned:"):
+            try:
+                async with self.sensor._dispatch_lock:
+                    result, target = await self._resolve_inbox(
+                        item_key, option_id, resolution_text or "", mode, expected_revision)
+            except (ValueError, PluginHttpError, TimeoutError, OSError, RuntimeError):
+                return {"ok": False, "error": "无法核实最新状态或接收会话，请检查连接后重新打开 Git 收件箱。"}
+            if target:
+                await self.sensor._dispatch_pending(immediate=target)
+            return result
+        return {"ok": False}
 
     def _restart_poller(self) -> None:
         if self._poll_task and not self._poll_task.done():
@@ -604,6 +815,18 @@ class ForgeCollabPlugin(PluginBase):
             raise ValueError("数据目录禁止符号链接")
         self.store = await asyncio.to_thread(ForgeStore, root / "forge_collab.sqlite3")
         self.sensor = self._build_sensor()
+        if self.ctx.attention and not await asyncio.to_thread(self.store.has_meta, "manual_inbox"):
+            await asyncio.to_thread(self._retire_cards, self._inbox_cards())
+            await asyncio.to_thread(self.ctx.attention.resolve, "exhausted:delivery",
+                                    summary="请在 Git 收件箱中查看投递失败的通知。")
+            for key in await asyncio.to_thread(self.store.legacy_batch_cards):
+                await asyncio.to_thread(self.ctx.attention.resolve, key, summary="请在 Git 收件箱中查看通知。")
+            # An outage already reported by the previous build must not alert again on upgrade.
+            for target in {e["target_id"] for e in await self._mail() if e["target_id"]}:
+                await asyncio.to_thread(self.store.set_meta, "failed:" + target, "1")
+            await asyncio.to_thread(self.store.set_meta, "manual_inbox", "1")
+        if self.ctx.attention and self.store.has_meta("card_rev:unassigned:inbox"):
+            await asyncio.to_thread(self.ctx.attention.resolve, "unassigned:inbox", summary="请在 Git 收件箱中查看通知。")
         await self._publish_watch_summaries()
         self._restart_poller()
 
@@ -630,6 +853,8 @@ class ForgeCollabPlugin(PluginBase):
         async def list_watches(target_id: str | None = None):
             assert self.store is not None
             items = await asyncio.to_thread(self.store.list_watches, target_id=target_id)
+            for row in items:
+                row.pop("followup_id", None)
             return {"ok": True, "watches": items}
 
         @router.post("/watches")
@@ -643,7 +868,7 @@ class ForgeCollabPlugin(PluginBase):
         async def poll_now():
             if self.sensor is None:
                 raise HTTPException(503, "同步服务未就绪")
-            res = await self.sensor.poll_once()
+            res = await self.sensor.poll_once(manual=True)
             if res.get("new_events"):
                 self._invalidate_digest()
             await self._publish_watch_summaries()
@@ -676,6 +901,7 @@ class ForgeCollabPlugin(PluginBase):
             row = await self.sensor.bind(
                 target_id, ref, establish_baseline=establish_baseline, intent=intent
             )
+            row.pop("followup_id", None)
             bound.append(row)
         if bound:
             self._invalidate_digest()
@@ -698,7 +924,7 @@ class ForgeCollabPlugin(PluginBase):
         if action == "remove" and (when or mode or continue_with):
             raise ValueError("取消关注只需要链接")
         mode = mode or ("continuous" if project else "once")
-        if mode not in ("once", "continuous") or when not in (None, "activity", "merged"):
+        if mode not in ("once", "continuous", "analyze") or (project and mode == "analyze") or when not in (None, "activity", "merged"):
             raise ValueError("无效的关注条件")
         if continue_with and (project or mode != "once" or len(urls) != 1):
             raise ValueError("后续动作仅适用于主会话的一次性单条关注")
@@ -706,7 +932,7 @@ class ForgeCollabPlugin(PluginBase):
         for raw in dict.fromkeys(urls):
             try:
                 ref = self._parse_ref(raw)
-                condition = when or ("activity" if project or mode == "continuous" or ref.kind == "issue" else "merged")
+                condition = when or ("activity" if project or mode != "once" or ref.kind == "issue" else "merged")
                 async with self._follow_lock:
                     item = await self._follow_one(action, ref, project, condition, mode, continue_with)
                 items.append({"url": ref.web_url, **item})
@@ -749,7 +975,8 @@ class ForgeCollabPlugin(PluginBase):
             else:
                 target = "personal:" + continuation if continuation else "notify:" + uuid4().hex
             await self.sensor.bind(target, ref, intent=intent, follow_mode=mode)
-        return {"status": "active", "when": when, "mode": mode, "waiting": target.startswith("personal:")}
+        return {"status": "active", "when": when, "mode": mode, "waiting": target.startswith("personal:"),
+                **({"ref_key": ref.key} if project else {})}
 
     async def _project_follow(self, data, action):
         pid = data["target_id"].removeprefix("project:")
@@ -758,6 +985,14 @@ class ForgeCollabPlugin(PluginBase):
                                         mode=data.get("follow_mode"), project=pid)
         except ValueError as exc:
             result = {"ok": False, "error": safe_text(str(exc))[:180], "items": []}
+        if action == "add" and result["ok"] and data.get("continue_work") is True:
+            refs = [i["ref_key"] for i in result["items"]]
+            ref = uuid4().hex
+            try:
+                await asyncio.to_thread(self.store.link_followup, data["target_id"], refs, ref)
+                result["_followup_id"] = ref
+            except ValueError as exc:
+                result.update(ok=False, error=str(exc))
         removed = [i["ref_key"] for i in result["items"] if i["status"] == "removed"]
         await self._publish_watch_summaries({"project:" + pid}, removed=removed,
                                             receipt={"request_id": data["request_id"], "result": result})
@@ -765,12 +1000,16 @@ class ForgeCollabPlugin(PluginBase):
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         assert self.store is not None and self.sensor is not None
         try:
+            if name == "list_git_watches":
+                if args:
+                    raise ValueError("查看关注无需参数")
+                return await self._follow("list")
             if name == "follow_git":
                 if set(args) - {"action", "urls", "continue_with", "when", "mode"}:
                     raise ValueError("关注归属由当前会话确定")
                 return await self._follow(**args)
             if name == "poll_external":
-                result = await self.sensor.poll_once()
+                result = await self.sensor.poll_once(manual=True)
                 if result.get("new_events"):
                     self._invalidate_digest()
                 await self._publish_watch_summaries()
@@ -790,7 +1029,7 @@ class ForgeCollabPlugin(PluginBase):
         problem = self._platform_problem()
         if not self.sensor.sources:
             return ActionResult(False, error=problem)
-        res = await self.sensor.poll_once()
+        res = await self.sensor.poll_once(manual=True)
         if res.get("new_events"):
             self._invalidate_digest()
         await self._publish_watch_summaries()

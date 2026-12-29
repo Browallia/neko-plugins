@@ -15,6 +15,8 @@ const routes = {
 };
 const tools = new Map(manifest.tools.filter(({ name }) => Object.hasOwn(routes, name)).map(({ name, description, parameters }) => {
   const [method, path] = routes[name];
+  // The desktop client has no active project-owner turn to continue.
+  if (name === "follow_git") delete parameters.properties.continue_work;
   const tool = { name, description, inputSchema: parameters };
   return [name, { tool, method, path, ids: path ? ["project_id"] : [] }];
 }));

@@ -6,6 +6,10 @@
 
 需要 Neko 1.7.0 或更高版本。后台检查依赖运行 Neko 的设备保持在线。睡眠期间无法获取新消息，唤醒后会补查到期的关注项。长评审只提供摘录，完整内容请打开原文。
 
+还没关联会话的新提及、评审请求和他人指派会分批交给主会话。配套新版 Neko 会结合已有对话和偏好，使用工具核查、推进或安排任务。只有需要你做取舍时才请你决定。处理后通知仍留在「Git 协作」设置的「查看 Git 收件箱」中。没有自动分析功能的旧版 Neko 仍发送普通摘要。已关注的事项和明确选择的「只提醒」按原有设置处理。
+
+手动打开收件箱后可按议题或合并请求分别处理。在支持确认后跟进的 Neko 版本中，选择「在当前对话先做只读评审」，主助手会根据通知摘录分析风险并给出建议。这个选项不依赖「研发项目」插件。不支持评审摘录的旧版宿主不显示此选项。
+
 ## 设计定位
 
 - **不增加同事负担**：对方不需要安装插件、打特定标签或按固定格式回复，正常使用 GitLab / GitHub 即可协作。
@@ -24,7 +28,7 @@
 2. `forge/sources.py`：`GitLabSource`、`GitHubSource` 与可选外部看板适配器 `AiOrgPresence`（只读、TTL 缓存、异常降级）。
 3. `forge/store.py`：在原 `forge_collab.sqlite3` 上增量升级。`forge_watches` 保存对象、意图和游标，`forge_branch_watches` 保存待升级分支，`forge_events` 是投递队列，`forge_meta` 保存收件箱水位、归档标记与按会话记录的 `woke_intents`。
 4. `forge/sensor.py`：按意图过滤，直接通知强制刷新并在缺失对应评论时保留收件箱提醒。按归属合并发送，同一意图首次附完整准则，后续只附一行。
-5. `plugin.py`：插件入口，发布 `forge_collab.batch_ready` 与 `forge_collab.watches_updated`，接收 `dev_projects.delivery_settled`（`accepted` 表示项目已保存、`done` 表示线程处理完成、`failed` 重试、`archived` 停用目标及其分支订阅）。未路由的批次回退到宿主 `attention`。
+5. `plugin.py`：插件入口，发布 `forge_collab.batch_ready` 与 `forge_collab.watches_updated`，接收 `dev_projects.delivery_settled`（`accepted` 表示项目已保存、`done` 表示线程处理完成、`failed` 重试、`archived` 停用目标及其分支订阅）。未送达的批次在重试次数用尽后可从 Git 收件箱重新投递。
 
 ## 可选外部状态看板（`PeerPresence`）
 

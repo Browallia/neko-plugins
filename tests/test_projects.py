@@ -507,6 +507,7 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
     # A desktop MCP call cannot authorize a PA continuation.
     tools.pop("follow_project")
     tools.pop("read_codex_session")
+    tools["follow_git"]["properties"].pop("continue_work")
     assert {t["name"]: t["inputSchema"] for t in listing["tools"]} == tools
     assert rejected["isError"]
 

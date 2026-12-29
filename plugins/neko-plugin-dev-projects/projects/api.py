@@ -115,6 +115,15 @@ def linked_history(pid, sid, before=None):
 
 
 def material_page(pid, section, offset):
+    if section == "watches" and type(offset) is int and offset >= 0:
+        with host.database() as db:
+            row = store.load(db, pid)
+            snapshot = forge.projection(row)
+        items = snapshot["items"]
+        page = items[offset:offset + 10]
+        end = offset + len(page)
+        return dict(section=section, revision=row["revision"], watches=page, total=snapshot["total"],
+                    truncated=len(items) < snapshot["total"], next_offset=end if end < len(items) else None)
     if section not in ("document", "tracks", "criteria") or type(offset) is not int or offset < 0:
         raise HTTPException(422, "请指定文档、工作线或验收标准，并使用有效的起始位置")
     project = detail(pid) if section == "criteria" else store.read(pid)
@@ -187,7 +196,7 @@ def confirm_watch(pid, data):
         waiter.set_result(data["result"])
 
 
-async def watch(pid, body, remove=False):
+async def watch(pid, body, remove=False, *, continue_work=False):
     project = await asyncio.to_thread(store.read, pid)
     if project["status"] == "archived":
         raise HTTPException(409, "项目已归档")
@@ -195,6 +204,8 @@ async def watch(pid, body, remove=False):
     data = dict(target_id="project:" + pid, urls=body.urls, request_id=request_id)
     if not remove:
         data.update(mode="explicit", follow_mode=body.mode, when=body.when)
+        if continue_work:
+            data["continue_work"] = True
     event = "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
     key = (pid, request_id)
     waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
@@ -264,12 +275,15 @@ async def command(name, args):
         if not owner:
             raise HTTPException(403, "仅项目负责人可使用本项目的关注工具")
         action = args.pop("action")
-        if action == "list" and not args:
-            return await asyncio.to_thread(external_watches, pid)
         if action not in {"add", "remove"}:
             raise ValueError
+        resume = args.pop("continue_work", False)
+        if resume and not getattr(host.ctx.runtime, "supports_session_followup", False):
+            raise HTTPException(409, "当前版本仅支持关注动态，请更新 Neko 后再安排后续任务。")
+        if resume and (action != "add" or not host.ctx.runtime.caller_has_input()):
+            raise HTTPException(403, "请在交办工作时明确后续动作。")
         body = models.WatchExternal(**args) if action == "add" else models.ExternalUrls(**args)
-        return await watch(pid, body, remove=action == "remove")
+        return await watch(pid, body, remove=action == "remove", continue_work=resume)
     if name == "inspect_project" and "codex_session_id" in args and set(args) <= {"codex_session_id", "before"}:
         return await asyncio.to_thread(linked_history, pid, args["codex_session_id"], args.get("before"))
     if name == "inspect_project" and set(args) == {"workdir"}:
