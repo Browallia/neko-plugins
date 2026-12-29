@@ -214,7 +214,17 @@ class Worker:
         self.active = None
         self.wake = asyncio.Event()
         self.cancel = asyncio.Event()
+        self.closing = self.writing = False
         self.task = asyncio.create_task(self.run())
+
+    async def write(self, fn, *args):
+        # Cancelling to_thread doesn't stop its SQLite transaction. During
+        # close, keep the worker alive until this write has returned.
+        self.writing = True
+        try:
+            return await asyncio.to_thread(fn, *args)
+        finally:
+            self.writing = False
 
     async def execute(self, row, msg, history):
         port = host.ctx.runtime
@@ -321,6 +331,9 @@ class Worker:
             route_revision=preference["revision"],
         )
         self.active = dict(self.active, owner_route=msg["owner_route"])
+        if self.cancel.is_set():
+            raise asyncio.CancelledError
+        msg["_started"] = True
         result = await port.run_turn(
             task,
             messages,
@@ -331,6 +344,8 @@ class Worker:
             on_step=step,
             control=None,
         )
+        if (getattr(result, "meta", None) or {}).get("deferred"):
+            return "queued", None
         if msg["source"] == "task" and (getattr(result, "meta", None) or {}).get("receipt_seen"):
             return "done", None
         if thread and not observed and result.error and "无法安全续接" in result.error:
@@ -344,11 +359,12 @@ class Worker:
         return "done", result.text
 
     async def run(self):
+        retry_id, delay = None, 0
         try:
-            while True:
+            while not self.closing:
                 self.wake.clear()
                 self.cancel = asyncio.Event()
-                claimed = await asyncio.to_thread(store.claim, self.pid)
+                claimed = await self.write(store.claim, self.pid)
                 if not claimed:
                     if self.wake.is_set():
                         continue
@@ -356,29 +372,46 @@ class Worker:
                 row, msg, history = claimed
                 self.active = {"message_id": msg["id"], "started_at": store.now(), "title": ""}
                 try:
-                    host.ctx.publish_event("view_invalidated", dict(view_id=cards.VIEW_ID,
-                                           params={"project_id": self.pid}, project_id=self.pid))
                     if self.cancel.is_set():
                         raise asyncio.CancelledError
+                    if retry_id != msg["id"]:
+                        delay = 0
+                        host.ctx.publish_event("view_invalidated", dict(view_id=cards.VIEW_ID,
+                                               params={"project_id": self.pid}, project_id=self.pid))
                     status, answer = await self.execute(row, msg, history)
                 except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling() or not self.cancel.is_set():
+                    if self.closing and not msg.get("_started"):
+                        status, answer = "queued", None
+                    elif asyncio.current_task().cancelling() or not self.cancel.is_set():
                         raise
+                    else:
+                        status, answer = "stopped", None
                 except Exception:
                     logger.warning("项目 %s 本轮执行失败", self.pid)
                     status, answer = (
                         "failed",
                         "项目负责人暂时无法回复，请检查模型和工作目录。",
                     )
-                if self.cancel.is_set():
+                if self.cancel.is_set() and status != "queued":
                     # A stopped chat isn't a failed delivery. External receipts
                     # still need their existing failed acknowledgement.
                     status = "stopped" if msg["source"] in {"user", "neko"} else "failed"
                     answer = "已停止本次回复。已派发的任务可能仍在执行。"
                 if answer is not None:
                     answer = redact_secrets(answer)
+                # Keep the turn visible until its status and reply commit together.
+                saved = await self.write(store.finish, msg, status, answer)
                 self.active = None
-                if await asyncio.to_thread(store.finish, msg, status, answer):
+                if self.closing:
+                    return
+                if saved:
+                    if status == "queued":
+                        # Host is draining. Recovery picks up the same input after
+                        # restart; retry here if the restart is cancelled.
+                        retry_id = msg["id"]
+                        delay = min(5, delay * 2 or 1)
+                        await asyncio.sleep(delay)
+                        continue
                     if msg["forge"] and status == "done":
                         forge.auto_watch(self.pid, answer)
                     await asyncio.to_thread(changed, self.pid)
@@ -444,8 +477,10 @@ async def close():
     await asyncio.gather(*services, return_exceptions=True)
     workers = list(_workers.values())
     for worker in workers:
+        worker.closing = True
         worker.cancel.set()
-        worker.task.cancel()
+        if not worker.writing:
+            worker.task.cancel()
     await forge.close()
     await asyncio.gather(*(worker.task for worker in workers), return_exceptions=True)
     await asyncio.to_thread(store.recover)

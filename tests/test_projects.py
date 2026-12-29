@@ -1148,3 +1148,159 @@ def test_missing_effort_catalog_keeps_models(project, owner, monkeypatch):
     items = project.api.owner_route(owner.pid)["items"]
     assert any(item["provider"] == "unknown-plugin" for item in items)
     assert all(item["efforts"] == [] for item in items)
+
+
+def test_restart_deferral_preserves_input_until_next_worker(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    pid, sid = owner.pid, rid()
+    seen = []
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        seen.append(task["request_id"])
+        if len(seen) == 1:
+            return SimpleNamespace(error="正在重启", meta={"deferred": True})
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="继续完成")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        worker = runtime.Worker(pid)
+        try:
+            async with asyncio.timeout(3):
+                while not seen or worker.active or store.messages(pid)[0]["status"] != "queued":
+                    await asyncio.sleep(0.01)
+        finally:
+            worker.task.cancel()
+            await asyncio.gather(worker.task, return_exceptions=True)
+        assert pid in store.recover()
+        await runtime.Worker(pid).task
+        assert seen == [seen[0]] * 2
+        assert [m["status"] for m in store.messages(pid)] == ["done", "done"]
+        assert store.read(pid)["status"] == "idle"
+
+    asyncio.run(run())
+
+
+def test_owner_stays_active_until_reply_is_saved(project, owner, monkeypatch):
+    import threading
+
+    store, runtime = project.store, project.runtime
+    finish = store.finish
+    saving, release = threading.Event(), threading.Event()
+
+    def blocked_finish(*args):
+        saving.set()
+        assert release.wait(5)
+        return finish(*args)
+
+    monkeypatch.setattr(store, "finish", blocked_finish)
+
+    async def run():
+        worker = runtime.Worker(owner.pid)
+        runtime._workers[owner.pid] = worker
+        try:
+            assert await asyncio.to_thread(saving.wait, 5)
+            assert runtime.activity(owner.pid)
+            assert store.messages(owner.pid)[0]["status"] == "running"
+        finally:
+            release.set()
+            await worker.task
+        assert not runtime.activity(owner.pid)
+        assert [m["status"] for m in store.messages(owner.pid)] == ["done", "done"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["claim", "prepare", "reply", "deferred"])
+def test_close_waits_for_project_writes(project, owner, monkeypatch, phase):
+    import threading
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    pid, sid = owner.pid, rid()
+    entered, release = threading.Event(), threading.Event()
+    target, name = (runtime.owner_routes, "resolve_turn") if phase == "prepare" else (
+        store, "claim" if phase == "claim" else "finish"
+    )
+    original = getattr(target, name)
+    calls = []
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        calls.append(task["request_id"])
+        if phase == "deferred":
+            cancel.set()
+            return SimpleNamespace(error="重启", meta={"deferred": True})
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="已完成")
+
+    monkeypatch.setattr(target, name, blocked)
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        stamp = store.read(pid)["updated_at"]
+        worker = runtime.Worker(pid)
+        runtime._workers[pid] = worker
+        assert await asyncio.to_thread(entered.wait, 3)
+        closing = asyncio.create_task(runtime.close())
+        try:
+            async with asyncio.timeout(2):
+                await worker.cancel.wait()
+            if phase != "prepare":
+                assert not closing.done()
+        finally:
+            release.set()
+            await closing
+        if phase == "reply":
+            assert [m["status"] for m in store.messages(pid)] == ["done", "done"]
+            with store.database() as db:
+                assert db.execute("SELECT thread_id FROM project_threads").fetchone()[0] == sid
+        else:
+            assert [m["status"] for m in store.messages(pid)] == ["queued"]
+            assert store.read(pid)["updated_at"] == stamp
+        assert len(calls) == int(phase in ("reply", "deferred"))
+
+    asyncio.run(run())
+
+
+def test_deferred_turn_retries_same_thread_without_reordering_project(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store, runtime = project.store, project.runtime
+    pid, sid, key = owner.pid, rid(), rid()
+    calls = []
+
+    async def run_turn(task, messages, progress, cancel, **kwargs):
+        calls.append((task["request_id"], task.get("native_session_id")))
+        if len(calls) == 2:
+            return SimpleNamespace(error="正在重启", meta={"deferred": True})
+        await kwargs["on_session"](sid)
+        return SimpleNamespace(error=None, text="已完成")
+
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        await runtime.Worker(pid).task
+        owner.events.clear()
+        store.enqueue(pid, key, "user", "继续")
+        stamp = store.read(pid)["updated_at"]
+        worker = runtime.Worker(pid)
+        async with asyncio.timeout(3):
+            while len(calls) < 2 or worker.active:
+                await asyncio.sleep(0.01)
+        assert store.read(pid)["updated_at"] == stamp
+        with store.database() as db:
+            assert db.execute("SELECT thread_id FROM project_threads").fetchone()[0] == sid
+        await asyncio.wait_for(worker.task, 4)
+        assert calls[1:] == [(key, sid), (key, sid)]
+        assert sum(e[0] == "view_invalidated" for e in owner.events) == 1
+        assert len(store.messages(pid)) == 4
+
+    asyncio.run(run())
