@@ -31,6 +31,12 @@ from .types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class BatchTooLarge(ValueError):
+    """Retry with fewer events, keeping keys aligned with the rendered message."""
+
+
 INBOX_EXCERPT_LIMIT = 1200
 DEFAULT_BOTS = (
     "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]"
@@ -221,7 +227,8 @@ class ForgeSensor:
         max_delivery_attempts: int = 2,
         redeliver_after_sec: int = 600,
         min_wakeup_interval_sec: int = 300,
-        on_batch: Callable[[str, list[dict[str, Any]], str], Awaitable[bool]] | None = None,
+        on_batch: Callable[[str, list[dict[str, Any]], str], Awaitable[bool | str]] | None = None,
+        before_poll: Callable[[], Awaitable[None]] | None = None,
         on_unassigned: Callable[..., Awaitable[None]] | None = None,
         on_exhausted: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
     ):
@@ -241,6 +248,7 @@ class ForgeSensor:
         self.max_delivery_attempts = max_delivery_attempts
         self.redeliver_after_sec = redeliver_after_sec
         self.min_wakeup_interval_sec = max(0, int(min_wakeup_interval_sec))
+        self.before_poll = before_poll
         self.on_batch = on_batch
         self.on_unassigned = on_unassigned
         self.on_exhausted = on_exhausted
@@ -391,6 +399,8 @@ class ForgeSensor:
 
     async def poll_once(self, *, manual=False) -> dict[str, Any]:
         async with self._poll_lock:
+            if self.before_poll:
+                await self.before_poll()
             # Forget errors for removed or disabled watches.
             if self.failed_refs or self.checked_at:
                 rows = await asyncio.to_thread(self.store.list_watches)
@@ -835,6 +845,7 @@ class ForgeSensor:
         unassigned = by_target.pop("", [])
         if self.on_unassigned and (
             unassigned or await asyncio.to_thread(self.store.get_meta, "inbox_cards", "{}") != "{}"
+            or await asyncio.to_thread(self.store.get_meta, "inbox_analyzing", "[]") != "[]"
         ):
             try:
                 await self.on_unassigned(unassigned, **({"manual": True} if manual else {}))
@@ -873,11 +884,24 @@ class ForgeSensor:
                     except Exception as exc:
                         logger.warning("Forge presence: %s", safe_text(str(exc))[:140])
             seen = await asyncio.to_thread(self.store.woke_intents, target)
-            message = format_leader_batch(target, batch, peer_notes, seen)
             if await asyncio.to_thread(self.store.has_meta, f"archived:{owner}"):
                 continue
-            if await self.on_batch(target, batch, message):
-                # A missing-project receipt can arrive before this write.
-                await asyncio.to_thread(self.store.mark_delivered, [e["event_key"] for e in batch], target_id=target)
-                delivered.append(target)
+            while batch:
+                message = format_leader_batch(target, batch, peer_notes, seen)
+                keys = [e["event_key"] for e in batch]
+                try:
+                    result = await self.on_batch(target, batch, message)
+                except BatchTooLarge:
+                    if len(batch) == 1:
+                        # An unrepresentable key cannot be truncated. Bound retries like other failures.
+                        await asyncio.to_thread(self.store.mark_delivered, keys, target_id=target)
+                        await asyncio.to_thread(self.store.mark_retryable, keys)
+                        break
+                    batch = batch[:len(batch)//2]
+                    continue
+                if result:
+                    if result is True:  # Domain events already reserved their attempt before publishing.
+                        await asyncio.to_thread(self.store.mark_delivered, keys, target_id=target)
+                    delivered.append(target)
+                break
         return delivered

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import sys
 from uuid import uuid4
 
@@ -23,7 +24,8 @@ from neko_plugin_sdk import RunnerResult
 
 
 @pytest.mark.anyio
-async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch):
+@pytest.mark.parametrize("installation", ["local", "registry"])
+async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch, installation):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
     host = await new_host(root)
     received = asyncio.Queue()
@@ -39,8 +41,8 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch):
 
     host.runtime_executor = agent
     try:
-        dev = await enable(host, DEV_PROJECTS)
-        git = await enable(host, FORGE)
+        dev = await enable(host, DEV_PROJECTS, installation)
+        git = await enable(host, FORGE, installation)
         project = sys.modules[dev.__class__.__module__]
         pid = project.store.create(project.models.Create(goal="核查"), "user")["id"]
         _, initial, _ = project.store.claim(pid)
@@ -59,8 +61,8 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch):
         claimed = session_input.claim(owner, request, instruction)
         turn.instruction = getattr(claimed, "instruction", claimed)
         add = {"action": "add", "urls": [ref.web_url], "continue_work": True}
-        result = await approve_project_tool(turn, "follow_git", add, "add")
-        if not getattr(dev.ctx.runtime, "supports_session_followup", False):
+        result = await approve_project_tool(turn, "follow_git", dict(add), "add")
+        if not getattr(dev.ctx.runtime, "supports_followup_confirmation", False):
             assert not result["ok"] and not git.store.find_watch(ref.key)
             assert (await approve_project_tool(turn, "follow_git", {
                 "action": "add", "urls": [ref.web_url],
@@ -68,6 +70,8 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch):
             assert not git.store.find_watch(ref.key)["followup_id"]
             return
         assert result["ok"] and result["data"]["continuing"], result
+        assert not git.store.find_watch(ref.key)["followup_id"]
+        await git.sensor.poll_once()
         key = git.store.find_watch(ref.key)["followup_id"]
         assert key and key not in str(result)
         assert not session_input.claim_followup(owner + "x", str(uuid4()), key)
@@ -91,7 +95,39 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch):
         rid = str(uuid4())
         assert session_input.claim_followup(owner, rid, key).instruction == instruction
         assert not session_input.claim_followup(owner, rid, key)
+        # No host write, no switch. Replaying the same approved call reuses the proposal.
+        def unavailable(*args):
+            raise sqlite3.OperationalError("database is locked")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session_input, "remember_followup", unavailable)
+            result = await approve_project_tool(turn, "follow_git", dict(add), "replace")
+            assert not result["data"]["continuing"]
+        await git.sensor.poll_once()
+        watch = git.store.find_watch(ref.key)
+        assert watch["followup_id"] == key
+        proposal = watch["pending_followup"]
+        assert proposal and proposal != key
+        result = await approve_project_tool(turn, "follow_git", dict(add), "replace")
+        assert result["data"]["continuing"]
+        assert git.store.find_watch(ref.key)["pending_followup"] == proposal
+        with monkeypatch.context() as patch:
+            async def lost(*args, **kwargs):
+                return {}
+
+            patch.setattr(git, "_request", lost)
+            await git.sensor.poll_once()
+            assert git.store.find_watch(ref.key)["followup_id"] == key
+        await git.on_load()
+        git.sensor.source = source
+        git.sensor.min_wakeup_interval_sec = 0
+        await git.sensor.poll_once()
+        assert git.store.find_watch(ref.key)["followup_id"] == proposal
+        assert not session_input.claim_followup(owner, str(uuid4()), key)
         assert (await approve_project_tool(turn, "follow_git", {"action": "remove", "urls": [ref.web_url]}, "rm"))["ok"]
+        assert not session_input.claim_followup(owner, str(uuid4()), proposal)
+        assert not (await approve_project_tool(turn, "follow_git", dict(add), "replace"))["ok"]
+        assert not git.store.find_watch(ref.key)
         assert (await approve_project_tool(turn, "follow_git", {"action": "add", "urls": [ref.web_url]}, "plain"))["ok"]
         assert not git.store.find_watch(ref.key)["followup_id"]
         source.notes[ref.key] = [NoteItem(4, "reviewer", "重新发布", "4")]
@@ -114,10 +150,10 @@ async def test_mixed_events_are_split_and_cannot_supply_their_own_instruction(ro
         target = "project:" + str(uuid4())
         ref = WorkRef("gitlab", "gitlab.example", "example/app", "mr", 42)
         other = WorkRef("gitlab", "gitlab.example", "example/app", "mr", 43)
-        key = uuid4().hex
         for item in (ref, other):
             git.store.upsert_watch(item, target)
-        git.store.link_followup(target, [ref.key], key)
+        key = git.store.prepare_followup(target, [ref.key], request := uuid4().hex)
+        assert git.store.confirm_followup(target, request, key)
         git.store.enqueue_events([
             ForgeEvent("ev:bound", target, ref, "comment_added", "A", {}),
             ForgeEvent("ev:plain", target, other, "comment_added", "B", {"followup_id": key}),
@@ -223,3 +259,33 @@ async def test_main_continuous_analysis_uses_facts_and_preserves_explicit_remind
         assert json.loads(rows[0][1])["facts"]["url"] == ref.web_url
     finally:
         await host.close()
+
+
+def test_pending_followup_survives_restart_but_not_cancellation(tmp_path):
+    from forge.store import ForgeStore
+
+    path = tmp_path / "forge.sqlite"
+    store = ForgeStore(path)
+    ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 11)
+    target = "project:p"
+    store.upsert_watch(ref, target)
+    first, second, third = [uuid4().hex for _ in range(3)]
+    old = store.prepare_followup(target, [ref.key], first)
+    assert not store.find_watch(ref.key)["followup_id"]
+    assert store.confirm_followup(target, first, old)
+    new = store.prepare_followup(target, [ref.key], second)
+    assert new != old
+    store = ForgeStore(path)
+    assert store.prepare_followup(target, [ref.key], second) == new
+    assert not store.confirm_followup("project:q", second, new)
+    assert not store.confirm_followup(target, first, new)
+    assert store.find_watch(ref.key)["followup_id"] == old
+    assert store.confirm_followup(target, second, new)
+    assert store.confirm_followup(target, second, new)
+    assert not store.confirm_followup(target, first, old)
+    assert store.find_watch(ref.key)["followup_id"] == new
+    candidate = store.prepare_followup(target, [ref.key], third)
+    store.remove_watch(ref.key)
+    store.upsert_watch(ref, target)
+    assert not store.confirm_followup(target, third, candidate)
+    assert not store.find_watch(ref.key)["followup_id"]

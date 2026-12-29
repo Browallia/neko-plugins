@@ -271,23 +271,9 @@ def decision(key, rows, match, *, can_review):
     question = headline(payload, tag, who) + "，要怎么处理？"
     options, targets = [], {}
     deep_link = ""
-    thread = match and match.get("thread")
     if match is not None:
-        if thread:
-            question = f"找到与 {tag} 相关的本机 Codex 会话，要怎么处理？"
-            targets["bind_thread"] = dict(action="wake_codex_thread", thread_id=thread["id"])
-            hint = plain(thread["title"], 48) or "本机会话"
-            options.append(
-                dict(
-                    id="bind_thread",
-                    label="关联本机 Codex 会话并导入通知",
-                    recommended=True,
-                    description=f"将 {count} 条通知导入「{hint}」（{thread['id'][:8]}），只读核查并持续跟进。",
-                )
-            )
-        # The host keeps only six options, including dismiss and later.
-        project_limit = 1 if thread else 2
-        for i, project in enumerate(match.get("projects", [])[:project_limit]):
+        # Reserve four options for review, creation, dismissal and postponement.
+        for i, project in enumerate(match.get("projects", [])[:2]):
             pid = project["id"]
             deep_link = deep_link or "#projects/" + pid
             name = plain(project["title"], 42) or pid[-8:]
@@ -302,7 +288,7 @@ def decision(key, rows, match, *, can_review):
             )
         targets["create_project"] = dict(action="create_project")
         options.insert(
-            1 if thread else 0,
+            0,
             dict(
                 id="create_project",
                 recommended=False,
@@ -312,10 +298,10 @@ def decision(key, rows, match, *, can_review):
         )
     if can_review:
         options.insert(
-            1 if thread else 0,
+            0,
             dict(
                 id="review_in_chat",
-                recommended=not thread,
+                recommended=True,
                 label="在当前对话先做只读评审",
                 description="由主助手根据通知内容做只读分析并给出处理建议，不建新项目、不对外回复。",
             ),

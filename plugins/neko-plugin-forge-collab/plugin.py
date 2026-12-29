@@ -24,7 +24,13 @@ from neko_plugin_sdk import (
 )
 
 from .forge import inbox
-from .forge.sensor import DEFAULT_BOTS, ForgeSensor, _tag
+from .forge.sensor import (
+    DEFAULT_BOTS,
+    BatchTooLarge,
+    ForgeSensor,
+    _tag,
+    format_leader_batch,
+)
 from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _clean_host
 from .forge.store import ForgeStore
 from .forge.types import (
@@ -221,6 +227,7 @@ class ForgeCollabPlugin(PluginBase):
             max_delivery_attempts=int(cfg.get("max_delivery_attempts") or 2),
             min_wakeup_interval_sec=int(cfg.get("min_wakeup_interval_sec", 300)),
             on_batch=self._deliver_batch,
+            before_poll=self._sync_followups,
             on_unassigned=self._publish_unassigned,
             on_exhausted=self._publish_exhausted,
         )
@@ -262,7 +269,7 @@ class ForgeCollabPlugin(PluginBase):
         if shown is not False:
             return rev
 
-    async def _deliver_batch(self, target_id: str, events: list[dict[str, Any]], message: str) -> bool:
+    async def _deliver_batch(self, target_id: str, events: list[dict[str, Any]], message: str) -> bool | str:
         """Notify directly or hand a batch to its owner for acknowledgement."""
         event_keys = [e["event_key"] for e in events]
         if target_id.startswith(("personal:", "notify:")):
@@ -318,9 +325,34 @@ class ForgeCollabPlugin(PluginBase):
                  **({"followup_id": e["payload"]["followup_id"]} if e["payload"].get("followup_id") else {})}
                 for e in events
             ]
-        # Unavailable recipients use the same bounded redelivery and failure inbox.
-        self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
-        return True
+        delivery_id = uuid4().hex
+        payload["delivery_id"] = delivery_id
+
+        def fits():
+            return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
+
+        if not fits():
+            if len(events) > 1:
+                raise BatchTooLarge
+            # Preserve identity and the aligned change. Oversized links must not consume the budget.
+            payload["message"] = format_leader_batch(target_id, [
+                dict(events[0], payload=dict(events[0]["payload"], url=""))
+            ])[:8000] + "（内容已截短）"
+            if not fits():
+                raise BatchTooLarge
+        if not await asyncio.to_thread(
+            self.store.mark_delivered, event_keys, target_id=target_id, delivery_id=delivery_id
+        ):
+            return False
+        try:
+            self.ctx.emit_domain_event("forge_collab.batch_ready", payload)
+        except ValueError as exc:
+            if len(events) > 1:
+                await asyncio.to_thread(self.store.settle_delivery, target_id, event_keys, delivery_id, "split")
+                raise BatchTooLarge from exc
+            await asyncio.to_thread(self.store.settle_delivery, target_id, event_keys, delivery_id, "failed")
+            return False
+        return "published"
 
     async def on_delivery_settled(self, event: str, data: dict[str, Any]) -> None:
         """Project storage acknowledges receipt. Desktop threads acknowledge completion."""
@@ -331,18 +363,14 @@ class ForgeCollabPlugin(PluginBase):
         target_id = str(data.get("target_id") or "").strip()
         if not target_id:
             return
-        if status == "archived":
+        if status == "archived" and data.get("event_keys") == [] and not data.get("delivery_id"):
+            # Explicit project lifecycle broadcast, independent of any batch.
             await asyncio.to_thread(self.store.archive_target, target_id)
             self._invalidate_digest()
-        elif status in ("missing", "unavailable") and keys:
-            # Terminal receipt: the next poll owns candidate lookup and card publication.
-            if await asyncio.to_thread(self.store.return_to_inbox, keys, target_id):
-                self._invalidate_digest()
-        elif status in ("accepted", "done") and keys:
-            if await asyncio.to_thread(self.store.mark_done, keys, target_id=target_id, accepted=True):
-                self._invalidate_digest()
-        elif status == "failed" and keys:
-            await asyncio.to_thread(self.store.mark_retryable, keys)
+        elif status in {"missing", "accepted", "done", "failed", "unavailable", "archived"} and await asyncio.to_thread(
+            self.store.settle_delivery, target_id, keys, data.get("delivery_id"), status
+        ):
+            self._invalidate_digest()
 
     async def on_branch_watch_requested(self, event: str, data: dict[str, Any]) -> None:
         if not self.store:
@@ -483,8 +511,11 @@ class ForgeCollabPlugin(PluginBase):
 
     async def _prepare_analysis(self, fresh):
         # Match using local project goals, never a target suggested by the notification.
-        refs = {e["ref_key"]: inbox.describe(e) for e in fresh}
-        selected = list(refs.values())[:inbox.ANALYSIS_BATCH_SIZE]
+        # Keep one match request and at most twelve status lookups per poll.
+        # Later objects stay unseen until a subsequent poll can match them.
+        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
+        fresh = [e for e in fresh if e["ref_key"] in keys]
+        selected = list({e["ref_key"]: inbox.describe(e) for e in fresh}.values())
         response = await self._request("match", refs=selected, projects_only=True)
         matches = response.get("matches", {})
         for ref in selected:
@@ -510,35 +541,33 @@ class ForgeCollabPlugin(PluginBase):
             except Exception:
                 return {"state": "unknown"}
 
-        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
+        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))
         snapshots = dict(zip(keys, await asyncio.gather(*(current(k) for k in keys)), strict=True))
         for event in fresh:
-            event["current"] = snapshots.get(event["ref_key"], {"state": "unknown"})
+            event["current"] = snapshots[event["ref_key"]]
         return fresh
 
-    def _analyze_unassigned(self, analyze, fresh, keys):
-        # A host may accept a batch before we lose its reply. Retry that exact
-        # batch first, even if more notifications arrived during the outage.
-        pending = json.loads(self.store.get_meta("inbox_analyzing", "[]"))
-        remaining = {e["event_key"]: e for e in fresh}
-        while remaining:
-            batch = [k for k in pending if k in remaining] or list(remaining)[:inbox.ANALYSIS_BATCH_SIZE]
-            pending = []
-            data = inbox.analysis(remaining[k] for k in batch)
-            batch = batch[:data["facts"]["count"]]
-            self.store.set_meta("inbox_analyzing", json.dumps(batch))
+    def _submit_analysis(self, analyze, pending, seen):
+        try:
+            if not analyze(pending["key"], revision=1, **pending["data"]):
+                return False
+        except Exception as exc:
+            logger.warning("Git 通知分析暂未确认，稍后重试（%s）", type(exc).__name__)
+            return False
+        seen.update(pending["members"])
+        self.store.finish_analysis(seen)
+        return True
+
+    def _analyze_unassigned(self, analyze, fresh, seen):
+        while fresh:
+            data = inbox.analysis(fresh[:inbox.ANALYSIS_BATCH_SIZE])
+            batch = [e["event_key"] for e in fresh[:data["facts"]["count"]]]
             identity = hashlib.sha256(json.dumps(sorted(batch)).encode()).hexdigest()
-            try:
-                if not analyze(f"inbox:{identity}", revision=1, **data):
-                    return
-            except Exception as exc:
-                # Keep unrelated watch deliveries running. Never downgrade a failed analysis to a digest.
-                logger.warning("Git 通知分析暂未确认，稍后重试（%s）", type(exc).__name__)
+            pending = dict(key=f"inbox:{identity}", members=batch, data=data)
+            self.store.set_meta("inbox_analyzing", json.dumps(pending))
+            if not self._submit_analysis(analyze, pending, seen):
                 return
-            for key in batch:
-                del remaining[key]
-            self.store.set_meta("inbox_seen", json.dumps([k for k in keys if k not in remaining]))
-        self.store.set_meta("inbox_analyzing", "[]")
+            fresh = fresh[len(batch):]
 
     async def _publish_unassigned(self, events, *, manual=False):
         """Analyze new direct notifications without consuming the manual inbox."""
@@ -551,17 +580,23 @@ class ForgeCollabPlugin(PluginBase):
             if card.get("keys") and not card["target"] and not set(card["keys"]).issubset(keys):
                 await asyncio.to_thread(self._retire_cards, cards)
                 break
+        analyze = getattr(self.ctx.attention, "analyze", None)
+        pending = json.loads(await asyncio.to_thread(self.store.get_meta, "inbox_analyzing", "[]"))
+        if pending and isinstance(pending, dict):
+            # Recover before matching new arrivals, even if every member has been dismissed.
+            if not callable(analyze) or not await asyncio.to_thread(self._submit_analysis, analyze, pending, seen):
+                return
         if seen == set(keys):
             return
         fresh = [e for e in events if e["event_key"] not in seen and inbox.priority(e)]
         if fresh:
-            analyze = getattr(self.ctx.attention, "analyze", None)
             if callable(analyze):
-                fresh = await self._prepare_analysis(fresh)
-                if not fresh:
-                    await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(keys))
-                    return
-                await asyncio.to_thread(self._analyze_unassigned, analyze, fresh, keys)
+                ready = await self._prepare_analysis(fresh)
+                seen.intersection_update(keys)
+                if ready:
+                    await asyncio.to_thread(self._analyze_unassigned, analyze, ready, seen)
+                else:
+                    await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(sorted(seen)))
                 return
             title, summary = inbox.digest(fresh)
             if not await asyncio.to_thread(
@@ -685,7 +720,7 @@ class ForgeCollabPlugin(PluginBase):
                     if e["event_key"] in keys and e["target_id"] == card["target"]]
             if not rows or len(rows) != len(keys):
                 return {"ok": False}, None
-            action = card["targets"].get(option)
+            action = None if option == "bind_thread" else card["targets"].get(option)
             if mode == "custom":
                 sid = re.fullmatch(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text.strip())
                 if inbox.clear_requested(text, rows[-1]):
@@ -854,6 +889,7 @@ class ForgeCollabPlugin(PluginBase):
             assert self.store is not None
             items = await asyncio.to_thread(self.store.list_watches, target_id=target_id)
             for row in items:
+                row.pop("pending_followup", None)
                 row.pop("followup_id", None)
             return {"ok": True, "watches": items}
 
@@ -902,6 +938,7 @@ class ForgeCollabPlugin(PluginBase):
                 target_id, ref, establish_baseline=establish_baseline, intent=intent
             )
             row.pop("followup_id", None)
+            row.pop("pending_followup", None)
             bound.append(row)
         if bound:
             self._invalidate_digest()
@@ -978,24 +1015,61 @@ class ForgeCollabPlugin(PluginBase):
         return {"status": "active", "when": when, "mode": mode, "waiting": target.startswith("personal:"),
                 **({"ref_key": ref.key} if project else {})}
 
+    async def _sync_followups(self, *, revocations_only=False):
+        # Poll before taking event snapshots. A lost confirmation or revocation
+        # acknowledgement leaves the same request available on the next poll.
+        changes = await asyncio.to_thread(self.store.followup_changes)
+        if revocations_only:
+            changes = [item for item in changes if item["revoke"]]
+        switched = set()
+        for start in range(0, len(changes), 32):
+            items = changes[start:start+32]
+            reply = await self._request("intake", action="sync_followups", items=items)
+            if "completed" not in reply:
+                return
+            for item in items:
+                candidate = item["followup_id"]
+                if candidate not in reply["completed"]:
+                    continue
+                if item["revoke"]:
+                    await asyncio.to_thread(self.store.retire_followup, candidate)
+                elif await asyncio.to_thread(self.store.confirm_followup, item["target_id"],
+                                             item["request_id"], candidate):
+                    switched.add(item["target_id"])
+        if switched:
+            await self._sync_followups(revocations_only=True)
+            await self._publish_watch_summaries(switched)
+
     async def _project_follow(self, data, action):
         pid = data["target_id"].removeprefix("project:")
+        staging = action == "add" and data.get("stage_followup") is True
         try:
+            if staging:
+                # Reject a cancelled or changed replay before _follow can recreate a watch.
+                refs = [self._parse_ref(url).key for url in data.get("urls", [])]
+                await asyncio.to_thread(self.store.prepare_followup, data["target_id"], refs,
+                                        data["request_id"], replay_only=True)
             result = await self._follow(action, data.get("urls"), when=data.get("when"),
                                         mode=data.get("follow_mode"), project=pid)
         except ValueError as exc:
             result = {"ok": False, "error": safe_text(str(exc))[:180], "items": []}
-        if action == "add" and result["ok"] and data.get("continue_work") is True:
+        if staging and result["ok"]:
             refs = [i["ref_key"] for i in result["items"]]
-            ref = uuid4().hex
             try:
-                await asyncio.to_thread(self.store.link_followup, data["target_id"], refs, ref)
-                result["_followup_id"] = ref
+                result["_followup_id"] = await asyncio.to_thread(
+                    self.store.prepare_followup, data["target_id"], refs, data["request_id"])
+                result["_followup_request_id"] = data["request_id"]
             except ValueError as exc:
                 result.update(ok=False, error=str(exc))
         removed = [i["ref_key"] for i in result["items"] if i["status"] == "removed"]
-        await self._publish_watch_summaries({"project:" + pid}, removed=removed,
-                                            receipt={"request_id": data["request_id"], "result": result})
+        receipt = {"request_id": data["request_id"], "result": result}
+        if removed:
+            # Terminal receipts cannot emit another domain request. The project
+            # revokes immediately, and the next poll retries any lost acknowledgement.
+            changes = await asyncio.to_thread(self.store.followup_changes)
+            receipt["revocations"] = [item["followup_id"] for item in changes
+                                      if item["revoke"] and item["target_id"] == data["target_id"]][:40]
+        await self._publish_watch_summaries({"project:" + pid}, removed=removed, receipt=receipt)
 
     async def invoke_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         assert self.store is not None and self.sensor is not None

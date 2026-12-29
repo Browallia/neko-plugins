@@ -200,20 +200,27 @@ async def watch(pid, body, remove=False, *, continue_work=False):
     project = await asyncio.to_thread(store.read, pid)
     if project["status"] == "archived":
         raise HTTPException(409, "项目已归档")
-    request_id = uuid4().hex
+    request_id = host.ctx.runtime.followup_request_id() if continue_work else uuid4().hex
+    if not request_id:
+        raise HTTPException(403, "请在确认关注时指定后续工作。")
     data = dict(target_id="project:" + pid, urls=body.urls, request_id=request_id)
     if not remove:
         data.update(mode="explicit", follow_mode=body.mode, when=body.when)
         if continue_work:
-            data["continue_work"] = True
+            data["stage_followup"] = True
     event = "dev_projects.unwatch_requested" if remove else "dev_projects.watch_requested"
     key = (pid, request_id)
+    if key in _watch_receipts:
+        return {"ok": False, "status": "pending", "error": "正在确认这次关注，请稍后查看。"}
     waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
     try:
         if not host.ctx.emit_domain_event(event, data):
             raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
         try:
-            return await asyncio.wait_for(waiter, timeout=20)
+            result = await asyncio.wait_for(waiter, timeout=20)
+            if continue_work and result.get("ok") and result.get("_followup_request_id") != request_id:
+                return {"ok": False, "error": "未确认后续工作，请检查 Git 协作插件版本。"}
+            return result
         except TimeoutError:
             return {"ok": False, "skipped": "pending", "status": "pending", "error": "已提交，尚未确认。可在项目中查看结果。"}
     finally:
@@ -278,7 +285,7 @@ async def command(name, args):
         if action not in {"add", "remove"}:
             raise ValueError
         resume = args.pop("continue_work", False)
-        if resume and not getattr(host.ctx.runtime, "supports_session_followup", False):
+        if resume and not getattr(host.ctx.runtime, "supports_followup_confirmation", False):
             raise HTTPException(409, "当前版本仅支持关注动态，请更新 Neko 后再安排后续任务。")
         if resume and (action != "add" or not host.ctx.runtime.caller_has_input()):
             raise HTTPException(403, "请在交办工作时明确后续动作。")

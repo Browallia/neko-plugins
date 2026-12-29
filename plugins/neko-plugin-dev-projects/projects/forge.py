@@ -132,13 +132,13 @@ def thread_batch(thread, batch_id, receipt, message):
                     )
                 except Exception:
                     status = "failed"
-                del pending[key]
+                ack, _, context = pending.pop(key)
                 context.run(settle, ack, status)
         finally:
             _threads.pop(thread, None)
 
     if thread in _threads:
-        _threads[thread][1].setdefault(batch_id, (receipt, message, contextvars.copy_context()))
+        _threads[thread][1][batch_id] = (receipt, message, contextvars.copy_context())
     else:
         pending = {batch_id: (receipt, message, contextvars.copy_context())}
         _threads[thread] = (
@@ -165,7 +165,7 @@ async def batch(data, send):
     seed = f"forge:{target}:" + ",".join(sorted(keys))
     batch_id = str(uuid5(NAMESPACE_URL, seed))
     rid = str(uuid5(NAMESPACE_URL, seed + suffix))
-    receipt = dict(request_id=rid, target_id=target, event_keys=keys)
+    receipt = dict(request_id=rid, target_id=target, event_keys=keys, delivery_id=data.get("delivery_id", ""))
     if target.startswith("thread:"):
         thread_batch(target.removeprefix("thread:"), batch_id, receipt, text)
         return
@@ -195,12 +195,28 @@ async def batch(data, send):
     settle(receipt, status)
 
 
+def sync_followups(items):
+    port = host.ctx.runtime
+    completed = []
+    if getattr(port, "supports_followup_confirmation", False):
+        for item in items:
+            pid = item["target_id"].removeprefix("project:")
+            ref = item["followup_id"]
+            if item.get("revoke"):
+                ok = port.revoke_followup(pid, ref)
+            else:
+                ok = port.followup_confirmed(pid, item["request_id"], ref)
+            if ok:
+                completed.append(ref)
+    return completed
+
+
 def intake(data):
     """Prepare an idempotent destination. Only batch_ready queues a review turn."""
     action = data["action"]
     if action == "wake_codex_thread":
         sid = codex_history.identifier(data["thread_id"])
-        if codex_match.threads(sid) and desktop_bridge.native_thread_cwd(sid):
+        if codex_match.eligible_thread(sid) and desktop_bridge.native_thread_cwd(sid):
             return "thread:" + sid
     elif action == "assign_project":
         pid = data["project_id"]
@@ -210,7 +226,7 @@ def intake(data):
     elif action == "create_project":
         ref = data["ref"]
         rid = str(uuid5(NAMESPACE_URL, "forge-intake:" + data["intake_id"]))
-        # A lost receipt may be retried after the title or local directories changed.
+        # A lost receipt may be retried after the title changed.
         with host.database() as db:
             prior = db.execute("SELECT id,status FROM projects WHERE create_id=?", (rid,)).fetchone()
             if prior:
@@ -221,7 +237,7 @@ def intake(data):
         goal = f"只读核查 {ref['web_url']} 的变更和讨论，汇报结论和建议。未经确认不修改代码、不对外回复。"
         if note := data.get("custom_note"):
             goal += " 核查重点：" + redact_secrets(note)[:500]
-        body = models.Create(request_id=rid, title=title, goal=goal, workdirs=codex_match.workdirs(ref))
+        body = models.Create(request_id=rid, title=title, goal=goal)
         project, _ = store.create_once(body, "forge")
         if project["status"] != "archived":
             return "project:" + project["id"]

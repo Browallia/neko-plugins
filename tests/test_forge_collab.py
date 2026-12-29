@@ -906,14 +906,15 @@ async def test_branch_hook_promotes_once_and_archive_stops_target(root, forge):
         await plugin.on_branch_watch_requested(hook, {**payload, "branch": "feature/other"})
         await plugin.on_branch_watch_requested(hook, {**payload, "target_id": "thread:another"})
         keys = [e["event_key"] for e in store.pending_events()]
-        store.mark_delivered(keys)
-        settled = {"target_id": "thread:slot", "request_id": "turn", "event_keys": keys}
+        store.mark_delivered(keys, delivery_id="one")
+        settled = {"delivery_id": "one", "target_id": "thread:slot", "request_id": "turn", "event_keys": keys}
         await plugin.on_delivery_settled(
             "dev_projects.delivery_settled", {**settled, "status": "failed"}
         )
         assert store.pending_events()[0]["status"] == "pending"
+        store.mark_delivered(keys, delivery_id="two")
         await plugin.on_delivery_settled(
-            "dev_projects.delivery_settled", {**settled, "status": "archived"}
+            "dev_projects.delivery_settled", {**settled, "delivery_id": "two", "status": "archived"}
         )
         await plugin.on_branch_watch_requested(hook, {**payload, "branch": "after/archive"})
         assert not store.list_watches() and not store.pending_events()
@@ -1015,7 +1016,7 @@ async def test_explicit_watch_hook_delivery_payload_and_ignored_bot(root):
         assert (await plugin.sensor.poll_once())["delivered_targets"] == ["thread:test"]
         event, data = published[0]
         assert event == "forge_collab.batch_ready"
-        assert set(data) == {"target_id", "event_keys", "attempt", "count", "message"}
+        assert set(data) == {"target_id", "event_keys", "attempt", "count", "message", "delivery_id"}
         assert data["attempt"] == 1
         assert data["count"] == 1 and data["event_keys"] == [f"note:{ref.key}:2"]
         assert "[own_pr]" in data["message"] and "fix it" in data["message"]
@@ -1108,7 +1109,8 @@ async def test_digest_cache_invalidated_on_watch_poll_and_ack(root):
         src.notes[ref.key] = [NoteItem(5, "bob", "reply", "2")]
         await plugin.sync_now()
         assert len(calls) == 2
-        await plugin.on_delivery_settled("", {"target_id": "project:p1", "event_keys": [f"note:{ref.key}:5"], "status": "accepted"})
+        attempt, = plugin.store.pending_events(redeliver_after_sec=0)
+        await plugin.on_delivery_settled("", {"delivery_id": attempt["delivery_id"], "target_id": "project:p1", "event_keys": [f"note:{ref.key}:5"], "status": "accepted"})
         assert len(calls) == 3
         await plugin._follow("remove", [ref.web_url], project="p1")
         assert len(calls) == 4
@@ -1217,10 +1219,12 @@ async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root
         )
         # Mark first attempt delivered, then simulate retry attempt=2 over real EventBus.
         forge_plugin.store.mark_delivered(["ev:chain:1"])
+        forge_plugin.store.mark_delivered(["ev:chain:1"], delivery_id="retry")
         assert forge_plugin.ctx.emit_domain_event(
             "forge_collab.batch_ready",
             {
                 "target_id": f"project:{pid}",
+                "delivery_id": "retry",
                 "event_keys": ["ev:chain:1"],
                 "attempt": 2,
                 "count": 1,
@@ -1531,10 +1535,16 @@ async def test_project_once_needs_matching_receipt_and_does_not_cancel_neighbors
         git.sensor.on_batch = None
         assert (await git.sensor.poll_once())["new_events"] == 1
         key = git.store.pending_events()[0]["event_key"]
-        data = {"target_id": "project:p", "event_keys": [key], "status": "accepted"}
+        git.store.mark_delivered([key], delivery_id="old")
+        data = {"target_id": "project:p", "event_keys": [key], "status": "accepted", "delivery_id": "old"}
         await git.on_delivery_settled("", {**data, "target_id": "project:q"})
         await git.on_delivery_settled("", {**data, "status": "failed"})
+        git.store.mark_delivered([key], delivery_id="new")
+        for status in ("archived", "missing", "failed", "unavailable", "done", "accepted"):
+            await git.on_delivery_settled("", {**data, "status": status})
         assert git.store.find_watch(ref.key)
+        assert git.store.has_active_delivery("project:p", cooldown_sec=60)
+        data["delivery_id"] = "new"
         await git.on_delivery_settled("", data)
         assert not git.store.find_watch(ref.key)
         assert git.store.find_watch(refs[1].key)
@@ -2137,9 +2147,11 @@ async def test_inbox_real_bus_read_only_and_dedup(root, monkeypatch, option):
         await git.open_inbox()
         key = item_key(ref.key)
         card = git._inbox_cards()[key]
-        assert ("bind_thread" in card["targets"]) == (option == "bind_thread")
+        assert "bind_thread" not in card["targets"]
         assert "create_project" in card["targets"]
-        if option == "custom":
+        if option == "bind_thread":
+            assert await choose(git, key, None, mode="custom", text=sid)
+        elif option == "custom":
             assert not await choose(git, key, None, mode="custom", text=str(uuid4()))
             assert not git.store.find_watch(ref.key)
             assert not await choose(git, key, None, mode="custom", text="重点核对数据库")
@@ -2232,18 +2244,11 @@ async def test_inbox_candidate_precision_and_idempotent_intake(root, monkeypatch
         match = projects.codex_match
         event = notice(WorkRef("gitlab", FakeSource.host, "team/app", "mr", 7))
         ref = describe(dict(ref_key=event.ref.key, payload=event.payload))
-        ref["branch"] = "fix/locks"
-        assert match.matches(dict(title="核查 team/app!7"), ref)
-        assert not match.matches(dict(title="other/app!7"), ref)
-        assert not match.matches(dict(title="核查 app!70"), ref)
-        assert not match.matches(dict(preview=ref["web_url"] + "8"), ref)
-        origin = f"git@{ref['host']}:team/app.git"
-        assert match.matches(dict(git_origin_url=origin, git_branch="fix/locks"), ref)
-        assert not match.matches(dict(git_origin_url=origin, git_branch="fix/lock"), ref)
-        assert not match.matches(dict(cwd="/workspace/app"), ref)
-        assert not match.threads()
-        (root / "state_5.sqlite").write_bytes(b"invalid sqlite")
-        assert not match.threads()
+        def forbidden(*args):
+            pytest.fail("未指定会话时访问了 Codex 历史")
+
+        monkeypatch.setattr(projects.forge.codex_history, "_database", forbidden)
+        assert match.suggest([ref]) == {ref["key"]: {"projects": []}}
         data = dict(action="create_project", ref=ref, intake_id=str(uuid4()))
         target = projects.forge.intake(data)
         assert projects.forge.intake(dict(data, ref=dict(ref, title="标题已更新"))) == target
@@ -2275,18 +2280,39 @@ async def test_project_receipt_recovery(root, monkeypatch, reason):
             with projects.host.database(True) as db:
                 db.execute("UPDATE projects SET status='archived' WHERE id=?", (pid,))
         elif reason == "unavailable":
+            pid = projects.store.create(projects.models.Create(goal="稍后恢复"), "forge")["id"]
+            with projects.host.database(True) as db:
+                db.execute("UPDATE projects SET status='paused' WHERE id=?", (pid,))
+            send = projects.runtime.send
+
             async def unavailable(*args, **kwargs):
+                monkeypatch.setattr(projects.runtime, "send", send)
                 raise sqlite3.OperationalError("database is locked")
 
             monkeypatch.setattr(projects.runtime, "send", unavailable)
         target = "project:" + pid
         ref = WorkRef("gitlab", FakeSource.host, "org/app", "issue", 358)
         git.store.upsert_watch(ref, target, intent="delegate")
+        active = git.store.prepare_followup(target, [ref.key], "a"*32)
+        assert git.store.confirm_followup(target, "a"*32, active)
         git.store.enqueue_events([notice(ref)])
         await git.sensor.poll_once()
         async with asyncio.timeout(4):
-            while git.store.find_watch(ref.key):
+            while not statuses or (reason != "unavailable" and git.store.find_watch(ref.key)):
                 await asyncio.sleep(.01)
+        if reason == "unavailable":
+            async with asyncio.timeout(4):
+                while not git.store.pending_events():
+                    await asyncio.sleep(.01)
+            assert git.store.find_watch(ref.key)["followup_id"] == active
+            await git.sensor._dispatch_pending()
+            async with asyncio.timeout(4):
+                while git.store.counts()["pending"]:
+                    await asyncio.sleep(.01)
+            assert statuses == ["unavailable", "accepted"]
+            with projects.host.database() as db:
+                assert db.execute("SELECT count(*) FROM project_messages WHERE source='forge'").fetchone()[0] == 1
+            return
         assert statuses == [reason]
         if reason == "archived":
             assert git.store.has_meta("archived:" + target)
@@ -2355,8 +2381,8 @@ def test_inbox_review_option_order_and_capacity(thread):
     options = params["options"]
     ids = [o["id"] for o in options]
     assert len(ids) == 6 and ids[-2:] == ["dismiss", "later"]
-    assert ids[:2] == (["bind_thread", "review_in_chat"] if thread else ["review_in_chat", "create_project"])
-    assert [o["id"] for o in options if o.get("recommended")] == ["bind_thread" if thread else "review_in_chat"]
+    assert ids[:2] == ["review_in_chat", "create_project"]
+    assert [o["id"] for o in options if o.get("recommended")] == ["review_in_chat"]
 
 
 @pytest.mark.anyio
@@ -2424,5 +2450,104 @@ async def test_inbox_review_only_on_explicit_choice(root, option, mode, monkeypa
             assert len(git.store.unassigned_events()) == 22 and not git._inbox_cards()
         assert await git.resolve_attention_decision(key, **args) == {"ok": False}
         assert not git.store.find_watch(ref.key)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("move", [False, True])
+async def test_analysis_lost_receipt_keeps_snapshot(root, monkeypatch, move):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        receiver = FakeAnalyze(TimeoutError(), True)
+        monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
+        ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 1)
+        git.store.enqueue_events([notice(ref, k) for k in "AB"])
+        await git.sensor._dispatch_pending()
+        if move:
+            git.store.reassign_events(["A"], "project:p")
+        else:
+            git.store.dismiss_unassigned(["A"])
+        await git.on_load()
+        git.store.enqueue_events([notice(ref, "C")])
+        await git.sensor._dispatch_pending()
+        first, retry, new = receiver.calls
+        assert first == retry and new[-1]["count"] == 1
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [13, 25])
+async def test_project_match_all_groups(root, monkeypatch, count):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        receiver = FakeAnalyze()
+        monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
+        refs = [WorkRef("gitlab", FakeSource.host, "org/app", "mr", i+1) for i in range(count)]
+        source = FakeSource()
+        git.sensor.source = source
+        for ref in refs:
+            source.items[ref.key] = ItemSnapshot(ref, "更新", "opened", "1")
+        pid = "proj-" + "a"*32
+        calls = []
+
+        async def match(topic, **data):
+            group = [r["key"] for r in data["refs"]]
+            calls.append(group)
+            return {"matches": {refs[-1].key: {"goal_project": pid}} if refs[-1].key in group else {}}
+
+        monkeypatch.setattr(git, "_request", match)
+        git.store.enqueue_events([notice(ref, str(i)) for i, ref in enumerate(refs)])
+        for _ in range(3):
+            await git.sensor._dispatch_pending()
+        assert [k for group in calls for k in group] == [ref.key for ref in refs]
+        assert max(map(len, calls)) <= 12
+        assert sum(call[-1]["count"] for call in receiver.calls) == count - 1
+        assert all(e["current"]["state"] == "opened" for call in receiver.calls for e in call[-1]["events"])
+        assert len(git.store.unassigned_events()) == count - 1
+        assigned, = git.store.pending_events(target_id="project:" + pid, redeliver_after_sec=0)
+        assert assigned["ref_key"] == refs[-1].key
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["thread:t", "project:p"])
+async def test_delivery_wire_budget(root, monkeypatch, target):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        git.sensor.min_wakeup_interval_sec = 0
+        ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 1)
+        git.store.upsert_watch(ref, target, intent="delegate")
+        events = [notice(ref, str(i)) for i in range(25)]
+        for i, event in enumerate(events):
+            event.payload.update(excerpt='中"\n\\🚀'*240, url=ref.web_url+"x"*(70000 if i == 0 else 2500))
+        git.store.enqueue_events(events)
+        sent, rejected = [], []
+
+        def emit(ctx, topic, data):
+            if topic == "forge_collab.batch_ready":
+                assert len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
+                assert data["count"] == len(data["event_keys"])
+                if not rejected and data["count"] > 1:
+                    rejected.append(data)
+                    raise ValueError("事件数据超过体积上限")
+                if target.startswith("project:"):
+                    assert len(data["changes"]) == data["count"]
+                sent.append(data)
+            return True
+
+        monkeypatch.setattr(type(git.ctx), "emit_domain_event", emit)
+        for _ in events:
+            if not git.store.counts()["pending"]:
+                break
+            await git.sensor._dispatch_pending()
+            await git.on_delivery_settled("", dict(sent[-1], status="accepted"))
+        assert rejected and all(data["attempt"] == 1 for data in sent)
+        assert [k for data in sent for k in data["event_keys"]] == [e.event_key for e in events]
     finally:
         await host.close()

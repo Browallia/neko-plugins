@@ -424,9 +424,9 @@
     "dev_projects.watch_requested": "项目请求关注 Git 动态",
     "forge_collab.watches_updated": "Git 关注状态更新",
     "forge_collab.batch_ready": "Git 协作新动态",
-    "forge_collab.match_requested": "查找相关的本机会话和项目",
-    "dev_projects.match_resolved": "查找相关的本机会话和项目的结果",
-    "forge_collab.intake_requested": "关联会话或新建只读评审项目",
-    "dev_projects.intake_resolved": "关联会话或新建只读评审项目的结果"
+    "forge_collab.match_requested": "查找相关项目",
+    "dev_projects.match_resolved": "查找相关项目的结果",
+    "forge_collab.intake_requested": "关联指定会话、管理后续工作或新建只读评审项目",
+    "dev_projects.intake_resolved": "关联指定会话、管理后续工作或新建只读评审项目的结果"
   }
 }
