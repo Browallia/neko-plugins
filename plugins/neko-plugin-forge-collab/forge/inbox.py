@@ -190,7 +190,10 @@ def preview(rows):
 
 
 def snapshot_facts(snap):
-    return dict(**({"head_sha": snap.head_sha, "head_repo": snap.head_repo} if snap.head_repo else {}),
+    head = {"head_sha": plain(snap.head_sha, 64), "head_repo": plain(snap.head_repo, 200)} if snap.head_repo else {}
+    if snap.ref.forge == "github" and re.fullmatch(r"[0-9a-fA-F]{40}", snap.head_sha):
+        head["head_sha"] = snap.head_sha.lower()
+    return dict(**head,
                 state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
                 checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft, head=safe_text(snap.head_sha)[:12],
                 author=plain(snap.author, 100),
@@ -228,7 +231,7 @@ def analysis(events):
     context = {}
     if objects == 1 and context_refs:
         current = facts[0]["current"]
-        if current.get("head_sha"):
+        if current.get("head_sha") and current.get("head_repo"):
             context["review_context"] = {"reference": context_refs[0], "head_sha": current["head_sha"],
                                          "head_repo": current["head_repo"], "author": current["author"]}
     return dict(

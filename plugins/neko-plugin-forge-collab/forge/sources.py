@@ -16,6 +16,8 @@ import json
 import logging
 import re
 import time
+from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 
 from neko_plugin_sdk import PluginHttpError, PluginHttpPort, redact
@@ -27,6 +29,7 @@ from .types import (
     PeerState,
     PeerStatus,
     WorkRef,
+    parse_timestamp,
     parse_url,
     safe_text,
     valid_branch,
@@ -111,6 +114,13 @@ def _evidence_text(value, token):
     if token:
         text = redact(text, (token,))
     return safe_text(text).encode("utf-8", "replace").decode()
+
+
+def _github_login(value, token):
+    if (isinstance(value, str) and _evidence_text(value, token) == value
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,100}(?:\[bot\])?", value)):
+        return value
+    return ""
 
 
 def _fit_text(text, limit):
@@ -699,7 +709,7 @@ class GitHubSource:
 
     async def probe_identity(self) -> str:
         data, _ = await self._get("user")
-        return str((data or {}).get("login") or "").strip()
+        return _github_login(data.get("login"), self._token) if isinstance(data, dict) else ""
 
     async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
         if not _SHA.fullmatch(sha):
@@ -755,7 +765,7 @@ class GitHubSource:
         head = data.get("head") or {}
         mergeable_state = str(data.get("mergeable_state") or "")
         unmergeable = data.get("mergeable") is False or mergeable_state == "dirty"
-        sha = str(head.get("sha") or "")
+        sha = _evidence_text(head.get("sha") or "", self._token)
         pipeline_status = pipeline_id = ""
         if checks and ref.kind == "mr" and state == "opened" and sha:
             try:
@@ -793,6 +803,78 @@ class GitHubSource:
             unmergeable=unmergeable,
             user_notes_count=int(data.get("comments") or 0) + int(data.get("review_comments") or 0),
         )
+
+    async def _activity_tail(self, path, *, reviews=False):
+        # These lists are oldest first. Inspect at most two pages per endpoint;
+        # don't claim coverage if we cannot reach the previous notification.
+        params = {"per_page": 100, "page": 1}
+        rows, headers = await _optional(self, path, params)
+        if not isinstance(rows, list):
+            return None, False
+        last = _last_page(headers)
+        if last > 1:
+            tail, headers = await _optional(self, path, dict(params, page=last))
+            if not isinstance(tail, list) or not tail or _has_next_page(headers):
+                return None, False
+            rows = rows + tail if last == 2 else tail
+        elif _has_next_page(headers):
+            return None, False
+        activity = []
+        for row in rows:
+            if not isinstance(row, dict):
+                return None, False
+            if reviews and row.get("state") == "PENDING":
+                continue
+            at = parse_timestamp(row.get("submitted_at" if reviews else "created_at"))
+            if at is None:
+                return None, False
+            user = row.get("user")
+            login = _github_login(user.get("login"), self._token) if isinstance(user, dict) else ""
+            activity.append((at, login, row))
+        return activity, last <= 2
+
+    async def fetch_pr_activity(
+        self, ref: WorkRef, head_sha: str, me: str, *,
+        since: datetime | None, seen_at_boundary: list[str], notified_at: datetime,
+    ) -> tuple[dict, bool, list[str]]:
+        """Return bounded facts and proof that the notification only reflects own activity."""
+        path = f"repos/{ref.repo}/pulls/{ref.iid}"
+        buckets = await asyncio.gather(
+            self._activity_tail(f"repos/{ref.repo}/issues/{ref.iid}/comments"),
+            self._activity_tail(f"{path}/comments"),
+            self._activity_tail(f"{path}/reviews", reviews=True),
+        )
+        facts = {}
+        reviews, all_reviews = buckets[-1]
+        if me and head_sha and reviews is not None:
+            reviewed = any(login.lower() == me and row.get("commit_id") == head_sha
+                           and row.get("state") != "DISMISSED" for _, login, row in reviews)
+            if reviewed or all_reviews:
+                facts["self_reviewed_head"] = reviewed
+        if any(rows is None or (not complete and not rows) for rows, complete in buckets):
+            return facts, False, []
+        activity = [(at, login, f"{index}:{row['id']}" if type(row.get("id")) is int else "")
+                    for index, (rows, _) in enumerate(buckets) for at, login, row in rows]
+        if not activity:
+            return facts, False, []
+        boundary = sorted({key for at, _, key in activity if at == notified_at and key})[:32]
+        latest = max(at for at, _, _ in activity)
+        authors = {login.lower(): login for at, login, _ in activity if at == latest}
+        if len(authors) == 1 and (login := next(iter(authors.values()))):
+            facts["latest_activity_author"] = login
+            if me:
+                facts["latest_activity_is_self"] = login.lower() == me
+        facts["latest_activity_at"] = latest.astimezone(UTC).isoformat()
+        if since is None or latest != notified_at or not facts.get("latest_activity_is_self"):
+            return facts, False, boundary
+        covered = all(complete or (rows[0][0] < since and all(
+            a[0] <= b[0] for a, b in pairwise(rows)
+        )) for rows, complete in buckets)
+        # Timestamps are only second-resolution. Ignore previously observed IDs
+        # at the boundary, not a different actor's new activity in that second.
+        only_self = all(login.lower() == me or at < since or (at == since and key in seen_at_boundary)
+                        for at, login, key in activity)
+        return facts, covered and only_self, boundary
 
     async def fetch_review_context(self, ref: WorkRef, context=None) -> dict:
         path = f"repos/{ref.repo}/pulls/{ref.iid}"

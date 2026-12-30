@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, get_args
 
 from pydantic import AnyHttpUrl
@@ -43,6 +44,16 @@ def safe_text(text: str) -> str:
         "[已脱敏]", text,
     )
     return redact_secrets(redact(text))
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def parse_url(raw: str) -> tuple[str, str]:

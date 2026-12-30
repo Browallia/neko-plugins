@@ -27,6 +27,7 @@ from .types import (
     SourceKey,
     WorkRef,
     owner_key,
+    parse_timestamp,
     safe_text,
     valid_branch,
 )
@@ -158,15 +159,6 @@ def _mentions_user(body: str, username: str) -> bool:
         username
         and re.search(rf"(?i)(?<![a-z0-9_])@{re.escape(username)}(?![a-z0-9_-]|\.[a-z0-9_])", body)
     )
-
-
-def _parse_iso(value: str) -> datetime | None:
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-    except ValueError:
-        return None
-
 
 def _infer(snap: ItemSnapshot, me: str) -> str:
     if snap.ref.kind == "mr":
@@ -431,14 +423,14 @@ class ForgeSensor:
 
     async def _children(self, source, snap, watch, me) -> list[ItemSnapshot]:
         ref = snap.ref
-        created = _parse_iso(watch["item_created_at"] or snap.created_at)
+        created = parse_timestamp(watch["item_created_at"] or snap.created_at)
         assignees = snap.assignees or json.loads(watch["assignees_json"])
         allowed = {a.lower() for a in assignees} | {me}
         children = []
         for mr in await source.fetch_related_mrs(ref):
             if (mr.ref.forge, mr.ref.host, mr.ref.repo) != (ref.forge, ref.host, ref.repo):
                 continue
-            mr_created = _parse_iso(mr.created_at)
+            mr_created = parse_timestamp(mr.created_at)
             if created and mr_created and mr_created < created:
                 continue
             issues = {int(n) for n in re.findall(r"#(\d+)", mr.title)}
@@ -548,7 +540,7 @@ class ForgeSensor:
                 watch = watches.get(entry.ref.key)
                 if not watch or entry.action not in _DIRECT:
                     continue
-                created, bound = _parse_iso(entry.created_at), _parse_iso(watch["created_at"])
+                created, bound = parse_timestamp(entry.created_at), parse_timestamp(watch["created_at"])
                 if created and bound and created < bound:
                     continue
             fresh.append(entry)

@@ -1776,6 +1776,114 @@ class FakeAnalyze:
         return result
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", [
+    "own_comment", "own_review_restart", "own_inline_configured", "head_changed", "foreign_reply",
+    "mixed_activity", "foreign_at_boundary", "unrelated_update", "partial_activity", "activity_denied",
+])
+async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch, case):
+    ref = WorkRef("github", "github.com", "org/app", "mr", 42)
+    head = "a" * 40
+    previous = "2026-01-01T00:00:01Z"
+    updated = "2026-01-01T00:00:04Z"
+    state = {"notification": "", "head": head}
+
+    def activity(i, user, when, *, review=False, sha=head):
+        row = {"id": i, "user": {"login": user}, "submitted_at" if review else "created_at": when}
+        if review:
+            row.update(commit_id=sha, state="APPROVED")
+        return row
+
+    discussion = [activity(1, "reviewer", previous)]
+    inline = []
+    reviews = []
+
+    def handler(url, kwargs):
+        if url.endswith("/user"):
+            return FakeResponse(200, {"login": "My-Account"})
+        if url.endswith("/notifications"):
+            if not state["notification"]:
+                return FakeResponse(200, [])
+            return FakeResponse(200, [{"id": 42, "updated_at": state["notification"], "reason": "review_requested",
+                "repository": {"full_name": ref.repo}, "subject": {"url": url + "/42", "type": "PullRequest"}}])
+        if url.endswith("/pulls/42"):
+            return FakeResponse(200, {"head": {"sha": state["head"], "repo": {"full_name": ref.repo}}})
+        if url.endswith("/issues/42/comments"):
+            if state["notification"] == updated and case == "partial_activity":
+                if kwargs["params"]["page"] == 1:
+                    return FakeResponse(200, discussion[:1], {"Link": '<https://example.invalid/?page=4>; rel="last"'})
+                return FakeResponse(200, discussion[-1:])
+            return FakeResponse(200, discussion)
+        if url.endswith("/pulls/42/comments"):
+            return FakeResponse(403) if state["notification"] == updated and case == "activity_denied" else FakeResponse(200, inline)
+        if url.endswith("/pulls/42/reviews"):
+            return FakeResponse(200, reviews)
+        return FakeResponse(200, {})  # Checks and commit status are independent of activity.
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        http = FakeHttpPort(handler)
+        configured = " MY-Account " if case == "own_inline_configured" else ""
+        monkeypatch.setattr(git.ctx, "config", dict(git.ctx.config, github_enabled=True, github_username=configured))
+        monkeypatch.setattr(git.ctx, "http", http)
+        await git.on_load()
+        analyzer = FakeAnalyze()
+        match = Mock(return_value={})
+
+        async def no_match(*args, **kwargs):
+            return match(*args, **kwargs)
+
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyzer, raising=False)
+        monkeypatch.setattr(git, "_request", no_match)
+
+        assert (await git.sensor.poll_once())["ok"]  # Quiet cold start.
+        state["notification"] = previous
+        assert (await git.sensor.poll_once())["ok"]
+        assert len(analyzer.calls) == 1
+        current = analyzer.calls[0][-1]["events"][0]["current"]
+        assert current["latest_activity_author"] == "reviewer" and not current["latest_activity_is_self"]
+        assert current["head_sha"] == head and "head_changed" not in current
+
+        if case == "own_review_restart":
+            await git.on_load()
+        state["notification"] = updated
+        if case == "head_changed":
+            state["head"] = "b" * 40
+        if case == "own_inline_configured":
+            inline.append(activity(2, "my-account", updated))
+        elif case == "own_review_restart":
+            reviews.append(activity(2, "my-account", updated, review=True))
+        else:
+            discussion.append(activity(2, "teammate" if case == "foreign_reply" else "my-account",
+                                       "2026-01-01T00:00:03Z" if case == "unrelated_update" else updated))
+        if case in ("mixed_activity", "foreign_at_boundary"):
+            inline.append(activity(2, "teammate", previous if case == "foreign_at_boundary" else "2026-01-01T00:00:02Z"))
+        if case in ("head_changed", "foreign_reply"):
+            reviews.append(activity(3, "My-Account", "2026-01-01T00:00:03Z", review=True, sha=state["head"]))
+
+        assert (await git.sensor.poll_once())["ok"]
+        assert (await git.sensor.poll_once())["ok"]
+        skip = case.startswith("own_")
+        assert len(analyzer.calls) == match.call_count == (1 if skip else 2)
+        assert set(json.loads(git.store.get_meta("inbox_seen"))) == {
+            f"inbox:github:github.com:42@{previous}", f"inbox:github:github.com:42@{updated}",
+        }
+        assert len(git.store.unassigned_events()) == 2  # Silence doesn't remove manual inbox history.
+        if not skip:
+            current = analyzer.calls[-1][-1]["events"][0]["current"]
+            assert current["head_changed"] is (case == "head_changed")
+            assert current["head_sha"] == state["head"]
+            if case != "activity_denied":
+                assert current["latest_activity_author"] == ("teammate" if case == "foreign_reply" else "my-account")
+            assert current["self_reviewed_head"] is (case in ("head_changed", "foreign_reply"))
+        assert sum(url.endswith("/user") for url, _ in http.calls) == (
+            0 if configured else 2 if case == "own_review_restart" else 1
+        )
+    finally:
+        await host.close()
+
+
 async def choose(git, key, option, rev=1, mode="option", text=""):
     result = await git.resolve_attention_decision(
         key, option_id=option, resolution_text=text, mode=mode, expected_revision=rev)

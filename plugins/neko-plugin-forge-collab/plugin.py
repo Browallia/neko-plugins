@@ -41,11 +41,13 @@ from .forge.types import (
     Intent,
     SourceKey,
     WorkRef,
+    parse_timestamp,
     parse_url,
     safe_text,
 )
 
 logger = logging.getLogger(__name__)
+_INBOX_PR_HEAD_LIMIT = 100
 
 
 class _WatchBody(BaseModel):
@@ -593,12 +595,83 @@ class ForgeCollabPlugin(PluginBase):
             fresh = [e for e in fresh if e["event_key"] not in stale]
         return fresh, snapshots
 
-    async def _prepare_analysis(self, fresh):
+    async def _filter_github_self_activity(self, fresh, snapshots, seen):
+        groups = {}
+        for event in fresh:
+            if event["kind"] != "inbox_item" or not event["ref_key"].startswith("github:"):
+                continue
+            ref = WorkRef.parse(event["ref_key"])
+            source = self.sensor.sources.get((ref.forge, ref.host))
+            if ref.kind == "mr" and isinstance(source, GitHubSource):
+                groups.setdefault(ref, (source, []))[1].append(event)
+        if not groups:
+            return fresh
+
+        snapshots.update(await self._inbox_snapshots({ref.key for ref in groups} - snapshots.keys()))
+        heads = json.loads(await asyncio.to_thread(self.store.get_meta, "inbox_pr_heads", "{}"))
+        limit = asyncio.Semaphore(3)
+
+        async def identity(source):
+            try:
+                async with asyncio.timeout(3):
+                    me = await self.sensor.ensure_identity(source)
+                    return me if safe_text(me) == me else ""
+            except TimeoutError:
+                return ""
+
+        sources = list(dict.fromkeys(source for source, _ in groups.values()))
+        identities = dict(zip(sources, await asyncio.gather(*(identity(source) for source in sources)), strict=True))
+
+        async def inspect(ref, source, events):
+            current = snapshots[ref.key]
+            head = current.get("head_sha", "")
+            times = {parse_timestamp(event["created_at"]) for event in events}
+            if not re.fullmatch(r"[0-9a-fA-F]{40}", head) or None in times:
+                return ref.key, None, []
+            me = identities[source]
+            previous = heads.get(ref.key, {})
+            before = parse_timestamp(previous.get("notified_at")) if me and previous.get("login") == me else None
+            if before is not None and before < min(times):
+                current["head_changed"] = previous["head_sha"] != head
+            since = before if (current.get("head_changed") is False and len(times) == 1
+                               and current["state"] == "opened") else None
+            newest = max(times).astimezone(UTC)
+            try:
+                async with limit, asyncio.timeout(4):
+                    activity, only_self, boundary = await source.fetch_pr_activity(
+                        ref, head, me, since=since, seen_at_boundary=previous.get("activity_ids", []), notified_at=newest,
+                    )
+            except (PluginHttpError, ValueError, OSError, TimeoutError):
+                return ref.key, None, []
+            current.update(activity)
+            checkpoint = (dict(head_sha=head, login=me, notified_at=newest.isoformat(), activity_ids=boundary)
+                          if me and (before is None or newest > before) else None)
+            # Object-only mentions explicitly point to the PR itself, not a comment.
+            skip = [e["event_key"] for e in events if not e["payload"].get("object_only")] if only_self else []
+            return ref.key, checkpoint, skip
+
+        skipped = set()
+        changed = False
+        for key, checkpoint, skip in await asyncio.gather(*(inspect(ref, *group) for ref, group in groups.items())):
+            if checkpoint:
+                heads[key] = checkpoint
+                changed = True
+            skipped.update(skip)
+        if changed or skipped:
+            seen.update(skipped)
+            retained = sorted(heads, key=lambda k: heads[k]["notified_at"], reverse=True)[:_INBOX_PR_HEAD_LIMIT]
+            # Save the observation and its suppressed keys together. On a retry,
+            # a newer observation can never suppress an older still-pending key.
+            await asyncio.to_thread(self.store.save_inbox_pr_observations, seen, {k: heads[k] for k in retained})
+        return [e for e in fresh if e["event_key"] not in skipped]
+
+    async def _prepare_analysis(self, fresh, seen):
         # Match using local project goals, never a target suggested by the notification.
         # Keep one match request and at most twelve status lookups per poll.
         # Later objects stay unseen until a subsequent poll can match them.
         keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
         fresh, snapshots = await self._filter_object_mentions([e for e in fresh if e["ref_key"] in keys])
+        fresh = await self._filter_github_self_activity(fresh, snapshots, seen)
         if not fresh:
             return []
         selected = list({e["ref_key"]: inbox.describe(e) for e in fresh}.values())
@@ -661,8 +734,8 @@ class ForgeCollabPlugin(PluginBase):
         fresh = [e for e in events if e["event_key"] not in seen and inbox.priority(e)]
         if fresh:
             if callable(analyze):
-                ready = await self._prepare_analysis(fresh)
                 seen.intersection_update(keys)
+                ready = await self._prepare_analysis(fresh, seen)
                 if ready:
                     await asyncio.to_thread(self._analyze_unassigned, analyze, ready, seen)
                 else:

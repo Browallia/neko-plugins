@@ -181,6 +181,13 @@ class ForgeStore:
                 (key, value),
             )
 
+    def save_inbox_pr_observations(self, seen, heads):
+        with self.connect(write=True) as db:
+            db.executemany("INSERT OR REPLACE INTO forge_meta VALUES(?,?)", (
+                ("inbox_seen", json.dumps(sorted(seen))),
+                ("inbox_pr_heads", json.dumps(heads)),
+            ))
+
     def finish_analysis(self, seen):
         with self.connect(write=True) as db:
             db.execute("INSERT OR REPLACE INTO forge_meta VALUES('inbox_seen',?)", (json.dumps(sorted(seen)),))
