@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import re
+import struct
 import tarfile
 
 import httpx
@@ -215,7 +216,7 @@ def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
     assert manifest["min_pa_version"] == "1.8.1"
-    assert manifest["version"] == "2.4.0" and manifest["schema_version"] == "2.0"
+    assert manifest["version"] == "2.6.4" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
@@ -260,7 +261,15 @@ def test_projects_manifest_contract():
     assert not fields["codex_desktop_sync"]["default"]
     docs = manifest["docs"]["entry"]
     assert docs == "docs/guide.md" and (package / "README.md").is_file()
-    assert "![" not in (package / docs).read_text()  # No verified images shipped in this release.
+    guide = (package / docs).read_text()
+    previews = set(re.findall(r"\]\((owner-[a-z-]+\.png)\)", guide))
+    assert previews == {f"owner-{device}-{theme}.png"
+                        for device in ("desktop", "phone") for theme in ("light", "dark")}
+    for name in previews:
+        image = (package / docs).with_name(name).read_bytes()
+        assert image.startswith(b"\x89PNG\r\n\x1a\n") and len(image) <= 1024 * 1024
+        width, height = struct.unpack(">II", image[16:24])
+        assert width == (390 if "phone" in name else 1280) and height > 0
 
 
 def test_published_registry_references_valid_archives(source_registry):

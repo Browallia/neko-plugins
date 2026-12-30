@@ -1,5 +1,13 @@
 import type { HostBridge, PluginRequest } from "./workbench-bridge";
 
+export function codexSessionId(input: string, inMessage = false) {
+  const text = input.trim().toLowerCase();
+  const ids = text.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/g);
+  if (ids?.length !== 1) return "";
+  const id = ids[0];
+  return inMessage || text === id || text === "codex://threads/" + id ? id : "";
+}
+
 export const PROJECT_PLUGIN_ID = "neko-plugin-dev-projects";
 export type ProjectApi = HostBridge["api"]["fetch"];
 export type Watch = {
@@ -16,7 +24,7 @@ export type Watch = {
   check_failed?: boolean;
 };
 export type Project = {
-  active?: { owner_route?: TurnRoute; message_id: number; started_at: string; title: string; preview?: string } | null;
+  active?: { owner_route?: TurnRoute; message_id: number; started_at: string; title: string; detail?: string; preview?: string } | null;
   queued?: number;
   watch_status?: string | null;
   monitoring?: { automatic?: boolean; interval?: number; items: Watch[]; total: number };
@@ -32,13 +40,18 @@ export type Project = {
   tracks: { title: string; note: string; refs: string[]; task_ids: number[] }[];
   criteria: { text: string; evidence: string; verified: boolean }[];
   tasks: unknown[];
+  live_input?: boolean;
+  waiting_for_check?: boolean;
+  checks?: { operation_id: string; execution_id: string; label: string; location: string; message: string; created_at?: string }[];
   updated_at: string;
+  archived_at?: string;
   workdirs?: string[];
   codex_sessions?: string[];
+  codex_access_denied?: boolean;
   stale?: boolean;
 };
 export type OwnerModel = { provider: string; model: string; effort?: string };
-export type TurnRoute = OwnerModel & { mode: "global" | "project"; route_revision: number };
+export type TurnRoute = OwnerModel & { mode: "global" | "project"; route_revision: number; failure_kind?: "quota_exhausted" | "login_required" | "model_unavailable" | "temporary" };
 export type OwnerRoute = {
   revision: number;
   override: OwnerModel | null;
@@ -52,6 +65,8 @@ export type OwnerRoute = {
 export type ProjectMessage = {
   owner_route?: TurnRoute;
   initial?: boolean;
+  task_receipt?: boolean;
+  retry_text?: string;
   changes?: { ref: string; kind?: string; text: string }[];
   id: number | string;
   role: "user" | "assistant" | "system";
@@ -59,7 +74,7 @@ export type ProjectMessage = {
   status: string;
   created_at: string;
 };
-export type ProjectChange = { action: "pause" | "resume" | "archive" } | { document: string } | { workdirs: string[] } | { codex_sessions: string[] };
+export type ProjectChange = { action: "pause" | "resume" | "archive" | "unarchive" } | { document: string } | { workdirs: string[] } | { codex_sessions: string[] };
 
 export class ProjectRequestError extends Error {
   status: number;
@@ -105,8 +120,8 @@ export function createProjectsClient(api: ProjectApi) {
     if (response.status === 204) return undefined as T;
     return response.json();
   }
-  function write<T>(path: string, body: object, method = "POST") {
-    return request<T>(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  function write<T>(path: string, body: object, method = "POST", userInput?: PluginRequest["userInput"]) {
+    return request<T>(path, { method, ...(userInput && { userInput }), headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   }
   return {
     list: (signal: AbortSignal) => request<{ items: Project[] }>("", { signal }),
@@ -120,18 +135,24 @@ export function createProjectsClient(api: ProjectApi) {
     setOwnerRoute: (id: string, expected_revision: number, route: OwnerModel | null) =>
       write<OwnerRoute>(pathFor(id) + "/owner-route", { expected_revision, route }, "PATCH"),
     detail: (id: string, signal: AbortSignal) => request<Project>(pathFor(id), { signal }),
+    archiveBatch: (items: { project_id: string; expected_revision: number }[]) =>
+      write<{ archived: string[]; skipped: { project_id: string; reason: string; message: string }[] }>("/archive", { items }),
     update(id: string, expected_revision: number, change: ProjectChange) {
       if (!Number.isSafeInteger(expected_revision) || expected_revision < 1) throw Error("无法读取项目版本，请刷新。");
       return write<Project>(pathFor(id), { expected_revision, ...change }, "PATCH");
     },
+    cancelTask: (id: string, taskId: number, expected_attempt: number, request_id: string) =>
+      write<{ ok: boolean; error?: string }>(pathFor(id) + "/tasks/" + taskId + "/cancel", { request_id, expected_attempt }),
+    review: (id: string, execution_id: string, operation_id: string) =>
+      write<{ reviewed: boolean }>(pathFor(id) + "/operations/review", { execution_id, operation_id }),
     stop: (id: string, messageId: number) =>
       write<{ stopping: boolean }>(pathFor(id) + "/messages/" + messageId + "/stop", {}),
     messages(id: string, signal: AbortSignal, before?: number, after?: number) {
       const query = before ? "?before=" + before : after ? "?after=" + after : "";
       return request<{ items: ProjectMessage[]; has_more?: boolean }>(pathFor(id) + "/messages" + query, { signal });
     },
-    send: (id: string, text: string, request_id: string) =>
-      write<unknown>(pathFor(id) + "/messages", { request_id, text }),
+    send: (id: string, text: string, request_id: string, userInput?: PluginRequest["userInput"]) =>
+      write<unknown>(pathFor(id) + "/messages", { request_id, text }, "POST", userInput),
   };
 }
 export type ProjectsClient = ReturnType<typeof createProjectsClient>;

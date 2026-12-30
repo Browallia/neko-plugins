@@ -60,8 +60,8 @@ def source_registry(tmp_path_factory):
     return builder.ROOT / "registry.json"
 
 
-async def new_host(root, token=STRONG):
-    host = PluginManager(root, builtins=root / "empty-builtin", token=token)
+async def new_host(root, token=STRONG, *, runtime_executor=None):
+    host = PluginManager(root, builtins=root / "empty-builtin", token=token, runtime_executor=runtime_executor)
     await host.start()
     return host
 
@@ -113,3 +113,10 @@ def mock_outbound(monkeypatch, http, handler, *, dns=None):
 
         # The synchronous bridge runs on a separate worker loop.
         monkeypatch.setattr(type(asyncio.get_running_loop()), "getaddrinfo", lookup)
+
+@pytest.fixture
+def legacy_owner(monkeypatch):
+    """Simulate a host without live_session for clients using bind_session_input."""
+    from neko_plugin_sdk import RuntimeExecutionPort
+
+    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)

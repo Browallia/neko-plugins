@@ -22,6 +22,18 @@ def set_watches(pid, items, removed=None, info=None):
     info = info or {}
     projection = {"items": data, "total": max(len(data), int(info.get("total") or 0)),
                   "automatic": info.get("automatic"), "interval": info.get("interval")}
+    from . import live
+
+    # Only a matching, successful Forge response proves that the watch changed.
+    # Never infer follow-up authorization from this receipt.
+    operation_id = None
+    result = info.get("result")
+    if isinstance(result, dict) and result.get("ok") is True and (port := live.session(pid)):
+        for item in port.status()["uncertain"]:
+            if (item["action"].endswith(("__follow_git", "__follow_git_task"))
+                    and item["operation_id"].replace("-", "") == info.get("request_id")):
+                operation_id = item["operation_id"]
+                break
     with host.database(True) as db:
         # An explicit unwatch also revokes input already accepted while paused.
         # A truncated projection alone is never evidence of cancellation.
@@ -41,12 +53,15 @@ def set_watches(pid, items, removed=None, info=None):
                            (text if kept else "已取消关注", store.encode(receipt),
                             "queued" if kept else "archived", row["id"]))
         db.execute(
-            "UPDATE projects SET watches=? WHERE id=?", (store.encode(projection), pid)
+            """UPDATE projects SET watches=?,last_owner_write=coalesce(?,last_owner_write)
+               WHERE id=? AND status!='archived'""", (store.encode(projection), operation_id, pid)
         )
+    return operation_id
 
 
 def projection(row):
-    data = json.loads(row["watches"])
+    # Older archives may still contain the last projection from before archiving.
+    data = [] if row["status"] == "archived" else json.loads(row["watches"])
     return {"items": data, "total": len(data)} if isinstance(data, list) else data
 
 

@@ -3,7 +3,7 @@
   "id": "neko-plugin-dev-projects",
   "name": "研发项目",
   "description": "让 Neko 管理需要长期推进、跨仓协作或多任务配合的研发项目。每个项目拥有独立会话，持续协调子任务、跟踪整体进展，直至交付验收。",
-  "version": "2.4.0",
+  "version": "2.6.4",
   "author": {
     "name": "Neko PA contributors"
   },
@@ -285,7 +285,12 @@
           },
           "section": {
             "type": "string",
-            "enum": ["document", "tracks", "criteria", "watches"],
+            "enum": [
+              "document",
+              "tracks",
+              "criteria",
+              "watches"
+            ],
             "description": "查文档、工作线、验收依据或 Git 关注列表（watches）。长内容按 next_offset 继续，版本变化时从头读取。"
           },
           "offset": {
@@ -351,7 +356,7 @@
     },
     {
       "name": "control_project",
-      "description": "仅按用户明确要求暂停、恢复或归档项目。归档后只可查阅。",
+      "description": "仅按用户明确要求暂停项目、继续运行、归档或恢复已归档项目。恢复项目不会自动恢复 Git 关注。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -367,7 +372,8 @@
             "enum": [
               "pause",
               "resume",
-              "archive"
+              "archive",
+              "unarchive"
             ]
           }
         },
@@ -410,7 +416,7 @@
           },
           "continue_work": {
             "type": "boolean",
-            "description": "仅在用户已明确要求收到更新后继续执行时，添加关注可指定 true。后续仅在原要求内推进。只看动态时省略。"
+            "description": "兼容已有调用。要在更新后继续工作，请用 follow_git_task。普通关注省略此参数。"
           },
           "when": {
             "type": "string",
@@ -430,6 +436,69 @@
         "required": [
           "project_id",
           "action"
+        ],
+        "additionalProperties": false
+      },
+      "risk_level": "L0",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "scope": "owner",
+      "uses_network": true,
+      "owner_binding": {
+        "id": "project_id"
+      }
+    },
+    {
+      "name": "follow_git_task",
+      "description": "仅当用户明确要求收到动态后继续工作时使用。新增关注并请求确认后续任务，传 action=add、continue_work=true。只看动态请用 follow_git。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "add"
+            ]
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "continue_work": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "when": {
+            "type": "string",
+            "enum": [
+              "merged",
+              "activity"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "once",
+              "continuous"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "action",
+          "urls",
+          "continue_work"
         ],
         "additionalProperties": false
       },
@@ -557,7 +626,7 @@
         ],
         "additionalProperties": false
       },
-      "risk_level": "L1",
+      "risk_level": "L0",
       "side_effect": "write",
       "exposure": "secondary",
       "owner_binding": {
@@ -602,7 +671,74 @@
     },
     {
       "name": "read_codex_session",
-      "description": "仅主会话按用户明确给出的 ID 查阅本机 Codex 用户消息和最终回复。只有用户要求关联项目时才附 project_id 和 expected_revision。不会续写或导入历史。",
+      "description": "查阅用户明确指定的本机 Codex 会话，不关联项目。主会话省略项目，项目会话自动绑定。",
+      "risk_level": "L0",
+      "side_effect": "none",
+      "exposure": "secondary",
+      "owner_binding": {
+        "id": "project_id"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "提取用户指定的完整 UUID，转为小写，不含链接前缀。"
+          },
+          "before": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "仅在需要更早消息时传上页的 next_before。"
+          },
+          "project_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "link_codex_session",
+      "description": "仅在用户明确要求时，将指定的本机 Codex 会话关联到目标项目，expected_revision 取自项目的 revision。返回第一页和最新版本。",
+      "risk_level": "L1",
+      "side_effect": "write",
+      "exposure": "secondary",
+      "owner_binding": {
+        "id": "project_id"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "提取用户指定的完整 UUID，转为小写，不含链接前缀。"
+          },
+          "project_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "session_id",
+          "project_id",
+          "expected_revision"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_codex_session_legacy",
+      "description": "仅供旧版 Neko 主会话逐次审批。查阅指定 ID，关联时须同时提供项目和版本。",
       "risk_level": "L2",
       "side_effect": "write",
       "exposure": "secondary",

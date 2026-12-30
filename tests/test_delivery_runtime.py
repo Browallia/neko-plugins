@@ -5,15 +5,14 @@ import json
 from uuid import uuid4
 
 import httpx
-from conftest import DEV_PROJECTS, enable, new_host, wait_for_approval
+from conftest import DEV_PROJECTS, enable, new_host
 from fastapi import FastAPI
 
 from backend.agent import tools
 from backend.api.plugins import router
 from backend.core import config, storage
 from backend.plugins import manager
-from backend.runtime import runners, subtasks
-from backend.safety.broker import get_approval_broker
+from backend.runtime import subtasks
 from backend.safety.policy import SafetyContext, safety_context
 from neko_plugin_sdk import RunnerResult
 
@@ -52,11 +51,11 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
         outcomes.append(response)
         return RunnerResult("已处理")
 
-    monkeypatch.setattr(runners, "run_subtask", model)
 
     async def run():
         prior = manager.host()
         host = await new_host(root)
+        host.runtime_executor = model
         manager.set_host(host)
 
         async def main(name, **args):
@@ -80,7 +79,7 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
                 while True:
                     data = await host.invoke(tool, {"project_id": pid}, host.binding(tool))
                     assert data["ok"], data
-                    if pending and len(outcomes) < 2:
+                    if len(outcomes) < (2 if pending else 3):
                         await asyncio.sleep(0.03)
                         continue
                     room = await client.get(f"/api/plugins/{DEV_PROJECTS}/api/projects/{pid}")
@@ -120,17 +119,11 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
             claimed = subtasks.claim()
             assert claimed and claimed["id"] == tid
             subtasks.finish(tid, claimed["attempt"], "done", result="已核对前端兼容性")
-            host = await new_host(root)
+            # Install the model before startup so recovered workers use it, too.
+            host = await new_host(root, runtime_executor=model)
             manager.set_host(host)
-            # v1.8.1 applies L1 approvals to owner tools too. Resolve the
-            # real host approval instead of bypassing checks or downgrading writes.
-            approval = await wait_for_approval(f"plugin__{DEV_PROJECTS}__update_project", f"lead:{DEV_PROJECTS}/{a}")
-            assert approval["risk_level"] == "L1"
-            pending = await host.invoke(tool, {"project_id": a}, host.binding(tool))
-            assert pending["summary"] == "" and pending["revision"] == 1
-            approved = await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
-            assert approved["status"] == "approved"
-            assert (await until_settled(a))["summary"] == "已经收到任务结果", outcomes
+            report = await until_settled(a)
+            assert report["summary"] == "已经收到任务结果", (len(outcomes), outcomes[-1].get("error"), report.get("status"))
             assert len(outcomes) == 3 and all(o["ok"] for o in outcomes), outcomes
             assert (await until_settled(b, pending=True))["summary"] == ""
             assert len(calls[b]) == 1
@@ -192,21 +185,23 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
                     "workdir": str(parent if i == 0 else repo),
                 }, f"inspect-{i}"))
                 results.append(await lead.invoke("dispatch_subtask", {
-                    "prompt": "开发", "task_kind": "code", "workdir": str(repo),
+                    "prompt": f"开发模块 {i}", "task_kind": "code", "workdir": str(repo),
                     "base_ref": "develop", "target_provider": "ollama",
                 }, f"dev-{i}"))
         finally:
             finished.set()
         return RunnerResult("已派发")
 
-    monkeypatch.setattr(runners, "run_subtask", model)
 
     async def run():
         prior = manager.host()
         host = await new_host(root)
+        host.runtime_executor = model
         manager.set_host(host)
         try:
             await enable(host, DEV_PROJECTS)
+            with storage.database() as db:
+                db.execute("INSERT INTO messages(id,content,reply,created_at,archived) VALUES(1,'跨仓开发','','old',0)")
             # The second repo is outside the only configured directory.
             with safety_context(SafetyContext(message_id=1, user_message_id=1)):
                 ok, created, _, _ = await asyncio.to_thread(

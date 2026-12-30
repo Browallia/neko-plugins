@@ -10,7 +10,7 @@ from backend.core import storage
 
 
 @pytest.mark.anyio
-async def test_progress_uses_attention_without_model_and_replays_once(root, monkeypatch):
+async def test_progress_uses_attention_without_model_and_replays_once(legacy_owner, root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -40,7 +40,24 @@ async def test_progress_uses_attention_without_model_and_replays_once(root, monk
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
         with pytest.raises(HTTPException):
             store.update(pid, models.Update(expected_revision=3, blocker="决定", summary="冲突", announce="milestone"))
+        events = []
+        monkeypatch.setattr(module.forge, "settle", lambda receipt, status: events.append((receipt, status)))
         await runtime.update(pid, models.Update(expected_revision=3, action="archive"))
+        receipt = dict(target_id="project:" + pid, event_keys=[])
+        assert events == [(receipt, "archived")]
+        await runtime.update(pid, models.Update(expected_revision=4, action="unarchive"))
+        assert events[-1] == (receipt, "unarchived")
+        await runtime.update(pid, models.Update(expected_revision=5, blocker="需要决定"))
+        module.forge.set_watches(pid, [{"last_state": "opened"}])
+        assert module.api.room(pid)["watch_status"]
+        await runtime.update(pid, models.Update(expected_revision=6, action="archive"))
+        module.forge.set_watches(pid, [{"last_state": "opened"}])
+        assert not module.api.room(pid)["monitoring"]["items"]
+        restored = await runtime.update(pid, models.Update(expected_revision=7, action="unarchive"))
+        assert restored["status"] == "waiting"
+        with storage.database() as db:
+            item = db.execute("SELECT * FROM attention_items WHERE item_key=?", ("project:" + pid,)).fetchone()
+            assert item["status"] != "resolved" and item["revision"] == 8 and item["summary"] == "需要决定"
         with storage.database() as db:
             assert db.execute("SELECT status FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()[0] == "resolved"
     finally:
@@ -48,7 +65,7 @@ async def test_progress_uses_attention_without_model_and_replays_once(root, monk
 
 
 @pytest.mark.anyio
-async def test_paused_project_accepts_before_execution_and_deduplicates_regrouped_events(root, monkeypatch):
+async def test_paused_project_accepts_before_execution_and_deduplicates_regrouped_events(legacy_owner, root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -85,7 +102,7 @@ async def test_paused_project_accepts_before_execution_and_deduplicates_regroupe
 
 
 @pytest.mark.anyio
-async def test_unwatch_during_pause_revokes_only_matching_changes(root, monkeypatch):
+async def test_unwatch_during_pause_revokes_only_matching_changes(legacy_owner, root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -112,7 +129,7 @@ async def test_unwatch_during_pause_revokes_only_matching_changes(root, monkeypa
 
 
 @pytest.mark.anyio
-async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
+async def test_native_main_only_can_authorize_project_follow(legacy_owner, root, monkeypatch):
     import httpx
     from fastapi import FastAPI
 
@@ -157,7 +174,7 @@ async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_room_history_and_progress_do_not_revise_project(root, monkeypatch):
+async def test_room_history_and_progress_do_not_revise_project(legacy_owner, root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -183,7 +200,7 @@ async def test_room_history_and_progress_do_not_revise_project(root, monkeypatch
 
 
 @pytest.mark.anyio
-async def test_announcement_is_transient_and_does_not_replace_the_current_summary(root, monkeypatch):
+async def test_announcement_is_transient_and_does_not_replace_the_current_summary(legacy_owner, root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)

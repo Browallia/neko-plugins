@@ -25,7 +25,7 @@ from neko_plugin_sdk import RunnerResult
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("installation", ["local", "registry"])
-async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch, installation):
+async def test_event_reuses_only_the_confirmed_assignment(legacy_owner, root, monkeypatch, installation):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
     host = await new_host(root)
     received = asyncio.Queue()
@@ -61,14 +61,20 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch, ins
         claimed = session_input.claim(owner, request, instruction)
         turn.instruction = getattr(claimed, "instruction", claimed)
         add = {"action": "add", "urls": [ref.web_url], "continue_work": True}
-        result = await approve_project_tool(turn, "follow_git", dict(add), "add")
         if not getattr(dev.ctx.runtime, "supports_followup_confirmation", False):
+            result = await turn.invoke("follow_git", dict(add), "add")
             assert not result["ok"] and not git.store.find_watch(ref.key)
-            assert (await approve_project_tool(turn, "follow_git", {
+            assert (await turn.invoke("follow_git", {
                 "action": "add", "urls": [ref.web_url],
             }, "ordinary"))["ok"]
             assert not git.store.find_watch(ref.key)["followup_id"]
             return
+        # The dedicated tool must require approval even on hosts that cannot
+        # elevate an L0 tool based on its arguments. Also cover existing calls.
+        tool = "follow_git_task"
+        if installation == "local" and hasattr(dev.ctx.runtime, "live_input_version"):
+            tool = "follow_git"
+        result = await approve_project_tool(turn, tool, dict(add), "add")
         assert result["ok"] and result["data"]["continuing"], result
         assert not git.store.find_watch(ref.key)["followup_id"]
         await git.sensor.poll_once()
@@ -101,14 +107,14 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch, ins
 
         with monkeypatch.context() as patch:
             patch.setattr(session_input, "remember_followup", unavailable)
-            result = await approve_project_tool(turn, "follow_git", dict(add), "replace")
+            result = await approve_project_tool(turn, tool, dict(add), "replace")
             assert not result["data"]["continuing"]
         await git.sensor.poll_once()
         watch = git.store.find_watch(ref.key)
         assert watch["followup_id"] == key
         proposal = watch["pending_followup"]
         assert proposal and proposal != key
-        result = await approve_project_tool(turn, "follow_git", dict(add), "replace")
+        result = await approve_project_tool(turn, tool, dict(add), "replace")
         assert result["data"]["continuing"]
         assert git.store.find_watch(ref.key)["pending_followup"] == proposal
         with monkeypatch.context() as patch:
@@ -124,19 +130,22 @@ async def test_event_reuses_only_the_confirmed_assignment(root, monkeypatch, ins
         await git.sensor.poll_once()
         assert git.store.find_watch(ref.key)["followup_id"] == proposal
         assert not session_input.claim_followup(owner, str(uuid4()), key)
-        assert (await approve_project_tool(turn, "follow_git", {"action": "remove", "urls": [ref.web_url]}, "rm"))["ok"]
+        assert (await turn.invoke("follow_git", {"action": "remove", "urls": [ref.web_url]}, "rm"))["ok"]
         assert not session_input.claim_followup(owner, str(uuid4()), proposal)
-        assert not (await approve_project_tool(turn, "follow_git", dict(add), "replace"))["ok"]
+        assert not (await approve_project_tool(turn, tool, dict(add), "replace"))["ok"]
         assert not git.store.find_watch(ref.key)
-        assert (await approve_project_tool(turn, "follow_git", {"action": "add", "urls": [ref.web_url]}, "plain"))["ok"]
+        assert (await turn.invoke("follow_git", {"action": "add", "urls": [ref.web_url]}, "plain"))["ok"]
         assert not git.store.find_watch(ref.key)["followup_id"]
         source.notes[ref.key] = [NoteItem(4, "reviewer", "重新发布", "4")]
         source.items[ref.key] = ItemSnapshot(ref, "修复", "opened", "4", author="alice")
         await git.sensor.poll_once()
         original, direct, tools, _, denied = await asyncio.wait_for(received.get(), timeout=5)
         assert not original and not direct and not denied['ok']
-        assert "inspect_project" in tools
-        assert not {"update_project", "follow_git", "dispatch_subtask"} & tools
+        if hasattr(dev.ctx.runtime, "live_input_version"):
+            assert not tools
+        else:
+            assert "inspect_project" in tools
+            assert not {"update_project", "follow_git", "follow_git_task", "dispatch_subtask"} & tools
     finally:
         await host.close()
 
@@ -176,7 +185,7 @@ async def test_mixed_events_are_split_and_cannot_supply_their_own_instruction(ro
 
 
 @pytest.mark.anyio
-async def test_exact_goal_receives_readonly_event_without_opening_another_watch(root, monkeypatch):
+async def test_exact_goal_receives_readonly_event_without_opening_another_watch(legacy_owner, root, monkeypatch):
     from backend.plugins import manager
 
     host = await new_host(root)

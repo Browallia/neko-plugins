@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from neko_plugin_sdk import redact_secret_fields, redact_secrets
 
-from . import cards, host
+from . import cards, host, live
 from .host import database
 
 
@@ -137,7 +137,7 @@ def watch_status(data):
 def projects(include_archived=True, *, with_watches=False):
     with database() as db:
         return [
-            dict(snapshot(row), watch_status=watch_status(json.loads(row["watches"])))
+            dict(snapshot(row), watch_status=None if row["status"] == "archived" else watch_status(json.loads(row["watches"])))
             if with_watches else snapshot(row)
             for row in db.execute(
                 "SELECT * FROM projects WHERE ? OR status!='archived' ORDER BY updated_at DESC",
@@ -228,17 +228,41 @@ def message_page(pid, before=None, after=0):
     with database() as db:
         project = load(db, pid)
         rows = db.execute(
-            """SELECT id,role,text,status,created_at,forge,owner_route,
+            """SELECT id,role,text,status,created_at,forge,owner_route,source='task' AS task_receipt,
+                   request_id,
                    request_id=? AND role!='assistant' AS initial
                    FROM project_messages
                WHERE project_id=? AND id>? AND id<? ORDER BY id DESC LIMIT 41""",
             (project["create_id"], pid, after, before if before is not None else 2**63 - 1),
         ).fetchall()
+        # Only the user's own failed inputs may return to the editor. Never
+        # resubmit a receipt, forge event or permission decision as a user turn.
+        retry = {}
+        for row in rows[:40]:
+            if row["role"] != "assistant" or row["status"] != "failed" or not row["owner_route"]:
+                continue
+            if not json.loads(row["owner_route"]).get("failure_kind"):
+                continue
+            inputs = db.execute(
+                """SELECT m.source,m.text FROM project_messages origin JOIN project_messages m
+                   ON m.project_id=origin.project_id AND (m.request_id=origin.request_id
+                       OR m.execution_id=origin.execution_id)
+                   WHERE origin.project_id=? AND origin.request_id=? AND origin.role='user'
+                       AND m.role!='assistant' AND m.status='failed' ORDER BY m.id""",
+                (pid, row["request_id"]),
+            ).fetchall()
+            if inputs and all(msg["source"] == "user" for msg in inputs):
+                retry[row["id"]] = "\n".join(msg["text"] for msg in inputs)
     items = []
     for row in reversed(rows[:40]):
         item = dict(row)
+        item.pop("request_id")
+        if item["id"] in retry:
+            item["retry_text"] = retry[item["id"]]
         if route := item.pop("owner_route"):
             item["owner_route"] = json.loads(route)
+        if item.pop("task_receipt"):
+            item["task_receipt"] = True
         if item.pop("initial"):
             item["initial"] = True
         receipt = item.pop("forge")
@@ -296,7 +320,12 @@ def create_once(body, source):
         with database() as db:
             exists = db.execute("SELECT 1 FROM projects WHERE create_id=?", (body.request_id,)).fetchone()
         if not exists:
-            host.ctx.runtime.bind_session_input(pid, body.request_id, redact_secrets(body.goal))
+            return live.accept(pid, body.request_id, source, body.goal,
+                               lambda _rid, _text: _create(pid, body, source, fields, fingerprint))
+    return _create(pid, body, source, fields, fingerprint)
+
+
+def _create(pid, body, source, fields, fingerprint):
     with database(True) as db:
         prior = db.execute(
             "SELECT * FROM projects WHERE create_id=?", (body.request_id,)
@@ -330,8 +359,16 @@ def create_once(body, source):
 
 
 def enqueue(pid, rid, source, text, *, forge=None, batch_id=None, changes=None):
-    if source in ("user", "neko"):
-        host.ctx.runtime.bind_session_input(pid, rid, redact_secrets(text))
+    metadata = dict(forge=forge, batch_id=batch_id, changes=changes)
+    with database() as db:
+        status = load(db, pid)["status"]
+    if status == "archived" or (status == "paused" and source not in ("task", "forge")):
+        return _enqueue(pid, rid, source, text, **metadata)
+    return live.accept(pid, rid, source, text,
+                       lambda key, value: _enqueue(pid, key, source, value, **metadata), metadata=metadata)
+
+
+def _enqueue(pid, rid, source, text, *, forge, batch_id, changes):
     with database(True) as db:
         status = load(db, pid)["status"]
 
@@ -445,7 +482,75 @@ def active(db, pid):
     ).fetchone()
 
 
-def update(pid, body, *, owner=False, decision=None):
+def check_codex_project(project, *, owner=False):
+    if project["status"] == "archived" or (owner and project["status"] == "paused"):
+        raise HTTPException(409, "项目当前不可访问，请刷新后重试")
+
+
+def link_codex_session(pid, sid, expected_revision, *, owner, check_access):
+    from . import codex_history
+
+    def needs_append(project):
+        check_codex_project(project, owner=owner)
+        if sid in project["codex_sessions"]:
+            return False
+        if project["revision"] != expected_revision:
+            raise HTTPException(409, "项目已更新，请刷新后再关联")
+        if len(project["codex_sessions"]) >= 12:
+            raise HTTPException(422, "每个项目最多关联 12 条 Codex 会话")
+        return True
+
+    check_access()
+    initial = read(pid)
+    append = needs_append(initial)
+    page = codex_history.read(sid)
+    if append:
+        # A grant may expire while BEGIN IMMEDIATE waits. Recheck after acquiring
+        # the writer. The scoped SDK check is in-memory and never loads history.
+        with database(True) as db:
+            row = load(db, pid)
+            if row["status"] != initial["status"]:
+                raise HTTPException(409, "项目状态已变更，请刷新后重试")
+            if needs_append(snapshot(row)):
+                content = json.loads(row["content"])
+                content.setdefault("codex_sessions", []).append(sid)
+                check_access()
+                db.execute("UPDATE projects SET content=?,revision=revision+1,updated_at=? WHERE id=?",
+                           (encode(content), now(), pid))
+                host.record_write(db, pid)
+    current = read(pid)
+    check_codex_project(current, owner=owner)
+    if current["status"] != initial["status"]:
+        raise HTTPException(409, "项目状态已变更，请刷新后重试")
+    if sid not in current["codex_sessions"]:
+        raise HTTPException(403, "这条会话已解除关联")
+    check_access()
+    return dict(page, linked=True, project_id=pid, revision=current["revision"])
+
+
+class RunningProject(HTTPException):
+    def __init__(self):
+        super().__init__(409, "项目正在运行，请先暂停后再归档")
+
+
+def check_batch_status(db, row):
+    if row["status"] == "running" or db.execute(
+        "SELECT 1 FROM project_messages WHERE project_id=? AND status='running'", (row["id"],)
+    ).fetchone():
+        raise RunningProject()
+
+
+def update(pid, body, *, owner=False, decision=None, batch=False):
+    if decision and body.action != "pause":
+        return live.accept(pid, str(uuid4()), "decision", decision, lambda rid, value:
+                           _update(pid, body, owner, value, batch, rid))
+    return _update(pid, body, owner, decision, batch, str(uuid4()) if decision else None)
+
+
+def _update(pid, body, owner, decision, batch, decision_id):
+    restoring = body.action == "unarchive"
+    if restoring and (owner or decision or body.model_fields_set - {"action", "expected_revision"}):
+        raise HTTPException(409, "请单独恢复项目")
     if body.codex_sessions is not None:
         if owner:
             raise HTTPException(403, "请用户在项目中关联原会话")
@@ -472,22 +577,22 @@ def update(pid, body, *, owner=False, decision=None):
     if body.action == "archive":
         with database() as db:
             row = load(db, pid)
+            if batch:
+                check_batch_status(db, row)
             if owner or row["status"] == "archived" or body.expected_revision != row["revision"]:
                 raise HTTPException(409, "项目已更新，请刷新后再修改")
             follow_row = db.execute("SELECT wait_ref FROM project_follows WHERE project_id=?", (pid,)).fetchone()
             archive_ref = follow_row[0] if follow_row else None
         if archive_ref and not host.ctx.continuations.cancel(archive_ref):
             raise HTTPException(409, "暂时无法取消后续动作，请重试")
-    if decision:
-        decision_id = str(uuid4())
-        if body.action != "pause":
-            host.ctx.runtime.bind_session_input(pid, decision_id, redact_secrets(decision))
     with database(True) as db:
         row = load(db, pid)
         status = row["status"]
+        if batch:
+            check_batch_status(db, row)
         if body.expected_revision != row["revision"]:
             raise HTTPException(409, "项目已更新，请刷新后再修改")
-        if status == "archived" or (owner and (status == "paused" or body.action)):
+        if (status == "archived") != restoring or (owner and (status == "paused" or body.action)):
             raise HTTPException(409, "项目当前不可修改")
         content = project_content(row)
         if "workdirs" in changes:
@@ -509,6 +614,8 @@ def update(pid, body, *, owner=False, decision=None):
                 status="done" if body.action == "pause" else "queued",
             )
         previous = content["summary"]
+        removed_sessions = (set(content["codex_sessions"]) - set(changes["codex_sessions"])
+                            if "codex_sessions" in changes else set())
         content.update(changes)
         if body.announce:
             if (body.action or content["blocker"].strip() or not content["summary"].strip()
@@ -521,8 +628,13 @@ def update(pid, body, *, owner=False, decision=None):
             text = encode(cards.announcement(content, body.announcement_text))
             db.execute("INSERT INTO project_announcements VALUES(?,?,?,?)",
                        (pid, row["revision"] + 1, body.announce, text))
-        if body.action == "archive":
+        stamp = now()
+        if restoring:
+            content.pop("archived_at", None)
+            status = "waiting" if content["blocker"] else "idle"
+        elif body.action == "archive":
             status = "archived"
+            content["archived_at"] = stamp
             pending = db.execute("DELETE FROM project_follows WHERE project_id=? RETURNING wait_ref", (pid,)).fetchone()
             if (pending[0] if pending else None) != archive_ref:
                 raise HTTPException(409, "关注已变化，请重新查看")
@@ -546,10 +658,20 @@ def update(pid, body, *, owner=False, decision=None):
             elif status != "failed" or body.action == "resume":
                 status = "idle"
         db.execute(
-            """UPDATE projects SET status=?,content=?,revision=revision+1,updated_at=?
+            """UPDATE projects SET status=?,content=?,revision=revision+1,updated_at=?,watches=?
                WHERE id=?""",
-            (status, encode(content), now(), pid),
+            (status, encode(content), stamp, "[]" if restoring or status == "archived" else row["watches"], pid),
         )
+        host.record_write(db, pid)
+        # Expire queued and in-flight grants before another writer can relink.
+        invalidate = getattr(host.ctx.runtime, "invalidate_codex_session_access", None)
+        if invalidate:
+            for sid in removed_sessions:
+                try:
+                    invalidate(sid, project_id=pid)
+                except PermissionError:
+                    # Losing history permission must not prevent removing references.
+                    pass
         return snapshot(load(db, pid)), receipts
 
 
@@ -594,7 +716,7 @@ def owner_thread(pid, route):
         return tuple(row) if row else (None, None)
 
 
-def claim(pid):
+def claim(pid, *, ticket=None):
     with database(True) as db:
         row = load(db, pid)
         if (
@@ -605,13 +727,27 @@ def claim(pid):
             ).fetchone()
         ):
             return None
-        msg = db.execute(
-            """UPDATE project_messages SET status='running' WHERE id=(
-               SELECT id FROM project_messages WHERE project_id=? AND status='queued'
-               ORDER BY CASE WHEN source IN ('user','decision','neko') THEN 0 ELSE 1 END,
-                        id LIMIT 1) RETURNING *""",
-            (pid,),
-        ).fetchone()
+        if ticket:
+            items = db.execute(
+                """UPDATE project_messages SET status='running',execution_id=?
+                   WHERE project_id=? AND status='queued' AND role!='assistant'
+                   AND request_id IN (SELECT value FROM json_each(?)) RETURNING *""",
+                (ticket["execution_id"], pid, encode(ticket["request_ids"])),
+            ).fetchall()
+            batch = {item["request_id"]: item for item in items}
+            if len(batch) != len(ticket["request_ids"]):
+                raise HTTPException(409, "消息已被其他回复领取")
+            msg = dict(batch[ticket["request_id"]], _ticket=ticket)
+            if len(batch) > 1:
+                msg["text"] = "\n".join(batch[key]["text"] for key in ticket["request_ids"])
+        else:
+            msg = db.execute(
+                """UPDATE project_messages SET status='running' WHERE id=(
+                   SELECT id FROM project_messages WHERE project_id=? AND status='queued'
+                   ORDER BY CASE WHEN source IN ('user','decision','neko') THEN 0 ELSE 1 END,
+                            id LIMIT 1) RETURNING *""",
+                (pid,),
+            ).fetchone()
         if not msg:
             return None
         history = db.execute(
@@ -637,11 +773,20 @@ def finish(msg, status, text):
     pid = msg["project_id"]
     with database(True) as db:
         row = load(db, pid)
-        if not db.execute(
+        if ticket := msg.get("_ticket"):
+            count = db.execute(
+                """UPDATE project_messages SET status=? WHERE project_id=? AND execution_id=?
+                   AND status='running'""", (status, pid, ticket["execution_id"]),
+            ).rowcount
+            if not count:
+                return False
+            if count != len(ticket["request_ids"]):
+                raise HTTPException(409, "消息状态已改变")
+        elif not db.execute(
             "UPDATE project_messages SET status=? WHERE id=? AND status='running'",
             (status, msg["id"]),
         ).rowcount:
-            return False  # Archived during execution.
+            return False
         if status == "queued":
             return True  # No progress to report; preserve project ordering.
         # Acknowledging a receipt alone must not replace the last real thread.

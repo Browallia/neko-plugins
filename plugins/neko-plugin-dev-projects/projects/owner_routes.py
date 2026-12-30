@@ -4,8 +4,6 @@ from fastapi import HTTPException
 
 from . import host
 
-# These runners explicitly reject project owners. The host checks provider tools at execution.
-BLOCKED = {"agy", "claude", "dsh"}
 UNKNOWN = "模型目录暂不可验证，已保留设置，请稍后重试。"
 OFFLINE = "项目指定模型已下线或不兼容，已保留设置，请重新选择或恢复跟随全局。"
 
@@ -24,7 +22,7 @@ def directory():
         ))
         for provider, models in routes.items()
         if isinstance(provider, str) and provider.strip() and len(provider) <= 80
-        and provider not in BLOCKED and isinstance(models, (list, tuple))
+        and isinstance(models, (list, tuple))
     }
 
 
@@ -88,7 +86,7 @@ def describe(preference):
         default = target(effective)
     except Exception:
         default = None
-    if not default or default["provider"] in BLOCKED:
+    if not default:
         global_status = "unavailable"
     elif routes is None:
         global_status = "unknown"

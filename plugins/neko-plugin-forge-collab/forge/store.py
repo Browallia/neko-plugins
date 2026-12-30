@@ -217,6 +217,12 @@ class ForgeStore:
             (utc_now(), *aliases),
         )
 
+    def unarchive_target(self, target_id: str) -> None:
+        if not target_id or safe_text(target_id) != target_id:
+            return
+        with self.connect(write=True) as db:
+            db.execute("DELETE FROM forge_meta WHERE key=?", (f"archived:{owner_key(target_id)}",))
+
     def upsert_branch_watch(
         self, target_id: str, forge: str, host: str, repo: str, branch: str, intent: str = "own_pr"
     ) -> bool:

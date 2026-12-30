@@ -1,5 +1,6 @@
 // PA_HOST=<Neko checkout> [PLAYWRIGHT_CHANNEL=chrome] node --test tests/projects-layout.browser.mts
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
@@ -12,6 +13,7 @@ const { chromium } = createRequire(path.join(frontend, "package.json"))("playwri
 
 test("packaged workbench in the host shell: light desktop, dark phone and narrow split view", async t => {
   const { outputFiles } = await build({
+    nodePaths: [path.join(frontend, "node_modules")],
     bundle: true, write: false, outdir: "memory", jsx: "automatic",
     external: ["*.webp", "*.png", "*.svg"], define: { "process.env.NODE_ENV": '"production"' },
     stdin: {
@@ -56,16 +58,26 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
     criteria: [{ text: "核对结果", evidence: "#5 链接有效", verified: true }],
   };
   const prefix = `/api/plugins/${PROJECT_PLUGIN_ID}/`;
+  const sent: string[] = [];
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
-    if (url.origin !== "http://localhost" || route.request().method() !== "GET") return route.abort();
+    if (url.origin !== "http://localhost") return route.abort();
+    if (route.request().method() === "POST") {
+      sent.push(url.pathname);
+      return route.fulfill({ json: {} });
+    }
+    if (route.request().method() !== "GET") return route.abort();
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: '<!doctype html><div id="root"></div>' });
     for (const ext of ["css", "js"]) {
       if (url.pathname === prefix + "ui/ui/workbench." + ext) {
         return route.fulfill({ path: `plugins/${PROJECT_PLUGIN_ID}/ui/workbench.${ext}` });
       }
     }
-    if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project] } });
+    if (url.pathname === prefix + "api/projects") return route.fulfill({ json: { items: [project,
+      { ...project, id: "idle", title: "已检查链接", status: "idle", blocker: "", watch_status: "正在关注 3 条 Git 动态" },
+      { ...project, id: "running", title: "运行项目", status: "running", blocker: "" },
+      { ...project, id: "old", title: "旧项目", status: "archived", blocker: "" },
+    ] } });
     if (url.pathname === prefix + "api/projects/alpha") return route.fulfill({ json: project });
     if (url.pathname === prefix + "api/projects/alpha/owner-route") return route.fulfill({ json: {
       revision: 0, override: null, effective_effort: "high",
@@ -84,6 +96,39 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.goto("http://localhost/");
   await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css"))!.text });
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js"))!.text });
+  const overflow = () => page.evaluate(() => [...document.querySelectorAll(
+    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-owner, .pr-log, .pr-compose, .pr-inbox, .pr-list, .pr-row, .pr-row-hit, .pr-confirm, .pr-batch-bar, dialog",
+  )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("整理").waitFor();
+  for (const width of [1280, 320, 540]) {
+    await page.setViewportSize({ width: width === 320 ? width : 1280, height: width === 320 ? 620 : 820 });
+    await page.evaluate(w => {
+      document.documentElement.dataset.resolvedTheme = w === 320 ? "dark" : "light";
+      document.querySelector<HTMLElement>(".workspace")!.style.cssText = w === 540 ? "flex:none;width:540px" : "";
+    }, width);
+    assert.deepEqual(await overflow(), []);
+    assert.equal(await page.locator("button button").count(), 0);
+    const quick = button("归档 已检查链接");
+    const box = (await quick.boundingBox())!;
+    assert.ok(box.width >= 40 && box.height >= 40);
+    await quick.click();
+    await button("确认归档").waitFor();
+    assert.deepEqual(await overflow(), []);
+    await button("取消").click();
+    await page.locator(".pr-archive summary").click();
+    await button("恢复 旧项目").click();
+    assert.deepEqual(await overflow(), []);
+    await button("取消").click();
+    await page.locator(".pr-archive summary").click();
+    await button("整理").click();
+    await button("选本轮结束 (1)").click();
+    assert.deepEqual(await overflow(), []);
+    await button("归档所选 (1)").click();
+    assert.deepEqual(await overflow(), []);
+    await button("完成").click();
+  }
+  await page.locator(".workspace").evaluate(node => node.removeAttribute("style"));
   await page.getByText(project.title, { exact: true }).click();
   await page.getByText("请提供发布时间。").waitFor();
   await page.locator(".pr-track-line").getByText("CI 失败").waitFor();
@@ -98,16 +143,25 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   assert.equal(await overview.getByText("internal").count(), 0);
   await overview.getByText("最近动态").click();
   await page.getByText("请检查失败的测试").waitFor();
-  const overflow = () => page.evaluate(() => [...document.querySelectorAll(
-    ".pr-root, .pr-panes, .pr-work, .pr-head, .pr-owner, .pr-log, .pr-compose, .pr-inbox, dialog",
-  )].filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
   const background = () => page.locator(".pr-root").evaluate(node => getComputedStyle(node).backgroundColor);
   await page.getByRole("button", { name: "引用助手回复" }).click();
   const input = page.getByLabel("项目消息");
   await input.fill("核实反馈");
   await input.press("Shift+Enter");
   assert.ok((await input.inputValue()).includes("\n"));
-  await page.getByRole("button", { name: "取消引用" }).click();
+  const supportsInput = readFileSync(path.join(frontend, "src/plugin-views/host-bridge.ts"), "utf8").includes("trustedInput");
+  const normal = prefix + "api/projects/alpha/messages";
+  const trusted = supportsInput ? `/api/session-input/${PROJECT_PLUGIN_ID}/projects/alpha/messages` : normal;
+  const command = "查阅 codex://threads/01a22222-1122-7788-8888-012345678abc";
+  for (const method of ["quoted", "enter", "click"]) {
+    await input.fill(command);
+    const response = page.waitForResponse(r => r.request().method() === "POST");
+    if (method === "click") await page.getByRole("button", { name: "发送", exact: true }).click();
+    else await input.press("Enter");
+    await response;
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".pr-compose textarea")?.value === "");
+  }
+  assert.deepEqual(sent, [normal, trusted, trusted]);
   await page.getByRole("button", { name: "编辑文档" }).click();
   await page.getByRole("button", { name: "预览", exact: true }).click();
   await page.locator(".pr-document .md-h").waitFor();
@@ -159,6 +213,18 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.setViewportSize({ width: 360, height: 680 });
   await page.locator(".workspace").evaluate(node => node.removeAttribute("style"));
   await page.getByRole("button", { name: "返回项目列表" }).click();
+  project.waiting_for_check = true;
+  project.checks = [{ operation_id: "write", execution_id: "turn", label: "更改 Git 关注",
+    location: "Git 关注列表", message: "核对 " + "a".repeat(150), created_at: project.updated_at }];
+  await page.setViewportSize({ width: 320, height: 620 });
+  await page.getByText(project.title, { exact: true }).click();
+  await button("核对操作").click();
+  await button("已核对并继续").waitFor();
+  assert.deepEqual(await overflow(), []);
+  await button("稍后核对").click();
+  await button("核对操作").waitFor();
+  await button("返回项目列表").click();
+  await page.setViewportSize({ width: 360, height: 680 });
   await page.getByRole("button", { name: "新建项目" }).click();
   await page.getByLabel("项目目标").fill("核对链接");
   assert.deepEqual(await overflow(), []);

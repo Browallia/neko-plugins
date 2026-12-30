@@ -297,9 +297,71 @@ def test_pause_resume_archive_and_forge_receipts(project):
         store.update(pid, models.Update(expected_revision=4, action="resume"))
     with pytest.raises(HTTPException):
         store.enqueue(pid, rid(), "user", "拒绝")
+    assert archived["archived_at"] == archived["updated_at"]
+    restore = models.Update(expected_revision=4, action="unarchive")
+    for change, owner in [(restore, True), (restore.model_copy(update={"expected_revision": 3}), False),
+                          (restore.model_copy(update={"document": "覆盖"}), False),
+                          (restore.model_copy(update={"announce": "milestone"}), False)]:
+        with pytest.raises(HTTPException) as error:
+            store.update(pid, change, owner=owner)
+        assert error.value.status_code == 409
+    restored, receipts = store.update(pid, restore)
+    assert restored["status"] == "idle" and restored["revision"] == 5
+    assert not receipts and "archived_at" not in restored
+    assert [m["status"] for m in store.messages(pid)] == ["archived", "archived"]
+    assert not store.claim(pid) and not store.recover()
+    with pytest.raises(HTTPException) as error:
+        store.update(pid, models.Update(expected_revision=5, action="unarchive"))
+    assert error.value.status_code == 409
 
 
-def test_decision_and_forge_projection_use_host_inbox(root):
+def test_batch_archive_route_and_running_guards(project, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    store, models = project.store, project.models
+    app = FastAPI()
+    app.include_router(project.api.router)
+    monkeypatch.setattr(project.runtime, "changed", lambda *args, **kwargs: None)
+    monkeypatch.setattr(project.forge, "settle", lambda *args: None)
+    good, other, stale, task = [store.create(models.Create(goal=str(i)), "forge")["id"] for i in range(4)]
+    running, paused = [store.create(models.Create(goal=str(i)), "user")["id"] for i in range(2)]
+    store.claim(paused)
+    store.update(paused, models.Update(expected_revision=1, action="pause"))
+    store.update(stale, models.Update(expected_revision=1, title="新标题"))
+    monkeypatch.setattr(store, "tasks", lambda pid: [{"id": 1, "status": "queued"}] if pid == task else [])
+    with TestClient(app) as client:
+        def post(ids):
+            return client.post("/projects/archive", json={"items": [
+                {"project_id": pid, "expected_revision": 2 if pid == paused else 1} for pid in ids
+            ]})
+
+        for ids in ([], [good, good], [str(i) for i in range(51)]):
+            assert post(ids).status_code == 422
+        assert post([good]).json() == {"archived": [good], "skipped": []}
+        result = post([good, running, task, paused, stale, other]).json()
+        assert result["archived"] == [good, other] and store.read(good)["revision"] == 2
+        assert [(s["project_id"], s["reason"]) for s in result["skipped"]] == [
+            (running, "running"), (task, "running"), (paused, "running"), (stale, "conflict")
+        ]
+        assert store.read(stale)["status"] == "idle"
+        assert store.messages(paused)[0]["status"] == "running"
+
+        # Incoming messages do not change the document revision.
+        late = store.create(models.Create(goal="归档前收到消息"), "forge")["id"]
+        original = store.detail
+
+        def enqueue_after_read(snapshot):
+            detail = original(snapshot)
+            store.enqueue(late, rid(), "user", "请继续")
+            return detail
+
+        monkeypatch.setattr(store, "detail", enqueue_after_read)
+        assert post([late]).json()["skipped"][0]["reason"] == "running"
+        assert store.messages(late)[0]["status"] == "queued"
+
+
+def test_decision_and_forge_projection_use_host_inbox(legacy_owner, root):
     async def run():
         manager = await new_host(root)
         try:
@@ -345,7 +407,7 @@ def test_decision_and_forge_projection_use_host_inbox(root):
     asyncio.run(run())
 
 
-def test_project_card_is_compact_and_preserves_host_link(root):
+def test_project_card_is_compact_and_preserves_host_link(legacy_owner, root):
     async def run():
         manager = await new_host(root)
         try:
@@ -474,8 +536,11 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
         "control_project",
         "update_project",
         "follow_git",
+        "follow_git_task",
         "follow_project",
         "read_codex_session",
+        "link_codex_session",
+        "read_codex_session_legacy",
     }
     assert tools["create_project"]["required"] == ["goal"]
     assert "action" not in tools["update_project"]["properties"]
@@ -506,7 +571,16 @@ def test_mcp_and_manifest_share_only_project_tools(tmp_path):
     listing, rejected = [json.loads(line)["result"] for line in output.splitlines()]
     # A desktop MCP call cannot authorize a PA continuation.
     tools.pop("follow_project")
-    tools.pop("read_codex_session")
+    declared = {t["name"]: t for t in manifest["tools"]}
+    for name, risk, effect in [("read_codex_session", "L0", "none"), ("link_codex_session", "L1", "write")]:
+        assert declared[name]["owner_binding"] == {"id": "project_id"}
+        assert (declared[name]["risk_level"], declared[name]["side_effect"]) == (risk, effect)
+        tools.pop(name)
+    assert declared["read_codex_session_legacy"]["risk_level"] == "L2"
+    tools.pop("read_codex_session_legacy")
+    assert declared["follow_git"]["risk_level"] == "L0"
+    assert declared["follow_git_task"]["risk_level"] == "L1"
+    assert tools.pop("follow_git_task")["properties"]["continue_work"]["enum"] == [True]
     tools["follow_git"]["properties"].pop("continue_work")
     assert {t["name"]: t["inputSchema"] for t in listing["tools"]} == tools
     assert rejected["isError"]
@@ -639,9 +713,13 @@ def test_codex_legacy_history_checks_identity_and_paginates(project, tmp_path, m
 
 
 def test_main_link_and_project_read_use_real_host_tools(root, monkeypatch):
+    from conftest import wait_for_approval
+
+    from backend.agent.tools import execute_tool
     from backend.core import config
     from backend.plugins import manager
-    from backend.runtime import runners
+    from backend.safety.broker import get_approval_broker
+    from backend.safety.policy import SafetyContext, safety_context
     from neko_plugin_sdk import RunnerResult
 
     sid, other = codex_fixture(root, monkeypatch)
@@ -655,37 +733,106 @@ def test_main_link_and_project_read_use_real_host_tools(root, monkeypatch):
         await kwargs["on_delta"]("正在核对")
         started.set()
         await finish.wait()
+        for name in ("read_codex_session", "link_codex_session"):
+            forged = dict(project_id="another", session_id=sid)
+            if name == "link_codex_session":
+                forged["expected_revision"] = 1
+            outcomes.append(await lead.invoke(name, forged, rid()))
         for ref in (sid, other):
             outcomes.append(await lead.invoke("inspect_project", {"codex_session_id": ref}, ref))
         return RunnerResult("收到")
 
-    monkeypatch.setattr(runners, "run_subtask", model)
+
+    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
 
     async def run():
         previous = manager.host()
         host = await new_host(root)
+        host.runtime_executor = model
         manager.set_host(host)
         try:
             plugin = await enable(host, DEV_PROJECTS)
-            result = await plugin.invoke_tool("read_codex_session", {"codex_session_id": sid})
-            assert result["ok"] and result["messages"], result
-            item = await plugin.invoke_tool("create_project", {"goal": "参考历史"})
+
+            async def main_call(text, name, **args):
+
+                with storage.database() as db:
+                    mid = db.execute(
+                        "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',CURRENT_TIMESTAMP,0)",
+                        (text,),
+                    ).lastrowid
+                ctx = SafetyContext(message_id=mid, user_message_id=mid)
+                turn = {"id": mid}
+
+                async def invoke(tool, params):
+                    with safety_context(ctx):
+                        ok, result, _, _ = await asyncio.to_thread(
+                            execute_tool, f"plugin__{DEV_PROJECTS}__{tool}", params, turn,
+                            request_approval=lambda *args: None if tool == "link_codex_session" else pytest.fail("unexpected approval"))
+                    assert ok, result
+                    return result
+
+                result = await invoke(name, args)
+                assert await invoke(name, args) == result
+                if name == "read_codex_session":
+                    older = await invoke(name, dict(args, before=result["next_before"]))
+                    texts = [m["text"] for m in older["messages"] + result["messages"][:-1]]
+                    assert texts == [f"question {i}" for i in range(15)]
+                return result
+
+            scoped = hasattr(plugin.ctx.runtime, "require_codex_session_access")
+            if not scoped:
+                for name in ("read_codex_session", "link_codex_session"):
+                    args = {"session_id": sid}
+                    if name == "link_codex_session":
+                        args.update(project_id="example", expected_revision=1)
+                    denied = await plugin.invoke_tool(name, args)
+                    assert denied["status"] == 403 and "更新" in denied["error"]
+                tool = f"plugin__{DEV_PROJECTS}__read_codex_session_legacy"
+                with storage.database() as db:
+                    mid = db.execute(
+                        "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',CURRENT_TIMESTAMP,0)",
+                        ("查阅 Codex 会话 " + sid,),
+                    ).lastrowid
+                with safety_context(SafetyContext(message_id=mid, user_message_id=mid)):
+                    call = asyncio.create_task(asyncio.to_thread(
+                        execute_tool, tool, {"codex_session_id": sid}, {"id": mid}))
+                approval = await wait_for_approval(tool, "main")
+                assert approval["risk_level"] == "L2"
+                await asyncio.to_thread(get_approval_broker().resolve, approval["id"], "once")
+                ok, result, _, _ = await asyncio.wait_for(call, timeout=5)
+                assert ok and "question 14" in str(result), result
+            else:
+                result = await main_call("查阅 codex://threads/" + sid, "read_codex_session", session_id=sid)
+                assert "question 14" in str(result), result
+            from backend.runtime import session_input
+
+            body = {"goal": "参考历史", "request_id": rid()}
+            with session_input.incoming(host.get(DEV_PROJECTS), body, []):
+                item = await plugin.invoke_tool("create_project", body)
             await asyncio.wait_for(started.wait(), 5)
             pid = item["id"]
             module = importlib.import_module(plugin.__class__.__module__)
             assert module.api.room(pid)["active"]["preview"] == "正在核对"
-            linked = await plugin.invoke_tool("read_codex_session", {
-                "codex_session_id": sid, "project_id": pid, "expected_revision": item["revision"],
-            })
-            assert linked["ok"] and linked["linked"], linked
+            if scoped:
+                linked = await main_call(f"把 Codex 会话 {sid} 关联到项目 {pid}", "link_codex_session",
+                                         session_id=sid, project_id=pid, expected_revision=item["revision"])
+                assert linked["linked"] and linked["revision"] == item["revision"] + 1 and linked["messages"]
+            else:
+                linked = await plugin.invoke_tool("read_codex_session_legacy", {
+                    "codex_session_id": sid, "project_id": pid, "expected_revision": item["revision"],
+                })
+                assert linked["ok"] and linked["linked"], linked
+            assert module.store.read(pid)["codex_sessions"] == [sid]
             finish.set()
             async with asyncio.timeout(6):
                 while module.api.room(pid)["status"] == "running":
                     await asyncio.sleep(.02)
             assert module.api.room(pid)["active"] is None
             assert "正在核对" not in str(module.store.messages(pid))
-            assert outcomes[0]["ok"] and outcomes[0]["data"]["messages"], outcomes
-            assert not outcomes[1]["ok"]
+            assert len(outcomes) == 4
+            assert not outcomes[0]["ok"] and not outcomes[1]["ok"]
+            assert outcomes[2]["ok"] and outcomes[2]["data"]["messages"], outcomes
+            assert not outcomes[3]["ok"]
         finally:
             finish.set()
             manager.set_host(previous)
@@ -711,7 +858,6 @@ def test_watch_health_is_live_and_not_part_of_the_document(project):
 def test_stop_is_scoped_to_active_message(root, monkeypatch):
     from backend.core import config
     from backend.plugins import manager
-    from backend.runtime import runners
     from neko_plugin_sdk import RunnerResult
 
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
@@ -723,9 +869,12 @@ def test_stop_is_scoped_to_active_message(root, monkeypatch):
         await cancel.wait()
         return RunnerResult("不应出现")
 
+    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
+
     async def run():
         previous = manager.host()
         host = await new_host(root)
+        host.runtime_executor = model
         manager.set_host(host)
         try:
             plugin = await enable(host, DEV_PROJECTS)
@@ -751,7 +900,6 @@ def test_stop_is_scoped_to_active_message(root, monkeypatch):
             manager.set_host(previous)
             await host.close()
 
-    monkeypatch.setattr(runners, "run_subtask", model)
     asyncio.run(run())
 
 
@@ -811,11 +959,11 @@ def test_owner_api_and_migration(project, owner):
     assert first["revision"] == 0 and first["mode"] == "global"
     assert first["resolved"] == owner.default and owner.calls == [{}]
     assert client.get("/projects/owner-models").json()["items"] == first["items"]
-    assert {r["provider"] for r in first["items"]} == {"codex", "unknown-plugin"}
+    assert {r["provider"] for r in first["items"]} == set(owner.routes)
     other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
     before = store.read(pid)
     for invalid in [{}, {"route": dict(OWNER_PAIR, effort="unsupported")},
-                    {"route": dict(OWNER_PAIR, provider="claude", model="x")},
+                    {"route": dict(OWNER_PAIR, provider="claude", model="missing")},
                     {"route": dict(OWNER_PAIR, model="Model-A")}]:
         assert client.patch(path, json=dict(expected_revision=0, **invalid)).status_code == 422
     body = dict(expected_revision=0, route=OWNER_PAIR)
@@ -1107,7 +1255,8 @@ def test_owner_catalog_isolates_bad_entries_and_accepts_custom_provider(project,
     pair = {"provider": "custom", "model": "chat"}
     status = project.api.owner_route(owner.pid)
     assert [(item["provider"], item["model"]) for item in status["items"]] == [
-        ("codex", "default"), ("codex", OWNER_PAIR["model"]), ("unknown-plugin", "x"), ("custom", "chat")
+        ("codex", "default"), ("codex", OWNER_PAIR["model"]), ("claude", "x"), ("agy", "x"),
+        ("dsh", "x"), ("unknown-plugin", "x"), ("custom", "chat")
     ]
     change = project.models.OwnerRouteChange(expected_revision=0, route=pair)
     assert project.api.set_owner_route(owner.pid, change)["override"] == pair
@@ -1305,3 +1454,306 @@ def test_deferred_turn_retries_same_thread_without_reordering_project(project, o
         assert len(store.messages(pid)) == 4
 
     asyncio.run(run())
+
+
+def test_codex_scoped_commands(project, tmp_path, monkeypatch):
+    sid, other = codex_fixture(tmp_path, monkeypatch)
+    store = project.store
+    a, b = [store.create(project.models.Create(goal=g), "user")["id"] for g in ("A", "B")]
+    grants = set()
+    caller = "main"
+    monkeypatch.setattr(RuntimeExecutionPort, "caller_owner", lambda self: caller)
+
+    def require(self, session_id, *, operation, project_id):
+        if (caller, session_id, operation, project_id) not in grants:
+            raise PermissionError
+
+    monkeypatch.setattr(RuntimeExecutionPort, "require_codex_session_access", require, raising=False)
+    reads = []
+    original = project.api.codex_history.read
+
+    def track(*args, **kwargs):
+        reads.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(project.api.codex_history, "read", track)
+
+    def invoke(operation, pid=None, ref=sid, **args):
+        if pid:
+            args["project_id"] = pid
+        return asyncio.run(project.api.command(operation + "_codex_session", dict(args, session_id=ref)))
+
+    grants.add((caller, sid, "read", None))
+    page = invoke("read", ref=sid.upper())
+    earlier = invoke("read", before=page["next_before"])
+    assert len(earlier["messages"]) == 6 and not any(m in page["messages"] for m in earlier["messages"])
+    with pytest.raises(HTTPException):
+        invoke("link", a, expected_revision=1)
+    with pytest.raises((HTTPException, ValidationError)):
+        invoke("read", a, expected_revision=1)
+    with pytest.raises((HTTPException, ValidationError)):
+        invoke("read", approved=True)
+    assert store.read(a)["codex_sessions"] == []
+    caller = f"{DEV_PROJECTS}/{a}"
+    grants.add((caller, sid, "read", a))
+    assert invoke("read", a) == page
+    assert not store.read(a)["codex_sessions"]
+    for pid, ref in [(b, sid), (a, other), (None, sid)]:
+        with pytest.raises(HTTPException):
+            invoke("read", pid, ref)
+    assert reads == [sid] * 3
+    grants.add((caller, sid, "link", a))
+    for _ in range(2):
+        result = invoke("link", a, expected_revision=1)
+        assert result["linked"] and result["revision"] == 2 and result["messages"] == page["messages"]
+    assert reads == [sid] * 5
+    caller = f"{DEV_PROJECTS}/{b}"
+    with pytest.raises(HTTPException):
+        invoke("read", b)
+    caller = "main"
+    grants.add((caller, sid, "link", b))
+    assert invoke("link", b, expected_revision=1)["revision"] == 2
+    assert store.read(a)["codex_sessions"] == store.read(b)["codex_sessions"] == [sid]
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_codex_concurrent_append(project, tmp_path, monkeypatch, same):
+    from threading import Barrier
+
+    sid, other = codex_fixture(tmp_path, monkeypatch)
+    store = project.store
+    pid = store.create(project.models.Create(goal="并发"), "user")["id"]
+    barrier = Barrier(2)
+    original = project.api.codex_history.read
+
+    def synced(*args, **kwargs):
+        page = original(*args, **kwargs)
+        barrier.wait(timeout=3)
+        return page
+
+    monkeypatch.setattr(project.api.codex_history, "read", synced)
+    monkeypatch.setattr(RuntimeExecutionPort, "require_codex_session_access", lambda *a, **k: None, raising=False)
+
+    def link(ref):
+        try:
+            return asyncio.run(project.api.command("link_codex_session", dict(
+                project_id=pid, session_id=ref, expected_revision=1)))["revision"]
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(link, (sid, sid if same else other))) == [2, 2 if same else 409]
+    item = store.read(pid)
+    assert item["revision"] == 2 and len(item["codex_sessions"]) == 1
+    monkeypatch.setattr(project.api.codex_history, "read", original)
+    with project.host.database(True) as db:
+        links = [sid] + [rid() for _ in range(11)]
+        content = store.project_content(store.load(db, pid))
+        db.execute("UPDATE projects SET content=?", (store.encode(dict(content, codex_sessions=links)),))
+    assert link(sid) == 2
+    with pytest.raises(HTTPException) as full:
+        asyncio.run(project.api.command("link_codex_session", dict(
+            project_id=pid, session_id=other, expected_revision=2)))
+    assert full.value.status_code == 422
+    store.update(pid, project.models.Update(expected_revision=2, action="archive"))
+    with project.host.database(True) as db:
+        content = store.project_content(store.load(db, pid))
+        content["archived_at"] = "2026-01-01T00:00:00Z"
+        db.execute("UPDATE projects SET content=? WHERE id=?", (store.encode(content), pid))
+    assert link(sid) == 409
+    assert store.read(pid)["archived_at"] == content["archived_at"]
+
+
+@pytest.mark.parametrize("change", ["revoke", "unlink", "archive", "pause"])
+def test_codex_inflight_change_discards_page(project, tmp_path, monkeypatch, change):
+    sid, _ = codex_fixture(tmp_path, monkeypatch)
+    store = project.store
+    pid = store.create(project.models.Create(goal="核验权限"), "user")["id"]
+    allowed = True
+
+    def require(*args, **kwargs):
+        if not allowed:
+            raise PermissionError
+
+    monkeypatch.setattr(RuntimeExecutionPort, "require_codex_session_access", require, raising=False)
+    if change == "unlink":
+        store.update(pid, project.models.Update(expected_revision=1, codex_sessions=[sid]))
+    original = project.api.codex_history.read
+
+    def changed(*args, **kwargs):
+        nonlocal allowed
+        page = original(*args, **kwargs)
+        if change == "revoke":
+            allowed = False
+        elif change == "unlink":
+            store.update(pid, project.models.Update(expected_revision=2, codex_sessions=[]))
+        else:
+            store.update(pid, project.models.Update(expected_revision=1, action=change))
+        return page
+
+    monkeypatch.setattr(project.api.codex_history, "read", changed)
+    with pytest.raises(HTTPException) as denied:
+        if change == "unlink":
+            project.api.linked_history(pid, sid)
+        else:
+            asyncio.run(project.api.command("link_codex_session", dict(
+                project_id=pid, session_id=sid, expected_revision=1)))
+    assert denied.value.status_code in (403, 409)
+    assert not store.read(pid)["codex_sessions"]
+
+
+def test_codex_capability_revocation_is_visible_to_room(project, tmp_path, monkeypatch):
+    sid, _ = codex_fixture(tmp_path, monkeypatch)
+    pid = project.store.create(project.models.Create(goal="撤权"), "user")["id"]
+    project.store.update(pid, project.models.Update(expected_revision=1, codex_sessions=[sid]))
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
+    assert not project.api.room(pid).get("codex_access_denied")
+
+    def deny(self):
+        raise PermissionError
+
+    monkeypatch.setattr(RuntimeExecutionPort, "codex_history_home", deny)
+    assert project.api.room(pid)["codex_access_denied"]
+    with pytest.raises(HTTPException) as denied:
+        project.api.linked_history(pid, sid)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.skipif(not hasattr(RuntimeExecutionPort, "require_codex_session_access"), reason="旧版宿主只支持逐次审批")
+@pytest.mark.parametrize("instant", [False, True])
+def test_codex_project_grant_and_forwarded_text(root, monkeypatch, instant):
+    if instant and not hasattr(RuntimeExecutionPort, "live_session"):
+        pytest.skip("requires live input")
+    if not instant:
+        monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
+    import httpx
+    from fastapi import FastAPI
+
+    from backend.api.plugins import router
+    from backend.api.versioned_static import VersionedStaticFiles
+    from backend.core import config
+    from backend.plugins import manager
+    from backend.runtime import session_input
+    from neko_plugin_sdk import RunnerResult
+
+    sid, other = codex_fixture(root, monkeypatch)
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    results = asyncio.Queue()
+    unlinked = asyncio.Event()
+
+    async def approve_link(lead, revision):
+        from conftest import wait_for_approval
+
+        from backend.safety.broker import get_approval_broker
+
+        action = "link_codex_session"
+        task = asyncio.create_task(lead.invoke(action, {"session_id": sid, "expected_revision": revision}, rid()))
+        row = await wait_for_approval(f"plugin__{DEV_PROJECTS}__{action}", lead.context.session_key)
+        await asyncio.to_thread(get_approval_broker().resolve, row["id"], "once")
+        return await task
+
+    async def model(task, *args, **kwargs):
+        lead = task["_lead"]
+        if lead.instruction:
+            read = await lead.invoke("read_codex_session", {"session_id": sid}, rid())
+            if read["ok"]:
+                older = await lead.invoke("read_codex_session", {
+                    "session_id": sid, "before": read["data"]["next_before"],
+                }, rid())
+                assert len(older["data"]["messages"]) == 6
+            link = {"ok": False}
+            if lead.instruction == f"关联 {sid}" and read["ok"]:
+                link = await approve_link(lead, 1)
+            denied = await lead.invoke("read_codex_session", {"session_id": other}, rid())
+            await results.put((read["ok"], link["ok"], denied["ok"]))
+            if link["ok"] and lead.instruction == f"关联 {sid}":
+                await unlinked.wait()
+                retry = await approve_link(lead, 3)
+                await results.put(retry)
+        return RunnerResult("收到")
+
+
+    async def run():
+        previous = manager.host()
+        host = await new_host(root)
+        host.runtime_executor = model
+        manager.set_host(host)
+        try:
+            plugin = await enable(host, DEV_PROJECTS)
+            module = importlib.import_module(plugin.__class__.__module__)
+            if instant:
+                pid = module.store.create(module.models.Create(goal="核对项目会话"), "forge")["id"]
+                with storage.database() as db:
+                    db.execute("INSERT INTO messages(id,content,reply,archived,system_record,created_at) VALUES(7,'转达给项目','',0,0,CURRENT_TIMESTAMP)")
+            else:
+                pid = (await plugin.invoke_tool("create_project", {"goal": "核对项目会话"}))["id"]
+            app = FastAPI()
+            app.include_router(router)
+            web = root / "web"
+            web.mkdir()
+            (web / "index.html").write_text("test")
+            app.mount("/", VersionedStaticFiles(directory=web, html=True))
+            path = f"projects/{pid}/messages"
+            direct = f"/api/session-input/{DEV_PROJECTS}/{path}"
+            ordinary = f"/api/plugins/{DEV_PROJECTS}/api/{path}"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+                                         headers={"sec-fetch-site": "same-origin", "origin": "http://localhost"}) as client:
+                assert (await client.post(direct, json={"text": f"关联 {sid}", "request_id": rid()})).status_code == 403
+                await client.get("/", headers={"sec-fetch-dest": "document"})
+                for text, source, expected in [
+                    (f"查阅 codex://threads/{sid}", direct, (True, False, False)),
+                    (f"关联 {sid}", ordinary, (False, False, False)),
+                    (f"关联 {sid}", "forward", (False, False, False)),
+                    (f"另一个编号 {other}", direct, (False, False, True)),
+                    (f"从这里继续 codex://threads/{sid}", direct, (True, False, False)),
+                    (f"关联 {sid}", direct, (True, True, False)),
+                ]:
+                    body = dict(request_id=rid(), text=text)
+                    if source == "forward":
+                        with session_input.incoming(host.get(DEV_PROJECTS), body, [pid], message_id=7,
+                                                    **({"source": "neko", "reference": 7} if instant else {})):
+                            await plugin.invoke_tool("send_project_message", dict(body, project_id=pid))
+                    else:
+                        response = await client.post(source, json=body)
+                        assert response.status_code == 200, response.text
+                    assert await asyncio.wait_for(results.get(), 5) == expected
+                    if instant and not (text == f"关联 {sid}" and expected[1]):
+                        async with asyncio.timeout(3):
+                            while module.runtime.activity(pid):
+                                await asyncio.sleep(.01)
+                    assert module.store.read(pid)["codex_sessions"] == ([sid] if expected[1] else [])
+                assert module.store.read(pid)["revision"] == 2
+                response = await client.patch(f"/api/plugins/{DEV_PROJECTS}/api/projects/{pid}",
+                                              json={"codex_sessions": [], "expected_revision": 2})
+                assert response.status_code == 200
+                unlinked.set()
+                retry = await asyncio.wait_for(results.get(), 5)
+                assert not retry["ok"], retry
+                assert module.store.read(pid)["codex_sessions"] == []
+            with storage.database() as db:
+                assert not db.execute("SELECT 1 FROM approvals WHERE status='pending'").fetchone()
+        finally:
+            manager.set_host(previous)
+            await host.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["user", "neko", "decision", "task", "forge"])
+def test_followup_after_several_exchanges_keeps_earlier_limits(project, source, monkeypatch):
+    monkeypatch.setattr(project.store, "tasks", lambda pid: [])
+    store = project.store
+    pid = store.create(project.models.Create(goal="检查实现"), "neko")["id"]
+    _, msg, _ = store.claim(pid)
+    assert store.finish(msg, "done", "已接手")
+    limit = "只在本地分析，不修改代码"
+    for question in [limit, "入口在哪", "有哪些依赖", "有什么风险"]:
+        store.enqueue(pid, rid(), "user", question)
+        _, msg, _ = store.claim(pid)
+        assert store.finish(msg, "done", "已核对")
+    store.enqueue(pid, rid(), source, "继续复核入口")
+    row, msg, history = store.claim(pid)
+    prompt, messages = project.runtime.context(row, msg, history)
+    for text in (prompt, messages[-1]["content"]):
+        assert text.index(limit) < text.index("有什么风险") < text.index("继续复核入口")

@@ -1,7 +1,7 @@
 import { useCallback, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Gauge, MessageCircle } from "lucide-react";
-import { CatThinking, Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
-import { ProjectRequestError, type OwnerModel, type OwnerRoute, type TurnRoute, PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
+import { Markdown, ChatInput, SendButton, QuoteButton, QuoteBlock } from "@neko/host-ui";
+import { codexSessionId, ProjectRequestError, type OwnerModel, type OwnerRoute, type TurnRoute, PROJECT_PLUGIN_ID, readProjectDraft, saveProjectDraft, type Project, type ProjectMessage, type ProjectsClient } from "./projects-client";
 import { GitChanges } from "./project-git";
 import { type ProjectEvents, Notice, Timestamp, useSnapshot, useSubmission } from "./project-shared";
 import type { HostBridge } from "./workbench-bridge";
@@ -25,11 +25,15 @@ const messageStates = new Map([
 
 type Quote = { quoted_role: "assistant" | "user"; quoted_text: string; reply_to: number };
 const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
-  message: ProjectMessage; quote?: (value: Quote) => void; retry?: (value: string) => void;
+  message: ProjectMessage; quote?: (value: Quote) => void; retry?: (value: string, changeModel?: boolean) => void;
 }) {
   const [copied, setCopied] = useState("");
   const { role, status, text, changes } = message;
   const git = !!changes?.length;
+  const failure = message.owner_route?.failure_kind;
+  if (message.task_receipt && status === "done") return <details className="pr-message pr-original">
+    <summary>后台任务回执 · 查看原文</summary><p>{text}</p>
+  </details>;
   if (message.initial && text.length > 160) return <details className="pr-message pr-original">
     <summary>创建时的完整要求 · {messageStates.get(status) || "已接收"}</summary>
     <p>{text}</p>
@@ -43,7 +47,15 @@ const ChatMessage = memo(function ChatMessage({ message, quote, retry }: {
       请求目标 · {turnLabel(message.owner_route)}
     </small>}
     {git ? <GitChanges changes={changes} /> : status === "failed" && role === "assistant"
-      ? <details className="pr-warn"><summary>这次回复未完成 · 查看原因</summary><p>{text}</p></details>
+      ? failure ? <div className="pr-warn">
+          <p>{text}</p>
+          {retry && message.retry_text && <div className="pr-recovery">
+            <small>先核对已执行的操作。原要求会放回输入框，确认后再发送。</small>
+            {(failure === "quota_exhausted" || failure === "model_unavailable") &&
+              <button type="button" className="pr-primary" onClick={() => retry(message.retry_text!, true)}>切换模型并继续</button>}
+            <button type="button" className="pr-retry" onClick={() => retry(message.retry_text!)}>稍后重试</button>
+          </div>}
+        </div> : <details className="pr-warn"><summary>这次回复未完成 · 查看原因</summary><p>{text}</p></details>
       : role === "user" ? <p>{text}</p> : <Markdown text={text} collapsibleCodeThreshold={25} />}
     {!git && role !== "system" && <div className="pr-msg-tools">
       <button type="button" onClick={async () => {
@@ -66,7 +78,7 @@ function turnLabel(route: TurnRoute) {
   return (route.mode === "global" ? "跟随全局" : "项目指定") + " · " + modelLabel(route);
 }
 
-function OwnerSelector({ project, client }: Pick<ChatProps, "project" | "client">) {
+function OwnerSelector({ project, client, recovery }: Pick<ChatProps, "project" | "client"> & { recovery: number }) {
   const [refresh, reload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -80,6 +92,14 @@ function OwnerSelector({ project, client }: Pick<ChatProps, "project" | "client"
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  useEffect(() => {
+    if (recovery) {
+      setQuery("");
+      setOpen(true);
+      trigger.current?.focus();
+      trigger.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [recovery]);
   useEffect(() => {
     if (!open) return;
     const outside = (e: Event) => {
@@ -204,11 +224,18 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
   const [quoted, setQuoted] = useState<Quote>();
   const [stopping, setStopping] = useState<number>();
   const [failedStop, setFailedStop] = useState<number>();
+  const [milestone, setMilestone] = useState<{ id: number; title: string; detail?: string }>();
   const [stream, setStream] = useState<{ id: number; text: string }>();
   const current = status === "running" && !before ? project.active : null;
   useEffect(() => subscribe(event => {
     if (event.type === "offline" || event.type === "sync" || event.type === "server_restarting") {
       setStream(undefined);
+      setMilestone(undefined);
+    } else if (current && event.type === "plugin_event" && event.plugin_id === PROJECT_PLUGIN_ID &&
+      event.event === "project_progress" && event.payload.project_id === id &&
+      event.payload.message_id === current.message_id && typeof event.payload.title === "string") {
+      setMilestone({ id: current.message_id, title: event.payload.title.slice(0, 160),
+        detail: typeof event.payload.detail === "string" ? event.payload.detail.slice(0, 100) : undefined });
     } else if (current && event.type === "plugin_event" && event.plugin_id === PROJECT_PLUGIN_ID &&
       event.event === "project_preview" && event.payload.project_id === id &&
       event.payload.message_id === current.message_id && typeof event.payload.preview === "string") {
@@ -226,9 +253,12 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       setFailedStop(current.message_id);
     } finally { refresh(); }
   }
+  const activity = current && (milestone?.id === current.message_id ? milestone : current);
   const preview = current && (stream?.id === current.message_id ? stream.text : current.preview);
+  const [recovery, setRecovery] = useState(0);
+  const [draftReady, setDraftReady] = useState(false);
   const [draft, setDraft] = useState("");
-  const candidate = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.exec(draft)?.[0].toLowerCase();
+  const candidate = codexSessionId(draft, true);
   const [saved, setSaved] = useState(true);
   const edits = useRef(0);
   const storage = bridge?.storage;
@@ -248,7 +278,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       if (active && !edits.current) setDraft(value);
     }, () => {
       if (active && !edits.current) setSaved(false);
-    });
+    }).finally(() => { if (active) setDraftReady(true); });
     return () => { active = false; };
   }, [id, storage]);
 
@@ -267,14 +297,18 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
     if (node && follow.current) node.scrollTop = node.scrollHeight;
   }, [messages, selected, preview]);
 
-  function submit() {
+  function submit(e?: { nativeEvent: Event }) {
     if (locked || !draft.trim() || send.busy) return;
     const text = quoted
       ? "> " + (quoted.quoted_role === "user" ? "我" : "项目负责人") + "（引用）\n> " +
         quoted.quoted_text.replace(/\n/g, "\n> ") + "\n\n" + draft.trim()
       : draft.trim();
+    // Quoted messages contain text outside the editor and cannot prove direct intent.
+    const editor = input.current;
+    const userInput = !quoted && candidate && editor && e?.nativeEvent.isTrusted
+      ? { event: e.nativeEvent, editor } : undefined;
     void send.submit(text, async requestId => {
-      await client.send(id, text, requestId);
+      await client.send(id, text, requestId, userInput);
       if (!log.current) return;
       if (before) navigate();
       follow.current = true;
@@ -287,7 +321,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
 
   return <section className="pr-chat" aria-label="项目会话">
     <h3><MessageCircle aria-hidden />项目会话</h3>
-    <OwnerSelector key={id} project={project} client={client} />
+    <OwnerSelector key={id} project={project} client={client} recovery={recovery} />
     <div ref={log} className="pr-log" role="log" onScroll={event => {
       const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
@@ -300,11 +334,21 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       {messages?.length === 0 && <p className="pr-empty">{locked ? "暂无消息" : "可以在这里给项目负责人补充要求。"}</p>}
       {messages?.map(message => <ChatMessage key={message.id} message={message}
         quote={locked || send.busy ? undefined : quote}
-        retry={locked || send.busy || draft ? undefined : edit} />)}
+        retry={locked || send.busy || draft || !draftReady || quoted || current || project.waiting_for_check
+          ? undefined : (text, changeModel) => {
+            edit(text);
+            if (changeModel) setRecovery(n => n + 1);
+            else input.current?.focus();
+          }} />)}
       {current && <article className="pr-message pr-live" aria-live="off">
-        <CatThinking key={current.message_id} since={current.started_at} liveStatus={current.title}
-          stop={stop} stopping={stopping === current.message_id} />
-        {preview && <p>{preview}</p>}
+        <div className="pr-meta">
+          <span role="status">{activity?.title || "正在核对你的要求"}</span>
+          <button type="button" className="pr-retry" onClick={stop} disabled={stopping === current.message_id}>
+            {stopping === current.message_id ? "正在停止" : "停止回复"}
+          </button>
+        </div>
+        {activity?.detail && <details><summary>执行详情</summary>{activity.detail}</details>}
+        {preview && <Markdown text={preview} collapsibleCodeThreshold={25} />}
       </article>}
     </div>
     <div className="pr-bottom">
@@ -317,13 +361,18 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
         : !ChatInput || !SendButton ? <Notice text="请先更新 Neko，再使用新版项目会话。" /> : <>
           {candidate && /codex|gpt|会话/i.test(draft) && !project.codex_sessions?.includes(candidate) &&
             <button type="button" disabled={send.busy} onClick={() => linkSession(candidate)}>
-              关联此 Codex 会话 · {candidate.slice(0, 8)}…
+              关联此 Codex 会话到「{project.title}」 · {candidate.slice(0, 8)}…
             </button>}
           {quoted && <div className="pr-quoted"><QuoteBlock value={quoted} />
             <button disabled={send.busy} onClick={() => setQuoted(undefined)}>取消引用</button></div>}
           <div className="pr-compose">
-            <ChatInput input={input} aria-label="项目消息" placeholder="给项目负责人发消息…"
-              draft={draft} submit={submit} readOnly={send.busy} onChange={e => edit(e.target.value)} />
+            <ChatInput input={input} aria-label="项目消息" placeholder={current && project.live_input ? "补充或更正要求，负责人会立即接收…" : "给项目负责人发消息…"}
+              draft={draft} submit={submit} onKeyDown={e => {
+                if (e.key === "Enter" && !e.shiftKey && !e.defaultPrevented) {
+                  e.preventDefault();
+                  submit(e);
+                }
+              }} readOnly={send.busy} onChange={e => edit(e.target.value)} />
             <SendButton className="pr-primary" disabled={send.busy || !draft.trim()} onClick={submit} />
           </div>
         </>}

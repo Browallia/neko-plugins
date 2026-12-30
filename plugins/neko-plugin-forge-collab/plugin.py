@@ -379,6 +379,10 @@ class ForgeCollabPlugin(PluginBase):
             ]
         delivery_id = uuid4().hex
         payload["delivery_id"] = delivery_id
+        if target_id.startswith("project:"):
+            payload["project_id"] = target_id.removeprefix("project:")
+            refs = {item.get("followup_id") for item in payload["changes"]}
+            payload["followup_id"] = refs.pop() if len(refs) == 1 else None
 
         def fits():
             return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
@@ -418,6 +422,9 @@ class ForgeCollabPlugin(PluginBase):
         if status == "archived" and data.get("event_keys") == [] and not data.get("delivery_id"):
             # Explicit project lifecycle broadcast, independent of any batch.
             await asyncio.to_thread(self.store.archive_target, target_id)
+            self._invalidate_digest()
+        elif status == "unarchived" and data.get("event_keys") == [] and not data.get("delivery_id"):
+            await asyncio.to_thread(self.store.unarchive_target, target_id)
             self._invalidate_digest()
         elif status in {"missing", "accepted", "done", "failed", "unavailable", "archived"} and await asyncio.to_thread(
             self.store.settle_delivery, target_id, keys, data.get("delivery_id"), status

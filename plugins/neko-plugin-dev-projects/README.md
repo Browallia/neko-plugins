@@ -12,7 +12,7 @@
 
 ## 项目审批与 Git 协作
 
-Neko v1.8.1 会对项目负责人发起的文档写入、Git 关注等操作执行宿主审批；拒绝不会应用变更。同一仓库同一基线的代码写任务由宿主排队，不同仓库仍可并行。
+更新项目资料和增删普通 Git 关注无需逐次确认。要求负责人收到匹配动态后自动继续工作时，仍需确认。Neko 1.8.1 和 1.8.2 仅支持接收动态，自动继续需要支持交办确认的宿主。若上次操作结果不明，项目页会显示「核对操作」。请先查看实际变化，再继续处理排队消息。同一仓库同一基线的代码写任务由宿主排队，不同仓库仍可并行。
 
 启用「Git 协作」后，已有 GitLab / GitHub 关注、合并请求评审反馈、检查结果与合并动态仍进入原项目会话。关注状态和回执通过插件间事件同步，不会把外部评论当作用户授权，也不会因重复轮询重跑同一变化。
 
@@ -75,7 +75,7 @@ env_vars = ["NEKO_AGENT_URL", "NEKO_AGENT_TOKEN"]
 
 与桌面协议桥使用同样的回环地址与令牌配置。桥仅在客户端启动后处理逐行 JSON-RPC，不保存项目副本，不重试写请求。
 
-调用 `tools/list` 查看工具参数。用 `create_project` 创建项目，`list_projects` 查询项目，`inspect_project` 获取详情。使用 `send_project_message` 追加要求。用 `update_project` 更新文档，`control_project` 暂停、恢复或归档项目。修改时提供当前 `expected_revision`，遇到 HTTP 409 请先重新读取项目。重试创建或发消息时复用同一 UUID `request_id`。
+调用 `tools/list` 查看工具参数。用 `create_project` 创建项目，`list_projects` 查询项目，`inspect_project` 获取详情。使用 `send_project_message` 追加要求。用 `update_project` 更新文档，`control_project` 暂停项目、继续运行、归档或恢复已归档项目。修改时提供当前 `expected_revision`，遇到 HTTP 409 请先重新读取项目。重试创建或发消息时复用同一 UUID `request_id`。
 
 ## 本地接口
 
@@ -83,7 +83,9 @@ env_vars = ["NEKO_AGENT_URL", "NEKO_AGENT_TOKEN"]
 
 - `GET` 列出项目，任务只含编号和状态。`POST` 提交 `goal`、`request_id`，可附 `title`、`document` 和工作目录列表 `workdirs`。
 - `GET /{id}?workdir=绝对路径` 按需查看指定目录和直接子目录，结果不含会话和文件内容。主会话可用 `update_project` 和最新的 `expected_revision` 整体替换 `workdirs`，传空列表解除全部关联。
-- `GET /{id}` 读取项目和任务。`PATCH /{id}` 提交 `expected_revision` 和要修改的字段，或 `action`（`pause`、`resume`、`archive`）。遇到 409 先重读，不能直接覆盖。
+- `GET /{id}` 读取项目和任务。`PATCH /{id}` 提交 `expected_revision` 和要修改的字段，或 `action`（`pause`、`resume`、`archive`、`unarchive`）。恢复已归档项目时只传版本和动作。遇到 409 先重读，不能直接覆盖。
+- 列表支持行内归档和恢复。「整理」使用 `POST /archive` 批量归档。`items` 包含 1 至 50 个不同项目，每项提供 `project_id` 和 `expected_revision`。返回的 `archived` 包含已归档的项目编号，`skipped` 逐项说明哪些项目正在运行或有变化。
+- 归档会停止 Git 关注，未处理的消息不再回复，已派发的后台任务不会自动停止。恢复后可继续对话和编辑文档，旧消息不会重新处理，Git 关注需要重新添加。
 - `GET /{id}/messages` 返回本项目的会话。`POST /{id}/messages` 提交 `text` 和 `request_id`。每次请求生成一个 UUID，重试同一次创建或发消息时使用原编号。
 
 如需独立的本机 MCP 客户端，可用 Node 24 启动插件目录中的 `mcp_bridge.mjs`。通过进程环境提供回环地址 `NEKO_AGENT_URL` 和 `NEKO_AGENT_TOKEN`，不要把令牌放进启动参数。仅在可信的个人客户端使用，不要挂载到执行任务的进程中。

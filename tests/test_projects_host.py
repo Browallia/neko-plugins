@@ -25,7 +25,7 @@ def check_card(result, pid):
     return view
 
 
-def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
+def test_workbench_and_tools_share_the_real_host(legacy_owner, root, monkeypatch):
     monkeypatch.setenv("HOME", str(root))
     monkeypatch.setenv("CODEX_HOME", str(root / "codex"))
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "tiny")
@@ -270,7 +270,7 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-def test_project_input_dispatch_and_receipt_without_linked_directory(root, monkeypatch, grouped):
+def test_project_input_dispatch_and_receipt_without_linked_directory(legacy_owner, root, monkeypatch, grouped):
     """Real HTTP, main tools, owner queue, worktree and receipt. Stub only inference."""
     import subprocess
     from pathlib import Path
@@ -332,6 +332,7 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
 
     async def run():
         host = await new_host(root)
+        host.runtime_executor = model
         previous = manager.host()
         manager.set_host(host)
         try:
