@@ -518,3 +518,49 @@ def test_gateway_change_publishes_raw_fallback_once(root, monkeypatch, change):
             await host.close()
 
     asyncio.run(run())
+
+
+def test_tunnel_redacts_secrets_before_truncation_and_drains_tasks_on_unload(root):
+    async def run():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            plugin.ctx.secrets = {"origin_gateway_secret": GATEWAY_SECRET}
+            # Secret spanning the 512-char truncation boundary must be redacted BEFORE truncation.
+            secret_prefix = "sk-proj-1234567890abcdefghij"
+            padded = ("x" * 499) + " " + secret_prefix + "KLMNOPQRST"
+            plugin.add_log(padded)
+            assert secret_prefix[:12] not in plugin.logs[-1]
+            assert "[已脱敏]" in plugin.logs[-1]
+            assert GATEWAY_SECRET not in plugin._sanitize_text(f"err {GATEWAY_SECRET}")
+
+            # In-flight gateway sync task must be fully finished when on_unload() returns.
+            started = asyncio.Event()
+            cleaned = asyncio.Event()
+
+            class _SlowHttp:
+                async def request(self, *_args, **_kwargs):
+                    started.set()
+                    try:
+                        await asyncio.sleep(60)
+                    finally:
+                        cleaned.set()
+
+            plugin.ctx.http = _SlowHttp()
+            plugin.ctx.config = {
+                **plugin.ctx.config,
+                "mode": "cloudflare_quick",
+                "origin_gateway_url": GATEWAY,
+                "online_debounce_sec": 0,
+            }
+            plugin.update(type(plugin.state)("running", "cloudflare_quick", QUICK, True))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task = plugin._gateway_sync_task
+            assert task is not None and not task.done()
+            await plugin.on_unload()
+            assert task.done() and cleaned.is_set()
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+

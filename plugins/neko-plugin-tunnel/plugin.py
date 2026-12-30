@@ -18,6 +18,7 @@ from neko_plugin_sdk import (
     RemoteEndpoint,
     atomic_write_text,
     redact,
+    redact_secrets,
 )
 
 from .drivers import TOKEN_FIELD, TunnelState, https_origin
@@ -80,6 +81,7 @@ class TunnelPlugin(PluginBase):
         self._debounce_url: str = ""
         self._gateway_sync_task: asyncio.Task | None = None
         self._gateway_synced_for: str = ""
+        self._stopping_tasks: set[asyncio.Task] = set()
         self._last_emitted_event: tuple[str, str] = ("", "")
 
     def _secret_digest(self, field: str) -> bytes:
@@ -107,16 +109,32 @@ class TunnelPlugin(PluginBase):
             return gateway, False
         return state.public_url, state.ephemeral
 
+    def _track_cancelled_task(self, task: asyncio.Task | None) -> None:
+        if task is not None and not task.done():
+            self._stopping_tasks.add(task)
+            task.add_done_callback(self._stopping_tasks.discard)
+            task.cancel()
+
     def _cancel_debounce(self) -> None:
         task, self._debounce_task = self._debounce_task, None
         self._debounce_url = ""
-        if task is not None and not task.done():
-            task.cancel()
+        self._track_cancelled_task(task)
 
     def _cancel_gateway_sync(self) -> None:
         task, self._gateway_sync_task = self._gateway_sync_task, None
-        if task is not None and not task.done():
-            task.cancel()
+        self._track_cancelled_task(task)
+
+    async def _drain_stopping_tasks(self) -> None:
+        tasks = [task for task in self._stopping_tasks if not task.done()]
+        if not tasks:
+            self._stopping_tasks.clear()
+            return
+        finishing = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.shield(finishing)
+        except asyncio.CancelledError:
+            await finishing
+            raise
 
     def _emit_online_event(
         self, url: str, mode: str, ephemeral: bool, *, stable_url: str = ""
@@ -265,21 +283,22 @@ class TunnelPlugin(PluginBase):
                 self._debounce_task = None
                 self._debounce_url = ""
 
+    def _sanitize_text(self, text: str) -> str:
+        extra = tuple(value for value in self.ctx.secrets.values() if value)
+        sanitized = redact_secrets(redact(text, extra))
+        return CREDENTIALS.sub("[已隐藏]", sanitized)
+
     def stopped_state(self, error=""):
         mode = self.ctx.config["mode"]
         return TunnelState(
             "error" if error else "stopped",
             mode,
             ephemeral=mode == "cloudflare_quick",
-            last_error=error,
+            last_error=self._sanitize_text(error) if error else "",
         )
 
     def add_log(self, line):
-        sanitized = redact(line)
-        for value in self.ctx.secrets.values():
-            if value:
-                sanitized = sanitized.replace(value, "[已隐藏]")
-        self.logs.append(CREDENTIALS.sub("[已隐藏]", sanitized)[:512])
+        self.logs.append(self._sanitize_text(line)[:512])
         self.ctx.notify_state_changed()
 
     def update(self, state):
@@ -396,6 +415,7 @@ class TunnelPlugin(PluginBase):
                 if gateway_changed:
                     self._gateway_synced_for = ""
                     self._cancel_gateway_sync()
+                    await self._drain_stopping_tasks()
                     if (
                         self.state.phase == "running"
                         and self.state.public_url
@@ -441,8 +461,9 @@ class TunnelPlugin(PluginBase):
             self.driver = driver
             await driver.start(local_url, config, secrets, self.update, self.add_log)
         except ValueError as exc:
-            self.update(self.stopped_state(str(exc)))
-            return ActionResult(False, error=str(exc))
+            sanitized_error = self._sanitize_text(str(exc))
+            self.update(self.stopped_state(sanitized_error))
+            return ActionResult(False, error=sanitized_error)
         self.checks = []
         return ActionResult(True, "已提交启动，等待隧道就绪")
 
@@ -454,6 +475,7 @@ class TunnelPlugin(PluginBase):
     async def stop_locked(self):
         self._cancel_debounce()
         self._cancel_gateway_sync()
+        await self._drain_stopping_tasks()
         self._gateway_synced_for = ""
         self._last_emitted_event = ("", "")
         if self.driver:
