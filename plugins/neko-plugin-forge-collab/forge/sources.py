@@ -256,8 +256,10 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
             tail, tail_headers = await _optional(source, path, dict(params, page=last))
             if not isinstance(tail, list):
                 return None, False
-            if len(tail) < 20 and last > 2:
-                rows, _ = await _optional(source, path, dict(params, page=last - 1))
+            if last > 2:
+                rows = []
+                if len(tail) < 20:
+                    rows, _ = await _optional(source, path, dict(params, page=last - 1))
             rows = (rows if isinstance(rows, list) else []) + tail
             return list(reversed(rows)), last == 2 and not _has_next_page(tail_headers)
         return list(reversed(rows)), not _has_next_page(headers)
@@ -412,15 +414,25 @@ class GitLabSource:
         self._etag.put(cache_key, _header(resp.headers, "etag"), (data, resp.headers))
         return data, resp.headers
 
+    def _remember_identity(self, data):
+        if not isinstance(data, dict) or not (username := str(data.get("username") or "").strip()):
+            return ""
+        self._identity = {key: str(data.get(key) or "").strip().lower()
+                          for key in ("username", "name", "email", "commit_email")}
+        return username
+
     async def probe_identity(self) -> str:
         data, _ = await self._get("user")
-        self._identity = {key: str((data or {}).get(key) or "").strip().lower()
-                          for key in ("username", "name", "email", "commit_email")}
-        return str((data or {}).get("username") or "").strip()
+        return self._remember_identity(data)
 
     async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
         if not _SHA.fullmatch(sha):
             return ""
+        # A configured username can bypass the usual identity probe.
+        if not self._identity:
+            user, _ = await _optional(self, "user")
+            if not self._remember_identity(user):
+                return ""
         data, _ = await _optional(self, f"projects/{_project_path(ref.repo)}/repository/commits/{sha}")
         if not isinstance(data, dict):
             return ""
@@ -711,8 +723,6 @@ class GitHubSource:
             if not repo or not tail.isdigit():
                 continue
             action = str(row.get("reason") or "")
-            if action == "mention" and subject.get("latest_comment_url") == subj_url:
-                action = "state_change"
             ref = WorkRef(
                 "github",
                 self.host,
@@ -731,6 +741,7 @@ class GitHubSource:
                     body="",
                     created_at=str(row.get("updated_at") or ""),
                     url=ref.web_url,
+                    object_only=action == "mention" and subject.get("latest_comment_url") == subj_url,
                 )
             )
         return entries

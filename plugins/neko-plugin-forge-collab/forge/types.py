@@ -200,6 +200,7 @@ class InboxEntry:
     created_at: str
     url: str = ""
     source_branch: str = ""
+    object_only: bool = False  # The notification points to the item, not a comment.
 
 
 @dataclass(frozen=True)

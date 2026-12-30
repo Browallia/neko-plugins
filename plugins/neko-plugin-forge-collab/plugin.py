@@ -568,24 +568,7 @@ class ForgeCollabPlugin(PluginBase):
             return None
         return await self.sensor.source_for(ref).fetch_review_context(ref, context)
 
-    async def _prepare_analysis(self, fresh):
-        # Match using local project goals, never a target suggested by the notification.
-        # Keep one match request and at most twelve status lookups per poll.
-        # Later objects stay unseen until a subsequent poll can match them.
-        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
-        fresh = [e for e in fresh if e["ref_key"] in keys]
-        selected = list({e["ref_key"]: inbox.describe(e) for e in fresh}.values())
-        response = await self._request("match", refs=selected, projects_only=True)
-        matches = response.get("matches", {})
-        for ref in selected:
-            project = matches.get(ref["key"], {}).get("goal_project")
-            if isinstance(project, str) and re.fullmatch(r"proj-[a-f0-9]{32}", project):
-                group = [e["event_key"] for e in fresh if e["ref_key"] == ref["key"]]
-                await asyncio.to_thread(self.store.reassign_events, group, "project:" + project)
-        pending = {e["event_key"] for e in await asyncio.to_thread(self.store.unassigned_events)}
-        fresh = [e for e in fresh if e["event_key"] in pending]
-
-        # A bounded read per object helps distinguish stale mentions from open requests.
+    async def _inbox_snapshots(self, keys):
         limit = asyncio.Semaphore(3)
 
         async def current(key):
@@ -598,8 +581,38 @@ class ForgeCollabPlugin(PluginBase):
             except Exception:
                 return {"state": "unknown"}
 
-        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))
-        snapshots = dict(zip(keys, await asyncio.gather(*(current(k) for k in keys)), strict=True))
+        return dict(zip(keys, await asyncio.gather(*(current(k) for k in keys)), strict=True))
+
+    async def _filter_object_mentions(self, fresh):
+        keys = {e["ref_key"] for e in fresh if e["payload"].get("object_only")}
+        snapshots = await self._inbox_snapshots(keys)
+        stale = {e["event_key"] for e in fresh if e["payload"].get("object_only")
+                 and snapshots[e["ref_key"]]["state"] in ("merged", "closed")}
+        if stale:
+            await asyncio.to_thread(self.store.dismiss_unassigned, sorted(stale))
+            fresh = [e for e in fresh if e["event_key"] not in stale]
+        return fresh, snapshots
+
+    async def _prepare_analysis(self, fresh):
+        # Match using local project goals, never a target suggested by the notification.
+        # Keep one match request and at most twelve status lookups per poll.
+        # Later objects stay unseen until a subsequent poll can match them.
+        keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
+        fresh, snapshots = await self._filter_object_mentions([e for e in fresh if e["ref_key"] in keys])
+        if not fresh:
+            return []
+        selected = list({e["ref_key"]: inbox.describe(e) for e in fresh}.values())
+        response = await self._request("match", refs=selected, projects_only=True)
+        matches = response.get("matches", {})
+        for ref in selected:
+            project = matches.get(ref["key"], {}).get("goal_project")
+            if isinstance(project, str) and re.fullmatch(r"proj-[a-f0-9]{32}", project):
+                group = [e["event_key"] for e in fresh if e["ref_key"] == ref["key"]]
+                await asyncio.to_thread(self.store.reassign_events, group, "project:" + project)
+        pending = {e["event_key"] for e in await asyncio.to_thread(self.store.unassigned_events)}
+        fresh = [e for e in fresh if e["event_key"] in pending]
+
+        snapshots.update(await self._inbox_snapshots({e["ref_key"] for e in fresh} - snapshots.keys()))
         for event in fresh:
             event["current"] = snapshots[event["ref_key"]]
         return fresh
@@ -655,6 +668,16 @@ class ForgeCollabPlugin(PluginBase):
                 else:
                     await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(sorted(seen)))
                 return
+            # Older hosts still need to distinguish body mentions from terminal updates.
+            object_refs = list(dict.fromkeys(e["ref_key"] for e in fresh if e["payload"].get("object_only")))
+            deferred = set(object_refs[inbox.ANALYSIS_BATCH_SIZE:])
+            if deferred:
+                deferred_keys = {e["event_key"] for e in fresh
+                                 if e["payload"].get("object_only") and e["ref_key"] in deferred}
+                keys = [key for key in keys if key not in deferred_keys]
+                fresh = [e for e in fresh if e["event_key"] not in deferred_keys]
+            fresh, _ = await self._filter_object_mentions(fresh)
+        if fresh:
             title, summary = inbox.digest(fresh)
             if not await asyncio.to_thread(
                 self.ctx.attention.upsert, "notice:inbox", level="followup",

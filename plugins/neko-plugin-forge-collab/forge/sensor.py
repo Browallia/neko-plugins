@@ -596,8 +596,10 @@ class ForgeSensor:
                 if entry.action not in _DIRECT | _ATTENTION:
                     continue
                 # A thread can retain its mention reason after unrelated activity.
-                if (entry.action in _MENTIONS and not entry.author and not entry.body
-                        and entry.ref.key in complete_watches):
+                if entry.action in _MENTIONS and (
+                    (entry.object_only and watch["last_state"] in ("merged", "closed"))
+                    or (not entry.author and not entry.body and entry.ref.key in complete_watches)
+                ):
                     continue
                 if watch["intent"] == "mention_only":
                     if entry.action not in _MENTIONS:
@@ -635,6 +637,7 @@ class ForgeSensor:
                         "title": safe_text(entry.title)[:200],
                         "source_branch": entry.source_branch,
                         "action": entry.action,
+                        **({"object_only": True} if entry.object_only else {}),
                         "author": entry.author,
                         "excerpt": body[:excerpt_limit],
                         **({"excerpt_truncated": True} if not watch and len(body) > excerpt_limit else {}),
@@ -834,7 +837,7 @@ class ForgeSensor:
             discovered_children=tuple(children),
             **{f"new_{k}": v for k, v in _cursors(notes, ref, watch).items()},
         )
-        return inserted, complete and intent != "dependency"
+        return inserted, complete and bool(me) and intent != "dependency"
 
     async def _edges(self, watch, snap, intent) -> list[ForgeEvent]:
         ref, sha = snap.ref, snap.head_sha

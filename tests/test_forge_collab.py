@@ -2649,7 +2649,8 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('comparison,scope', [('ahead', 'compare'), ('diverged', 'head commit only'), ('large', 'head commit only')])
-async def test_incremental_prefetch_index_latest_comments_and_checks(comparison, scope):
+@pytest.mark.parametrize("full_tail", [False, True])
+async def test_incremental_prefetch_index_latest_comments_and_checks(comparison, scope, full_tail):
     prev, head = '1' * 40, '2' * 40
     ref = WorkRef('github', 'github.com', 'org/app', 'mr', 7)
     changed = [{'filename': name, 'patch': 'changed', 'additions': 3, 'deletions': 1, 'status': 'modified'}
@@ -2676,8 +2677,8 @@ async def test_incremental_prefetch_index_latest_comments_and_checks(comparison,
                 {'name': 'lint', 'status': 'completed', 'conclusion': 'success', 'head_sha': head},
                 {'name': 'stale', 'head_sha': prev}]})
         if page == 1:
-            return FakeResponse(200, [{'body': 'old'}], {'Link': '<https://other.example/?page=9>; rel="last"'})
-        return FakeResponse(200, [{'body': f'@mention page {page}'}])
+            return FakeResponse(200, [{'body': 'old'}] * 20, {'Link': '<https://other.example/?page=9>; rel="last"'})
+        return FakeResponse(200, [{'body': f'@mention page {page}'}] * (20 if page == 8 or full_tail else 1))
 
     source = GitHubSource(http=FakeHttpPort(handler))
     result = await source.fetch_review_context(ref, {'head_sha': head, 'prev_sha': prev})
@@ -2688,7 +2689,8 @@ async def test_incremental_prefetch_index_latest_comments_and_checks(comparison,
     assert result['ci']['commit_status'] == 'success'
     assert result['ci']['head_sha'] == head and [r['name'] for r in result['ci']['runs']] == ['lint']
     assert all(notes[0]['body'] == '@mention page 9' for notes in result['comments'].values())
-    assert all(not coverage["complete"] for coverage in result["coverage"]["comments"].values())
+    assert all(not coverage["complete"] and coverage["fetched"] == (20 if full_tail else 21)
+               for coverage in result["coverage"]["comments"].values())
 
 
 @pytest.mark.anyio
@@ -2732,7 +2734,7 @@ async def test_preflight_downgrades_only_complete_ignored_updates(root, monkeypa
 
 
 @pytest.mark.anyio
-async def test_github_notification_for_object_is_not_a_mention(tmp_path):
+async def test_github_notification_for_object_keeps_mention_with_marker(tmp_path):
     ref = WorkRef("github", "github.com", "org/app", "mr", 7)
     api_url = "https://api.github.com/repos/org/app/pulls/7"
     notifications = []
@@ -2745,7 +2747,69 @@ async def test_github_notification_for_object_is_not_a_mention(tmp_path):
     store = ForgeStore(tmp_path / "db")
     store.set_meta("inbox_baseline:github:github.com", "")
     await ForgeSensor(store, source).poll_once()
-    assert [e["payload"]["action"] for e in store.unassigned_events()] == ["state_change", "mention", "mention"]
+    assert [(e["payload"]["action"], e["payload"].get("object_only", False)) for e in store.unassigned_events()] == [
+        ("mention", True), ("mention", False), ("mention", False)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("analysis", [False, True])
+async def test_unassigned_object_mentions_only_suppress_terminal_items(root, monkeypatch, analysis):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        analyze, notify = FakeAnalyze(), Mock(return_value=True)
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyze if analysis else None, raising=False)
+        monkeypatch.setattr(git.ctx.attention, "upsert", notify)
+        matched = []
+
+        async def match(topic, *, refs, projects_only):
+            matched.extend(ref["iid"] for ref in refs)
+            return {}
+
+        monkeypatch.setattr(git, "_request", match)
+        notifications, objects = [], {}
+        for i, (segment, state, object_only, title) in enumerate([
+            ("issues", "open", True, "New issue"), ("pulls", "open", True, "New pull request"),
+            ("pulls", "merged", True, "Merged pull request"), ("issues", "closed", True, "Closed issue"),
+            ("issues", "closed", False, "New comment on closed issue"),
+        ], 1):
+            url = f"https://api.github.com/repos/org/app/{segment}/{i}"
+            objects[url] = {"title": title, "state": "closed" if state == "merged" else state,
+                            "merged_at": "2026-01-01T00:00:00Z" if state == "merged" else None,
+                            "body": "Please take a look, @alice."}
+            notifications.append({"id": i, "reason": "mention", "repository": {"full_name": "org/app"},
+                                  "subject": {"type": "Issue" if segment == "issues" else "PullRequest",
+                                              "title": title, "url": url,
+                                              "latest_comment_url": url if object_only else url + "/comments/1"}})
+
+        def handler(url, _):
+            if url.endswith("/user"):
+                return FakeResponse(200, {"login": "alice"})
+            if url.endswith("/notifications"):
+                return FakeResponse(200, notifications)
+            return FakeResponse(200, objects[url])
+
+        http = FakeHttpPort(handler)
+        git.sensor.source = GitHubSource(http=http)
+        git.store.set_meta("inbox_baseline:github:github.com", "")
+        await git.sensor.poll_once()
+        await git.sensor.poll_once()
+        assert [WorkRef.parse(e["ref_key"]).iid for e in git.store.unassigned_events()] == [1, 2, 5]
+        if analysis:
+            assert matched == [1, 2, 5] and not notify.called
+            (call,) = analyze.calls
+            events = call[-1]["events"]
+            assert [e["iid"] for e in events] == matched
+            assert all(e["action"] == "mention" and "@alice" in e["current"]["body"] for e in events)
+        else:
+            notify.assert_called_once()
+            assert not analyze.calls and not matched
+            summary = notify.call_args.kwargs["summary"]
+            assert all(title in summary for title in ("New issue", "New pull request", "New comment on closed issue"))
+            assert "Merged pull request" not in summary and "Closed issue" not in summary
+        assert sum(url in objects for url, _ in http.calls) == (5 if analysis else 4)
+    finally:
+        await host.close()
 
 
 @pytest.mark.anyio
@@ -2753,6 +2817,7 @@ async def test_github_notification_for_object_is_not_a_mention(tmp_path):
 @pytest.mark.parametrize("case, expected", [
     ("self", ["mr_merged"]), ("external", ["comment_added"]),
     ("item_failed", ["inbox_item"]), ("notes_failed", ["inbox_item"]), ("reviews_failed", ["inbox_item"]),
+    ("terminal_object", ["mr_merged"]), ("identity_failed", ["inbox_item"]),
 ])
 async def test_opaque_inbox_mention_depends_on_poll_completeness(tmp_path, forge, case, expected):
     src = FakeSource()
@@ -2761,9 +2826,11 @@ async def test_opaque_inbox_mention_depends_on_poll_completeness(tmp_path, forge
     store = ForgeStore(tmp_path / "db")
     sensor = ForgeSensor(store, src)
     src.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", author="alice")
-    await sensor.bind("notify:7", ref, follow_mode="analyze")
+    if case == "identity_failed":
+        src.identity = ""
+    await sensor.bind("notify:7", ref, follow_mode="analyze", intent="delegate" if case == "identity_failed" else None)
     await sensor.poll_once()
-    src.inbox = [InboxEntry("1", "mention", ref, "", "PR", "", "")]
+    src.inbox = [InboxEntry("1", "mention", ref, "", "PR", "", "", object_only=case == "terminal_object")]
 
     async def fail(*args, **kwargs):
         raise PluginHttpError("Missing read permission")
@@ -2775,11 +2842,14 @@ async def test_opaque_inbox_mention_depends_on_poll_completeness(tmp_path, forge
         src.items[ref.key] = replace(src.items[ref.key], state="merged")
         src.fetch_reviews_since = approve
         src.notes[ref.key] = [NoteItem(100, "alice", "Merging now", "")]
-    elif case == "external":
+    elif case in ("external", "identity_failed"):
         src.notes[ref.key] = [NoteItem(100, "bob", "@alice please take a look", "")]
     elif case == "item_failed":
         src.fail_items.add(ref.key)
     elif case == "notes_failed":
+        src.fetch_notes_since = fail
+    elif case == "terminal_object":
+        src.items[ref.key] = replace(src.items[ref.key], state="merged")
         src.fetch_notes_since = fail
     else:
         src.fetch_reviews_since = fail
@@ -2816,17 +2886,20 @@ async def test_gitlab_todos_preserve_author_and_note_matching(tmp_path):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("forge", ["github", "gitlab"])
-async def test_commit_author_is_read_once_per_changed_head(tmp_path, forge):
+@pytest.mark.parametrize("forge, configured, identity_status", [
+    ("github", False, 200), ("gitlab", False, 200), ("gitlab", True, 200), ("gitlab", True, 403),
+])
+async def test_commit_author_is_read_once_per_changed_head(tmp_path, forge, configured, identity_status):
     sha, head = "1" * 40, "2" * 40
     state = {"sha": sha, "owner": "bob", "author": "alice"}
     ref = WorkRef(forge, "github.com" if forge == "github" else "gitlab.example.com", "org/app", "mr", 7)
-    commit_calls = []
+    commit_calls, identity_calls = [], []
 
     def handler(url, _):
         user = {"login": state["owner"], "username": state["owner"]}
         if url.endswith("/user"):
-            return FakeResponse(200, {"login": "alice", "username": "alice", "commit_email": "a@example.com"})
+            identity_calls.append(url)
+            return FakeResponse(identity_status, {"login": "alice", "username": "alice", "commit_email": "a@example.com"})
         if url.endswith("/7"):
             return FakeResponse(200, {"head": {"sha": state["sha"]}, "sha": state["sha"], "user": user, "author": user})
         if url.endswith("/commits/" + state["sha"]):
@@ -2842,19 +2915,22 @@ async def test_commit_author_is_read_once_per_changed_head(tmp_path, forge):
     http = FakeHttpPort(handler)
     src = GitHubSource(http=http) if forge == "github" else GitLabSource("https://gitlab.example.com", "", http=http)
     store = ForgeStore(tmp_path / "db")
-    sensor = ForgeSensor(store, src)
+    sensor = ForgeSensor(store, src, usernames={(ref.forge, ref.host): "alice"} if configured else None)
     await sensor.bind("notify:7", ref, follow_mode="analyze")
     await sensor.poll_once()
     assert not commit_calls
+    assert len(identity_calls) == (0 if configured else 1)
     for sha, owner, author, is_self in [(head, "bob", "alice", True), ("3" * 40, "alice", "bob", False),
                                         ("4" * 40, "alice", "", True), ("5" * 40, "bob", "", False)]:
         state.update(sha=sha, owner=owner, author=author)
         assert (await sensor.poll_once())["new_events"] == 1
         assert (await sensor.poll_once())["new_events"] == 0
         event = next(e for e in store.pending_events() if e["payload"]["sha"] == sha)
-        assert event["payload"]["self_commit"] is is_self
+        assert event["payload"]["self_commit"] is (is_self if identity_status == 200 else owner == "alice")
     path = "repos/org/app/commits/" if forge == "github" else "projects/org%2Fapp/repository/commits/"
-    assert [url.split(path)[1] for url in commit_calls] == [head, "3" * 40, "4" * 40, "5" * 40]
+    assert [url.split(path)[1] for url in commit_calls] == (
+        [head, "3" * 40, "4" * 40, "5" * 40] if identity_status == 200 else [])
+    assert len(identity_calls) == (1 if identity_status == 200 else 4)
 
 
 @pytest.mark.anyio
