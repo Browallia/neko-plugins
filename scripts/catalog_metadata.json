@@ -95,6 +95,17 @@
         "name": "Remote Tunnel",
         "summary": "High risk: launches a process to expose Neko via private Tailscale or public Cloudflare. Auto-start is off by default. Public access requires manual confirmation."
       }
+    },
+    "neko-plugin-webhook-notify": {
+      "category": "alerts-tunnel",
+      "zh-CN": {
+        "name": "多通道 Webhook 推送",
+        "summary": "将提醒发送到飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 或通用 Webhook，按通道查看结果。"
+      },
+      "en": {
+        "name": "Multi-Channel Webhook Notify",
+        "summary": "Send alerts via Feishu, WeCom, DingTalk, ServerChan, PushDeer, ntfy, Gotify or a custom webhook and check each destination’s status."
+      }
     }
   }
 }
