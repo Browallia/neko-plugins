@@ -1,4 +1,4 @@
-"""Regression tests for tunnel v0.3.0 health probing, finite retry budgets, and gateway sync."""
+"""Regression tests for tunnel health probing, finite retry budgets, and gateway sync."""
 
 from __future__ import annotations
 
@@ -247,6 +247,10 @@ def test_probe_skips_access_draining_and_local_faults(monkeypatch, probe_clock):
     asyncio.run(run())
 
 
+def _receipt(body, *, status=200):
+    return httpx.Response(status, json={"ok": True, "origin": body["origin"], "seq": body["seq"]})
+
+
 async def _wait_for_gateway(plugin):
     for name in ("_debounce_task", "_gateway_sync_task"):
         task = getattr(plugin, name)
@@ -269,13 +273,11 @@ def test_tunnel_gateway_retries_in_session_and_resyncs_on_secret_change(root):
                 async def request(self, method, url, *, json=None, headers=None, **_kw):
                     gateway_requests.append((method, url, json, headers))
                     code = outcomes.pop(0) if outcomes else 200
-                    return SimpleNamespace(status_code=code, text='{"ok":true}')
+                    return _receipt(json, status=code)
 
             emitted = []
             plugin.ctx.http = _FakeHttp()
-            plugin.ctx.emit_domain_event = lambda event, payload: emitted.append(
-                (event, payload)
-            )
+            plugin.ctx.emit_domain_event = lambda event, payload: emitted.append((event, payload)) or True
             plugin.ctx.config = {
                 **plugin.ctx.config,
                 "mode": "cloudflare_quick",
@@ -385,13 +387,14 @@ def test_gateway_reserves_order_before_send_and_resyncs_after_restart(root, monk
                 saved = state_file.read_text(encoding="utf-8")
                 assert request.url.host not in saved and GATEWAY_SECRET not in saved
                 key = hashlib.sha256(f"https://{request.url.host}".encode()).hexdigest()
-                assert json.loads(saved)[key] == {"last_ts": ts, "last_seq": seq}
+                assert json.loads(saved)[key]["last_seq"] == seq
+                assert "confirmed_ts" in json.loads(saved)[key]
                 sent.append((ts, seq, body["nonce"]))
                 if len(sent) == 2:
                     return httpx.Response(409, json={
                         "error": "stale_update", "last_ts": 1_800_000_015, "last_seq": server_seq,
                     })
-                return httpx.Response(200)
+                return _receipt(body)
 
             mock_outbound(monkeypatch, ctx.http, send, dns={
                 "gw.example.com": ["1.1.1.1"], "other.example.com": ["1.1.1.1"],
@@ -475,14 +478,14 @@ def test_gateway_change_publishes_raw_fallback_once(root, monkeypatch, change):
             def send(request):
                 requests.append(request.url.host)
                 if len(requests) == 1:
-                    return httpx.Response(200)
+                    return _receipt(json.loads(request.content))
                 assert len(emitted) == 1, "A config change must exhaust retries before fallback"
                 return httpx.Response(503)
 
             mock_outbound(monkeypatch, plugin.ctx.http, send, dns={
                 "gw.example.com": ["1.1.1.1"], "new.example.com": ["1.1.1.1"],
             })
-            plugin.ctx.emit_domain_event = lambda event, payload: emitted.append((event, payload))
+            plugin.ctx.emit_domain_event = lambda event, payload: emitted.append((event, payload)) or True
             plugin.ctx.config = {
                 **plugin.ctx.config, "mode": "cloudflare_quick",
                 "origin_gateway_url": GATEWAY, "online_debounce_sec": 0,
@@ -564,3 +567,187 @@ def test_tunnel_redacts_secrets_before_truncation_and_drains_tasks_on_unload(roo
 
     asyncio.run(run())
 
+
+
+@pytest.mark.parametrize("invalid", ["empty", "html", "origin", "seq", "boolean", "accepted", "ok"])
+def test_gateway_requires_matching_worker_receipt(root, monkeypatch, invalid):
+    async def run():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            _configure_gateway(plugin)
+            plugin._gateway_retry_delays = ()
+            plugin._event_retry_delays = ()
+            emitted = []
+            plugin.ctx.emit_domain_event = lambda event, payload: emitted.append(payload) or True
+
+            def send(request):
+                payload = json.loads(request.content)
+                receipt = {"ok": True, "origin": QUICK, "seq": payload["seq"]}
+                if invalid == "empty":
+                    return httpx.Response(200)
+                if invalid == "html":
+                    return httpx.Response(200, text="<html>sign in</html>")
+                if invalid in ("seq", "boolean"):
+                    receipt["seq"] = payload["seq"] - 1 if invalid == "seq" else True
+                if invalid == "origin":
+                    receipt["origin"] = "https://old.trycloudflare.com"
+                if invalid == "ok":
+                    receipt["ok"] = 1
+                return httpx.Response(202 if invalid == "accepted" else 200, json=receipt)
+
+            mock_outbound(monkeypatch, plugin.ctx.http, send, dns={"gw.example.com": ["1.1.1.1"]})
+            plugin.update(type(plugin.state)("running", "cloudflare_quick", QUICK, True))
+            await _wait_for_gateway(plugin)
+            assert plugin.effective_access_url() == (QUICK, True)
+            assert plugin.get_status_panel()["access_url"] == {
+                "label": "远程访问地址", "url": QUICK, "show_qr": True, "ephemeral": True,
+            }
+            assert len(emitted) == 1 and "stable_url" not in emitted[0]
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+
+
+def _configure_gateway(plugin):
+    plugin.ctx.config = {
+        **plugin.ctx.config, "mode": "cloudflare_quick",
+        "origin_gateway_url": GATEWAY, "online_debounce_sec": 0,
+    }
+    plugin.ctx.secrets = {"origin_gateway_secret": GATEWAY_SECRET}
+    plugin.gateway_secret_digest = plugin._secret_digest("origin_gateway_secret")
+
+
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_rejected_future_timestamp_does_not_survive_clock_correction(root, monkeypatch, legacy_state):
+    async def run():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            _configure_gateway(plugin)
+            plugin.state = type(plugin.state)("running", "cloudflare_quick", QUICK, True)
+            plugin._gateway_retry_delays = ()
+            server_now = 1_800_000_000
+            clock = server_now + 86400
+            monkeypatch.setattr(time, "time", lambda: clock)
+            sent = []
+
+            def send(request):
+                body = json.loads(request.content)
+                sent.append((body["ts"], body["seq"]))
+                if abs(body["ts"] - server_now) > 300:
+                    return httpx.Response(401)
+                return _receipt(body)
+
+            mock_outbound(monkeypatch, plugin.ctx.http, send, dns={"gw.example.com": ["1.1.1.1"]})
+            assert not await plugin.sync_origin_gateway(QUICK)
+            if legacy_state:
+                key = hashlib.sha256(GATEWAY.encode()).hexdigest()
+                (plugin.ctx.data_dir / "gateway_sync_state.json").write_text(
+                    json.dumps({key: {"last_ts": clock, "last_seq": 1}}), encoding="utf-8",
+                )
+            clock = server_now
+            restarted = type(plugin)(plugin.ctx)
+            restarted.state = plugin.state
+            assert await restarted.sync_origin_gateway(QUICK)
+            assert sent == [(server_now + 86400, 1), (server_now, 2)]
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("subscriber_recovers", [True, False])
+def test_online_notification_only_deduplicates_after_delivery(root, subscriber_recovers):
+    async def run():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            plugin.ctx.config = {**plugin.ctx.config, "online_debounce_sec": 0}
+            plugin._event_retry_delays = (0, 0)
+            attempts = []
+            received = []
+
+            def emit(event, payload):
+                attempts.append(event)
+                if subscriber_recovers and len(attempts) > 1:
+                    received.append(payload)
+                    return True
+                return False
+
+            plugin.ctx.emit_domain_event = emit
+            state = type(plugin.state)("running", "cloudflare_quick", QUICK, True)
+            plugin.update(state)
+            assert plugin._last_emitted_event == ("", "")
+            task = plugin._event_retry_task
+            assert task is not None
+            plugin.update(state)
+            assert plugin._event_retry_task is task
+            await task
+            for _ in range(5):
+                plugin.update(state)
+            assert attempts == ["tunnel.online"] * (2 if subscriber_recovers else 3)
+            assert len(received) == int(subscriber_recovers)
+            assert plugin._last_emitted_event == ((QUICK, "") if subscriber_recovers else ("", ""))
+            if not subscriber_recovers:
+                plugin._event_retry_delays = (60,)
+                plugin.update(plugin.stopped_state())
+                plugin.update(state)
+                pending = plugin._event_retry_task
+                await plugin.on_unload()
+                assert pending.cancelled()
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("broken_host", ["gw.example.com", "quick-1.trycloudflare.com"])
+def test_diagnostics_check_qr_destination_and_quick_separately(root, monkeypatch, broken_host):
+    async def run():
+        host = await new_host(root)
+        try:
+            plugin = await enable(host, TUNNEL)
+            _configure_gateway(plugin)
+            state = type(plugin.state)("running", "cloudflare_quick", QUICK, True)
+            plugin.state = state
+            requests = []
+
+            def send(request):
+                if request.method == "PUT":
+                    return _receipt(json.loads(request.content))
+                requests.append(request.url.host)
+                if request.url.host == broken_host:
+                    return httpx.Response(502)
+                if request.url.path == "/manifest.webmanifest":
+                    return httpx.Response(200, json={"name": "Neko"})
+                return httpx.Response(401)
+
+            async def detect_env():
+                return SimpleNamespace(ready=True, installed=True, detail="Cloudflared detected")
+
+            driver = SimpleNamespace(detect_env=detect_env, exposes_public_internet=True)
+            monkeypatch.setattr(plugin, "make_driver", lambda config: driver)
+            mock_outbound(monkeypatch, plugin.ctx.http, send, dns={
+                "gw.example.com": ["1.1.1.1"], "quick-1.trycloudflare.com": ["1.1.1.1"],
+            })
+            assert await plugin.sync_origin_gateway(QUICK)
+            result = await plugin.diagnose(True)
+            panel = plugin.get_status_panel()
+            assert panel["access_url"]["url"] == GATEWAY
+            assert requests.count("gw.example.com") == requests.count("quick-1.trycloudflare.com") == 2
+            checks = {item["id"]: item for item in panel["checklist"]}
+            assert result["overall"] == "fail"
+            assert checks["https"]["status"] == ("pass" if broken_host == "gw.example.com" else "fail")
+            assert checks["gateway_https"]["status"] == ("fail" if broken_host == "gw.example.com" else "pass")
+            assert "临时隧道" in checks["https"]["label"] and "固定网关" in checks["gateway_https"]["label"]
+            old = plugin.ctx.config
+            plugin.ctx.config = {**old, "origin_gateway_url": ""}
+            await plugin.on_config_changed(old, plugin.ctx.config)
+            assert plugin.checks == []
+            assert plugin.effective_access_url() == (QUICK, True)
+        finally:
+            await host.close()
+
+    asyncio.run(run())

@@ -17,6 +17,9 @@ LABELS = {
     "https": "远程安全连接",
     "auth_boundary": "未登录访问保护",
     "sse": "实时回复连接检查",
+    "gateway_https": "固定网关 · 安全连接",
+    "gateway_auth_boundary": "固定网关 · 未登录访问保护",
+    "gateway_sse": "固定网关 · 实时回复连接检查",
 }
 
 
@@ -106,7 +109,7 @@ async def event_response(http, origin, *, read_frame, remote=False, private=Fals
         return None, {}, False
 
 
-def check_sse(local_event, remote_event, token_configured):
+def check_sse(local_event, remote_event, token_configured, *, local_only=False):
     expected = 401 if token_configured else 200
     for label, event in (("本地", local_event), ("远程", remote_event)):
         if event is None:
@@ -132,18 +135,41 @@ def check_sse(local_event, remote_event, token_configured):
             )
     if token_configured:
         if remote_event is None:
+            if local_only:
+                return check("sse", "pass", "本机能拦截未登录访问")
             return check("sse", "warn", "本机能拦截未登录访问，远程连接尚未检查")
+        if local_event is None:
+            return check("sse", "pass", "固定网关能拦截未登录访问。请登录后试发一条消息，确认回复是否逐字显示。")
         return check(
             "sse", "pass", "本机和远程均能拦截未登录访问。请登录后试发一条消息，确认回复是否逐字显示。"
         )
     return check(
         "sse",
         "pass",
-        "已收到" + ("本地和远程" if remote_event else "本地") + "连接发来的第一段实时更新",
+        "已收到" + ("本地和远程" if local_event and remote_event else "固定网关" if remote_event else "本地") + "连接发来的第一段实时更新",
     )
 
 
-async def run_checks(http, driver, info, local_url, state, check_remote):
+async def check_remote_segment(http, origin, *, private=False, read_frame=False):
+    return await asyncio.gather(
+        manifest(http, origin, remote=True, private=private),
+        event_response(http, origin, remote=True, private=private, read_frame=read_frame),
+    )
+
+
+def check_auth_boundary(event, token_configured):
+    status = event[0]
+    if not token_configured:
+        return check("auth_boundary", "skip", "Neko 未设置访问口令")
+    if status == 401:
+        return check("auth_boundary", "pass", "远程地址已拦截未登录访问")
+    return check(
+        "auth_boundary", "fail",
+        f"未登录访问未得到预期的拦截结果（网页状态 {status}）" if status else "远程入口无响应",
+    )
+
+
+async def run_checks(http, driver, info, local_url, state, check_remote, *, gateway=""):
     env = await driver.detect_env()
     token_configured = bool(info and info.token_configured)
     weak = token_configured and info.token_strength == "weak"
@@ -178,37 +204,28 @@ async def run_checks(http, driver, info, local_url, state, check_remote):
         private = state.mode == "tailscale_serve" and (
             urlsplit(remote).hostname or ""
         ).endswith(".ts.net")
-        remote_manifest, remote_event = await asyncio.gather(
-            manifest(http, remote, remote=True, private=private),
-            event_response(
-                http,
-                remote,
-                remote=True,
-                private=private,
-                read_frame=not token_configured and not state.ephemeral,
-            ),
+        remote_manifest, remote_event = await check_remote_segment(
+            http, remote, private=private, read_frame=not token_configured and not state.ephemeral,
         )
-        checks.append(remote_manifest)
-        status = remote_event[0]
-        if not token_configured:
-            checks.append(check("auth_boundary", "skip", "Neko 未设置访问口令"))
-        elif status == 401:
-            checks.append(check("auth_boundary", "pass", "远程地址已拦截未登录访问"))
-        else:
-            checks.append(
-                check(
-                    "auth_boundary",
-                    "fail",
-                    f"未登录访问未得到预期的拦截结果（网页状态 {status}）"
-                    if status
-                    else "远程入口无响应",
-                )
-            )
+        checks.extend((remote_manifest, check_auth_boundary(remote_event, token_configured)))
     else:
         reason = "隧道尚未就绪" if check_remote else "本次未请求远程入口"
         checks.extend(check(key, "skip", reason) for key in ("https", "auth_boundary"))
 
-    if state.ephemeral:
+    if gateway and check_remote:
+        for index, item in enumerate(checks):
+            if item["id"] in {"https", "auth_boundary"}:
+                checks[index] = {**item, "label": f"临时隧道 · {item['label']}"}
+        gateway_manifest, gateway_event = await check_remote_segment(
+            http, gateway, read_frame=not token_configured,
+        )
+        for item in (gateway_manifest, check_auth_boundary(gateway_event, token_configured),
+                     check_sse(None, gateway_event, token_configured)):
+            checks.append(check(f"gateway_{item['id']}", item["status"], item["detail"]))
+        # Quick itself does not promise unbuffered SSE. Check the local leg
+        # and the QR destination separately instead of failing on that limit.
+        remote_event = None
+    if state.ephemeral and not (gateway and check_remote):
         checks.append(
             check(
                 "sse",
@@ -222,5 +239,5 @@ async def run_checks(http, driver, info, local_url, state, check_remote):
         local_event = await event_response(
             http, local_url, read_frame=not token_configured
         )
-        checks.append(check_sse(local_event, remote_event, token_configured))
+        checks.append(check_sse(local_event, remote_event, token_configured, local_only=bool(gateway and check_remote)))
     return checks

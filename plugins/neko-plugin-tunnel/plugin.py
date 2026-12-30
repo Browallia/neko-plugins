@@ -28,6 +28,7 @@ from .health import LABELS, check, run_checks
 
 GATEWAY_SECRET_FIELD = "origin_gateway_secret"
 GATEWAY_ONLY_KEYS = frozenset({"origin_gateway_url", GATEWAY_SECRET_FIELD})
+GATEWAY_CLOCK_SKEW = 300  # Must match the Worker timestamp window.
 MAX_SAFE_INTEGER = 2**53 - 1  # The Worker validates JavaScript safe integers.
 
 DRIVERS = {
@@ -65,7 +66,25 @@ def _gateway_order(record) -> tuple[int, int] | None:
     return ts, seq
 
 
+def _matching_gateway_receipt(response, origin: str, seq: int) -> bool:
+    if response.status_code != 200:
+        return False
+    try:
+        receipt = response.json()
+        return (
+            isinstance(receipt, dict)
+            and receipt.get("ok") is True
+            and type(receipt.get("seq")) is int
+            and receipt["seq"] == seq
+            and isinstance(receipt.get("origin"), str)
+            and https_origin(receipt["origin"].strip().rstrip("/")) == https_origin(origin)
+        )
+    except (ValueError, RecursionError):
+        return False
+
+
 class TunnelPlugin(PluginBase):
+    _event_retry_delays = (1.0, 5.0, 15.0)
     _gateway_retry_delays: tuple[float, ...] = (5.0, 15.0, 30.0)
 
     def __init__(self, ctx):
@@ -80,7 +99,9 @@ class TunnelPlugin(PluginBase):
         self._debounce_task: asyncio.Task | None = None
         self._debounce_url: str = ""
         self._gateway_sync_task: asyncio.Task | None = None
-        self._gateway_synced_for: str = ""
+        self._gateway_binding: tuple[str, str] | None = None
+        self._event_retry_task: asyncio.Task | None = None
+        self._event_attempted: tuple[str, str] | None = None
         self._stopping_tasks: set[asyncio.Task] = set()
         self._last_emitted_event: tuple[str, str] = ("", "")
 
@@ -105,7 +126,7 @@ class TunnelPlugin(PluginBase):
         if state.phase != "running" or not state.public_url:
             return "", state.ephemeral
         gateway = self.gateway_origin()
-        if gateway and self._gateway_synced_for == state.public_url:
+        if gateway and self._gateway_binding == (gateway, state.public_url):
             return gateway, False
         return state.public_url, state.ephemeral
 
@@ -136,27 +157,47 @@ class TunnelPlugin(PluginBase):
             await finishing
             raise
 
+    def _cancel_event_retry(self) -> None:
+        task, self._event_retry_task = self._event_retry_task, None
+        self._event_attempted = None
+        self._track_cancelled_task(task)
+
     def _emit_online_event(
         self, url: str, mode: str, ephemeral: bool, *, stable_url: str = ""
     ) -> None:
+        # New state supersedes any notification still waiting for a subscriber.
         key = (url, stable_url)
-        if key == self._last_emitted_event:
+        if key == self._event_attempted:
             return
-        self._last_emitted_event = key
-        if hasattr(self.ctx, "emit_domain_event"):
-            payload = {
-                "public_url": url,
-                "mode": mode,
-                "ephemeral": bool(ephemeral and not stable_url),
-            }
-            if stable_url:
-                payload["stable_url"] = stable_url
-            self.ctx.emit_domain_event("tunnel.online", payload)
+        self._cancel_event_retry()
+        emit = getattr(self.ctx, "emit_domain_event", None)
+        if key == self._last_emitted_event or emit is None:
+            return
+        self._event_attempted = key
+        payload = {"public_url": url, "mode": mode, "ephemeral": bool(ephemeral and not stable_url)}
+        if stable_url:
+            payload["stable_url"] = stable_url
 
-    def _reserve_gateway_order(
-        self, gateway: str, server_order: tuple[int, int] | None
-    ) -> tuple[int, int]:
-        # Reserve before the first await: a cancelled or lost PUT may still reach the Worker.
+        def deliver() -> bool:
+            if emit("tunnel.online", payload) is True:
+                self._last_emitted_event = key
+                return True
+            return False
+
+        async def retry() -> None:
+            try:
+                for delay in self._event_retry_delays:
+                    await asyncio.sleep(delay)
+                    if deliver():
+                        return
+            finally:
+                if self._event_retry_task is asyncio.current_task():
+                    self._event_retry_task = None
+
+        if not deliver() and self._event_retry_delays:
+            self._event_retry_task = asyncio.create_task(retry())
+
+    def _gateway_orders(self, gateway):
         path = self.ctx.data_dir / "gateway_sync_state.json"
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError("Invalid gateway sync state file")
@@ -168,15 +209,41 @@ class TunnelPlugin(PluginBase):
         if not isinstance(orders, dict):
             raise ValueError("Invalid gateway sync state")
         key = hashlib.sha256(gateway.encode()).hexdigest()
-        previous = _gateway_order(orders[key]) if key in orders else (0, 0)
+        return path, orders, key
+
+    def _reserve_gateway_order(
+        self, gateway: str, server_order: tuple[int, int] | None
+    ) -> tuple[int, int]:
+        # A cancelled PUT can still arrive. Reserve its sequence, not its timestamp.
+        path, orders, key = self._gateway_orders(gateway)
+        record = orders.get(key, {})
+        if not isinstance(record, dict):
+            raise ValueError("Invalid gateway sync state")
+        previous = _gateway_order({
+            "last_ts": record.get("confirmed_ts", 0),
+            "last_seq": record.get("last_seq", 0 if key not in orders else None),
+        })
         if previous is None:
             raise ValueError("Invalid gateway sync state")
+        confirmed_ts, previous_seq = previous
         server_ts, server_seq = server_order or (0, 0)
-        ts = max(int(time.time()), previous[0], server_ts)
-        seq = max(previous[1], server_seq) + 1
-        orders[key] = {"last_ts": ts, "last_seq": seq}
+        now = int(time.time())
+        # Legacy last_ts entries were unconfirmed attempts. Ignore them, and
+        # never let a saved timestamp force a request outside the Worker window.
+        ts = now
+        for confirmed in (confirmed_ts, server_ts):
+            if confirmed <= now + GATEWAY_CLOCK_SKEW:
+                ts = max(ts, confirmed)
+        seq = max(previous_seq, server_seq) + 1
+        orders[key] = {"confirmed_ts": confirmed_ts, "last_seq": seq}
         atomic_write_text(path, json.dumps(orders))
         return ts, seq
+
+    def _confirm_gateway_order(self, gateway, ts, seq):
+        path, orders, key = self._gateway_orders(gateway)
+        if orders[key]["last_seq"] == seq:
+            orders[key]["confirmed_ts"] = ts
+            atomic_write_text(path, json.dumps(orders))
 
     async def _put_gateway_origin(self, gateway, secret, origin_url, ts, seq):
         nonce = secrets.token_hex(16)
@@ -216,20 +283,30 @@ class TunnelPlugin(PluginBase):
                 return False
             try:
                 response = await self._put_gateway_origin(gateway, secret, origin_url, ts, seq)
-                if 200 <= response.status_code < 300:
-                    self._gateway_synced_for = origin_url
+                if _matching_gateway_receipt(response, origin_url, seq):
+                    if (self.state.phase != "running" or self.state.public_url != origin_url
+                            or self.gateway_origin() != gateway):
+                        return False
+                    self._confirm_gateway_order(gateway, ts, seq)
+                    self._gateway_binding = (gateway, origin_url)
+                    self.checks = []
                     self.add_log(f"固定网关已同步至最新上游隧道：{gateway}")
                     return True
                 if response.status_code == 409:
                     if server_order is None and retry_delay is not None:
                         with suppress(ValueError, RecursionError):
-                            server_order = _gateway_order(json.loads(response.text))
+                            conflict = json.loads(response.text)
+                            if isinstance(conflict, dict) and conflict.get("error") == "stale_update":
+                                server_order = _gateway_order(conflict)
                         if server_order is not None:
                             # Spend the next attempt immediately, at most once per sync.
                             continue
                     self.add_log("固定网关拒绝了更新顺序，请检查系统时间和网关版本")
                     return False
-                self.add_log(f"固定网关更新返回状态 {response.status_code}")
+                if 200 <= response.status_code < 300:
+                    self.add_log("固定网关未确认本次更新，继续使用临时地址")
+                else:
+                    self.add_log(f"固定网关更新返回状态 {response.status_code}")
             except (PluginHttpError, OSError, ValueError):
                 self.add_log("固定网关更新请求失败")
             if retry_delay is None:
@@ -304,9 +381,10 @@ class TunnelPlugin(PluginBase):
     def update(self, state):
         prev_url = self.state.public_url
         prev_phase = self.state.phase
-        if prev_url != state.public_url:
+        if prev_url != state.public_url or prev_phase != state.phase:
             self.checks = []
-            self._gateway_synced_for = ""
+            self._gateway_binding = None
+            self._cancel_event_retry()
             self._cancel_gateway_sync()
         if (self.state.mode, prev_phase) != (state.mode, state.phase):
             self.add_log(f"{MODES[state.mode]} · {BADGES[state.phase][0]}")
@@ -328,6 +406,7 @@ class TunnelPlugin(PluginBase):
             and prev_phase == "running"
             and (
                 self._gateway_sync_task is not None
+                or self._event_attempted is not None
                 or self._last_emitted_event[0] == state.public_url
             )
         ):
@@ -413,7 +492,9 @@ class TunnelPlugin(PluginBase):
             active = self.state.phase in {"starting", "running", "reconnecting"}
             if not tunnel_changed:
                 if gateway_changed:
-                    self._gateway_synced_for = ""
+                    self._gateway_binding = None
+                    self.checks = []
+                    self._cancel_event_retry()
                     self._cancel_gateway_sync()
                     await self._drain_stopping_tasks()
                     if (
@@ -475,8 +556,9 @@ class TunnelPlugin(PluginBase):
     async def stop_locked(self):
         self._cancel_debounce()
         self._cancel_gateway_sync()
+        self._cancel_event_retry()
         await self._drain_stopping_tasks()
-        self._gateway_synced_for = ""
+        self._gateway_binding = None
         self._last_emitted_event = ("", "")
         if self.driver:
             await self.driver.stop()
@@ -570,6 +652,8 @@ class TunnelPlugin(PluginBase):
         if state.restart_count:
             summary += f" · 重连 {state.restart_count} 次"
         current_checks = {item["id"]: item for item in self.checks}
+        access_url, ephemeral = self.effective_access_url()
+        has_gateway = bool(access_url and access_url != state.public_url)
         panel = {
             "phase": state.phase,
             "badge": {"label": label, "tone": tone},
@@ -577,10 +661,10 @@ class TunnelPlugin(PluginBase):
             "alerts": self.alerts(),
             "checklist": [
                 current_checks.get(key) or check(key, "pending", "") for key in LABELS
+                if has_gateway or not key.startswith("gateway_")
             ],
             "logs": list(self.logs),
         }
-        access_url, ephemeral = self.effective_access_url()
         if access_url:
             panel["access_url"] = {
                 "label": "远程访问地址",
@@ -597,6 +681,8 @@ class TunnelPlugin(PluginBase):
             except ValueError:
                 local_url = ""
             state = self.state
+            access = self.effective_access_url()
+            gateway = access[0] if access[0] and access[0] != state.public_url else ""
             checks = await run_checks(
                 self.ctx.http,
                 self.make_driver(self.ctx.config),
@@ -604,8 +690,11 @@ class TunnelPlugin(PluginBase):
                 local_url,
                 state,
                 check_remote,
+                gateway=gateway,
             )
-            if state.public_url == self.state.public_url:
+            if (state.phase, state.public_url, access) == (
+                self.state.phase, self.state.public_url, self.effective_access_url()
+            ):
                 self.checks = checks
                 self.ctx.notify_state_changed()
             overall = (
