@@ -5,14 +5,46 @@ import gzip
 import hashlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tarfile
+from functools import lru_cache
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ROOT = REPO_ROOT
 PACKAGES = ROOT / "plugins"
 DIST = ROOT / "dist"
 EXCLUDED_PARTS = frozenset({"__pycache__", "ui_src", "node_modules"})
+
+
+@lru_cache(maxsize=1)
+def _git_executable_paths() -> frozenset[str]:
+    if os.name != "nt":
+        return frozenset()
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "-s", "--", "plugins"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+    except OSError:
+        return frozenset()
+    result = set()
+    for line in out.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[0].startswith("100755 "):
+            rel = parts[1]
+            result.add(rel.removeprefix("plugins/"))
+    return frozenset(result)
+
+
+def _is_executable(package: Path, relative: Path, source: Path) -> bool:
+    if os.name == "nt":
+        return f"{package.name}/{relative.as_posix()}" in _git_executable_paths()
+    return bool(source.stat().st_mode & 0o111)
 
 
 def build_archive(package: Path) -> bytes:
@@ -21,7 +53,9 @@ def build_archive(package: Path) -> bytes:
         with tarfile.open(
             fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT
         ) as archive:
-            for source in sorted(package.rglob("*")):
+            for source in sorted(
+                package.rglob("*"), key=lambda p: p.relative_to(package).as_posix()
+            ):
                 relative = source.relative_to(package)
                 if any(
                     part.startswith(".") or part in EXCLUDED_PARTS
@@ -34,7 +68,7 @@ def build_archive(package: Path) -> bytes:
                     continue
                 content = source.read_bytes()
                 info = tarfile.TarInfo(f"{package.name}/{relative.as_posix()}")
-                info.mode = 0o755 if (source.stat().st_mode & 0o111) else 0o644
+                info.mode = 0o755 if _is_executable(package, relative, source) else 0o644
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
     return data.getvalue()
@@ -69,8 +103,10 @@ def registry_entry(manifest: dict, sha256: str) -> dict:
 def _collect_outputs() -> tuple[dict[str, bytes], str]:
     archives: dict[str, bytes] = {}
     entries = []
-    for package in sorted(PACKAGES.glob("*/plugin.json")):
-        manifest = json.loads(package.read_text())
+    for package in sorted(
+        PACKAGES.glob("*/plugin.json"), key=lambda p: p.parent.name
+    ):
+        manifest = json.loads(package.read_text(encoding="utf-8"))
         plugin_id = manifest["id"]
         version = manifest["version"]
         if package.parent.name != plugin_id:
@@ -103,7 +139,7 @@ def build() -> None:
     for target, archive in new_archives.items():
         with target.open("xb") as output:
             output.write(archive)
-    (ROOT / "registry.json").write_text(registry_text)
+    (ROOT / "registry.json").write_text(registry_text, encoding="utf-8", newline="\n")
 
 
 def check() -> int:
@@ -114,7 +150,7 @@ def check() -> int:
         if target.is_symlink() or not target.is_file() or target.read_bytes() != archive:
             mismatches.append(f"dist/{filename}")
     registry_path = ROOT / "registry.json"
-    if not registry_path.is_file() or registry_path.read_text() != registry_text:
+    if not registry_path.is_file() or registry_path.read_text(encoding="utf-8") != registry_text:
         mismatches.append("registry.json")
     if mismatches:
         print(

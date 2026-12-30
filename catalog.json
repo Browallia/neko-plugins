@@ -518,15 +518,15 @@
       "summary": "高危：启动外部进程，通过 Tailscale 私网或 Cloudflare 公网开放远程访问。默认不自启，公网启动必须手动确认。",
       "category_label": "通知与隧道",
       "category": "alerts-tunnel",
-      "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
+      "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/docs/index.md",
       "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
       "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel",
       "author": "Neko PA contributors",
       "official": true,
-      "version": "0.2.2",
-      "min_pa_version": "1.5.0",
-      "sha256": "8bdeddd7f9866cb9b4b7d2d01f26a64e7d05c904fb13173ad73734ebc63a8de0",
-      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.2.2.tar.gz",
+      "version": "0.3.0",
+      "min_pa_version": "1.6.0",
+      "sha256": "5f8cab9f83271c1c947b22ed400add20ad1bed5e47ae6e59e6f015e153d910ea",
+      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
       "permissions_summary": [
         "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
         "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
@@ -535,7 +535,8 @@
         "host:info — 读取宿主绑定地址、端口和访问令牌强度信息。",
         "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
         "process:spawn:cloudflared — 由宿主管理启动 cloudflared 进程。",
-        "process:spawn:tailscale — 由宿主管理启动 tailscale 进程。"
+        "process:spawn:tailscale — 由宿主管理启动 tailscale 进程。",
+        "events:publish:tunnel.online — 向已订阅的插件发布 tunnel.online 事件。"
       ],
       "i18n": {
         "zh-CN": {
@@ -543,15 +544,15 @@
           "summary": "高危：启动外部进程，通过 Tailscale 私网或 Cloudflare 公网开放远程访问。默认不自启，公网启动必须手动确认。",
           "category_label": "通知与隧道",
           "category": "alerts-tunnel",
-          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/docs/index.md",
           "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "0.2.2",
-          "min_pa_version": "1.5.0",
-          "sha256": "8bdeddd7f9866cb9b4b7d2d01f26a64e7d05c904fb13173ad73734ebc63a8de0",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.2.2.tar.gz",
+          "version": "0.3.0",
+          "min_pa_version": "1.6.0",
+          "sha256": "5f8cab9f83271c1c947b22ed400add20ad1bed5e47ae6e59e6f015e153d910ea",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
           "permissions_summary": [
             "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
             "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
@@ -560,7 +561,8 @@
             "host:info — 读取宿主绑定地址、端口和访问令牌强度信息。",
             "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
             "process:spawn:cloudflared — 由宿主管理启动 cloudflared 进程。",
-            "process:spawn:tailscale — 由宿主管理启动 tailscale 进程。"
+            "process:spawn:tailscale — 由宿主管理启动 tailscale 进程。",
+            "events:publish:tunnel.online — 向已订阅的插件发布 tunnel.online 事件。"
           ],
           "downloads": null
         },
@@ -569,15 +571,15 @@
           "summary": "High risk: launches a process to expose Neko via private Tailscale or public Cloudflare. Auto-start is off by default. Public access requires manual confirmation.",
           "category_label": "Alerts & Tunnel",
           "category": "alerts-tunnel",
-          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/docs/index.md",
           "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-tunnel/README.md",
           "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel",
           "author": "Neko PA contributors",
           "official": true,
-          "version": "0.2.2",
-          "min_pa_version": "1.5.0",
-          "sha256": "8bdeddd7f9866cb9b4b7d2d01f26a64e7d05c904fb13173ad73734ebc63a8de0",
-          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.2.2.tar.gz",
+          "version": "0.3.0",
+          "min_pa_version": "1.6.0",
+          "sha256": "5f8cab9f83271c1c947b22ed400add20ad1bed5e47ae6e59e6f015e153d910ea",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-tunnel-0.3.0.tar.gz",
           "permissions_summary": [
             "network:loopback — Allows HTTP and HTTPS requests to loopback services through the managed HTTP interface.",
             "network:private — Allows HTTPS requests to private-network services through the managed HTTP interface.",
@@ -586,7 +588,8 @@
             "host:info — Reads the host bind address, port, and access token strength information.",
             "network:outbound:* — Allows HTTPS requests to any public host through the managed HTTP interface.",
             "process:spawn:cloudflared — Starts cloudflared under host process supervision.",
-            "process:spawn:tailscale — Starts tailscale under host process supervision."
+            "process:spawn:tailscale — Starts tailscale under host process supervision.",
+            "events:publish:tunnel.online — Publishes tunnel.online events to subscribed plugins."
           ],
           "downloads": null
         }

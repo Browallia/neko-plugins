@@ -31,7 +31,7 @@
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.4` | `1.5.0` | 同步 iPhone / Apple Watch 的健康记录并生成简报；WebDAV 仅限坚果云，也可使用 Webhook |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.2` | `1.5.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
 | [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.3` | `1.5.0` | 接入兼容 API、本地模型网关或独立 Codex 账号；辅助模型路由须单独开启 |
-| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.2.2` | `1.5.0` | 支持 Tailscale 私网和 Cloudflare 公网连接，默认不自启，公网启动须手动确认 |
+| [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.3.0` | `1.6.0` | 支持 Tailscale 私网和 Cloudflare 公网连接，提供端到端探活与事件通知，默认不自启，公网启动须手动确认 |
 
 本仓使用 **Neko v1.8.2** 验证全部插件；「研发项目」2.1.1 至少需要 v1.8.1。其他插件的最低宿主版本如表所示。升级时请核对宿主展示的权限差异与新包指纹。
 

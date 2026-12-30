@@ -325,7 +325,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             downloads = release_downloads(repo, token, plugins) if repo else {}
-            path.write_text(render(plugins, downloads), encoding="utf-8")
+            path.write_text(
+                render(plugins, downloads), encoding="utf-8", newline="\n"
+            )
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"catalog: {error}", file=sys.stderr)
         return 1
