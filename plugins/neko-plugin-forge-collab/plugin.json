@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
   "author": {
     "name": "Neko PA contributors"
@@ -308,6 +308,15 @@
             true
           ]
         }
+      },
+      "auto_review_ignore_paths": {
+        "type": "string",
+        "title": "仅提醒的 GitHub 提交路径",
+        "description": "用英文逗号分隔模式，例如 docs/**, *.md。所有变更路径均匹配且无其他待评审动态时，仅发送提醒。留空不过滤。",
+        "default": "",
+        "maxLength": 1024,
+        "x-tier": "advanced",
+        "x-group": "同步与提醒"
       }
     }
   },

@@ -190,7 +190,8 @@ def preview(rows):
 
 
 def snapshot_facts(snap):
-    return dict(state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
+    return dict(**({"head_sha": snap.head_sha, "head_repo": snap.head_repo} if snap.head_repo else {}),
+                state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
                 checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft, head=safe_text(snap.head_sha)[:12],
                 author=plain(snap.author, 100),
                 branch={"head": plain(snap.head_branch, 150), "base": plain(snap.base_branch, 150)},
@@ -224,10 +225,16 @@ def analysis(events):
             context_refs.append(key)
     count = len(facts)
     objects = len({row["ref_key"] for row in facts})
+    context = {}
+    if objects == 1 and context_refs:
+        current = facts[0]["current"]
+        if current.get("head_sha"):
+            context["review_context"] = {"reference": context_refs[0], "head_sha": current["head_sha"],
+                                         "head_repo": current["head_repo"], "author": current["author"]}
     return dict(
         title=f"Git 新动态 · {objects} 项",
         summary=f"收到 {count} 条未关联会话的 Git 通知。标题和正文摘录来自外部，原文链接随附。",
-        facts=dict(count=count, events=facts, context_refs=context_refs),
+        facts=dict(count=count, events=facts, context_refs=context_refs, **context),
     )
 
 

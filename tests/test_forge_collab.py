@@ -2639,3 +2639,86 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
         assert all("fetch_event_context" not in tool["name"] for tool in host.get(FORGE).manifest["tools"])
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('comparison,scope', [('ahead', 'compare'), ('diverged', 'head commit only'), ('large', 'head commit only')])
+async def test_incremental_prefetch_index_latest_comments_and_checks(comparison, scope):
+    prev, head = '1' * 40, '2' * 40
+    ref = WorkRef('github', 'github.com', 'org/app', 'mr', 7)
+    changed = [{'filename': name, 'patch': 'changed', 'additions': 3, 'deletions': 1, 'status': 'modified'}
+               for name in ('src/core.py', 'package-lock.json', 'dir/pnpm-lock.yaml', 'dist/out.js', 'x.min.js', 'x.tar.gz')]
+    files = [{'filename': f'old/{i}.py', 'patch': 'old'} for i in range(100)] + changed
+
+    def handler(url, kwargs):
+        assert url.startswith('https://api.github.com/repos/org/app/') and not kwargs['follow_redirects']
+        page = (kwargs['params'] or {}).get('page', 1)
+        if url.endswith('/pulls/7'):
+            return FakeResponse(200, {'head': {'sha': head, 'repo': {'full_name': 'org/app'}}, 'changed_files': len(files)})
+        if url.endswith('/files'):
+            return FakeResponse(200, files[(page-1)*100:page*100])
+        if url.endswith(f'/compare/{prev}...{head}'):
+            return FakeResponse(200, {'status': 'ahead' if comparison == 'large' else comparison,
+                                      'files': changed * 50 if comparison == 'large' else changed})
+        if url.endswith('/commits/' + head):
+            assert comparison != 'ahead'
+            return FakeResponse(200, {'sha': head, 'files': changed})
+        if url.endswith(f'/commits/{head}/status'):
+            return FakeResponse(200, {'sha': head, 'state': 'success', 'total_count': 1})
+        if url.endswith(f'/commits/{head}/check-runs'):
+            return FakeResponse(200, {'total_count': 2, 'check_runs': [
+                {'name': 'lint', 'status': 'completed', 'conclusion': 'success', 'head_sha': head},
+                {'name': 'stale', 'head_sha': prev}]})
+        if page == 1:
+            return FakeResponse(200, [{'body': 'old'}], {'Link': '<https://other.example/?page=9>; rel="last"'})
+        return FakeResponse(200, [{'body': f'@mention page {page}'}])
+
+    source = GitHubSource(http=FakeHttpPort(handler))
+    result = await source.fetch_review_context(ref, {'head_sha': head, 'prev_sha': prev})
+    assert result['coverage']['diff_scope'] == scope
+    assert len(result['files']) == 106 and result['files'][-1] == {
+        'path': 'x.tar.gz', 'status': 'modified', 'additions': 3, 'deletions': 1}
+    assert result['diff'] == [{'path': 'src/core.py', 'patch': 'changed'}]
+    assert result['ci']['commit_status'] == 'success'
+    assert result['ci']['head_sha'] == head and [r['name'] for r in result['ci']['runs']] == ['lint']
+    assert all(notes[0]['body'] == '@mention page 9' for notes in result['comments'].values())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('patterns,rename,notify', [('', False, False), ('docs/**', False, True), ('docs/**', True, False)])
+async def test_preflight_downgrades_only_complete_ignored_updates(root, monkeypatch, patterns, rename, notify):
+    from backend.core import storage
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        receiver = FakeAnalyze()
+        monkeypatch.setattr(git.ctx.attention, 'analyze', receiver)
+        src = FakeSource()
+        src.forge, src.host = 'github', 'github.com'
+        git.sensor.source = src
+        git.sensor.ignore_paths = [patterns] if patterns else []
+        ref = WorkRef('github', 'github.com', 'org/app', 'mr', 7)
+        prev, head = '3' * 40, '4' * 40
+        src.items[ref.key] = ItemSnapshot(ref, 'PR', 'opened', '1', head_sha=prev, author='alice', head_repo='org/app')
+        assert (await git._follow('add', [ref.web_url], mode='analyze'))['ok']
+        src.items[ref.key] = replace(src.items[ref.key], head_sha=head, updated_at='2')
+        calls = []
+
+        async def compare(r, before, after):
+            calls.append((r.key, before, after))
+            return [{'filename': 'docs/index.md', **({'previous_filename': 'src/main.py'} if rename else {})}]
+
+        src.compare_files = compare
+        assert (await git.sensor.poll_once())['ok']
+        assert (await git.sensor.poll_once())['new_events'] == 0
+        assert calls == ([(ref.key, prev, head)] if patterns else [])
+        with storage.database() as db:
+            assert db.execute("SELECT count(*) FROM attention_items WHERE level='followup'").fetchone()[0] == int(notify)
+        if notify:
+            assert not receiver.calls
+        else:
+            facts = receiver.calls[0][-1]
+            assert facts['review_context'] == dict(reference=ref.key, prev_sha=prev, head_sha=head, head_repo='org/app', author='alice')
+    finally:
+        await host.close()

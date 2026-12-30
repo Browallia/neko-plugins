@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
 import re
@@ -100,6 +101,20 @@ _ACTION_LABELS = {
     "comment": "有新评论",
     "state_change": "状态已变更",
 }
+
+
+def _ignored_files(rows, patterns):
+    if not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        paths = [row.get("filename")]
+        if row.get("status") == "renamed" or "previous_filename" in row:
+            paths.append(row.get("previous_filename"))
+        if not all(isinstance(path, str) and path and any(fnmatch.fnmatchcase(path, p) for p in patterns) for path in paths):
+            return False
+    return True
 
 
 def _mentions_user(body: str, username: str) -> bool:
@@ -224,6 +239,7 @@ class ForgeSensor:
         usernames: dict[SourceKey, str] | None = None,
         ignored_bots: str | Iterable[str] = DEFAULT_BOTS,
         presence: PeerPresence | None = None,
+        auto_review_ignore_paths: str = "",
         max_delivery_attempts: int = 2,
         redeliver_after_sec: int = 600,
         min_wakeup_interval_sec: int = 300,
@@ -244,6 +260,7 @@ class ForgeSensor:
         }
         bots = ignored_bots.split(",") if isinstance(ignored_bots, str) else ignored_bots
         self.ignored_bots = {bot.strip().lower() for bot in bots if bot.strip()}
+        self.ignore_paths = [p.strip() for p in auto_review_ignore_paths.split(",") if p.strip()]
         self.presence = presence
         self.max_delivery_attempts = max_delivery_attempts
         self.redeliver_after_sec = redeliver_after_sec
@@ -734,7 +751,21 @@ class ForgeSensor:
                         mr.created_at,
                     )
                 )
-        events.extend(await self._edges(watch, snap, intent))
+        edges = await self._edges(watch, snap, intent)
+        if (self.ignore_paths and watch.get("follow_mode") == "analyze" and not events and not force_refresh
+                and complete and edges and all(e.kind == "mr_updated" for e in edges)
+                and any(e.event_key.startswith("new_commit:") for e in edges)
+                and (compare := getattr(source, "compare_files", None))):
+            rows = await compare(ref, watch["last_head_sha"], snap.head_sha)
+            if _ignored_files(rows, self.ignore_paths):
+                for event in edges:
+                    event.payload["reminder_only"] = True
+        events.extend(edges)
+        for event in events:
+            if ref.kind == "mr" and event.ref.key == ref.key:
+                event.payload.update(head_sha=snap.head_sha, head_repo=snap.head_repo, pr_author=snap.author)
+                if event.event_key.startswith("new_commit:"):
+                    event.payload["prev_sha"] = watch["last_head_sha"]
         return await asyncio.to_thread(
             self.store.advance_watch_and_enqueue,
             ref.key,

@@ -224,6 +224,7 @@ class ForgeCollabPlugin(PluginBase):
             usernames=usernames,
             ignored_bots=cfg.get("ignored_bots", DEFAULT_BOTS),
             presence=presence,
+            auto_review_ignore_paths=cfg.get("auto_review_ignore_paths", ""),
             max_delivery_attempts=int(cfg.get("max_delivery_attempts") or 2),
             min_wakeup_interval_sec=int(cfg.get("min_wakeup_interval_sec", 300)),
             on_batch=self._deliver_batch,
@@ -284,17 +285,26 @@ class ForgeCollabPlugin(PluginBase):
                 prefix = link if len(link) <= 300 else _tag(ref)
                 summary = (prefix + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
                 event_id = hashlib.sha256(matched[0]["event_key"].encode()).hexdigest()
-                if watch["follow_mode"] == "analyze" and callable(getattr(self.ctx.attention, "analyze", None)):
+                reminder = all(e["payload"].get("reminder_only") for e in matched)
+                if not reminder and watch["follow_mode"] == "analyze" and callable(getattr(self.ctx.attention, "analyze", None)):
                     facts = {"url": ref.web_url, "state": watch["last_state"], "checks": watch["last_ci_status"],
                              "changes": [_change_text(e) for e in matched]}
                     if ref.kind == "mr" and len(ref.key) <= 512:
                         facts["context_refs"] = [ref.key]
+                        # Pin to this delivered batch, not a watch cursor advanced by a later poll.
+                        if all(e["ref_key"] == ref.key for e in matched):
+                            heads = [e["payload"] for e in matched if e["payload"].get("head_sha")]
+                            prev = next((e["payload"]["prev_sha"] for e in matched if e["payload"].get("prev_sha")), "")
+                            if heads:
+                                last = heads[-1]
+                                facts["review_context"] = {"reference": ref.key, "head_sha": last["head_sha"], "prev_sha": prev,
+                                                           "head_repo": last.get("head_repo"), "author": last.get("pr_author")}
                     if not await asyncio.to_thread(
                         self.ctx.attention.analyze, f"{target_id}:{event_id}", revision=1,
                         title="Git 关注有更新", summary=summary, facts=facts,
                     ):
                         return False
-                elif target_id.startswith("personal:"):
+                elif not reminder and target_id.startswith("personal:"):
                     result = await asyncio.to_thread(self.ctx.continuations.signal, target_id.split(":")[1],
                         event_id=event_id, summary=summary)
                     if result == "retry":
@@ -302,8 +312,9 @@ class ForgeCollabPlugin(PluginBase):
                 else:
                     if not self.ctx.attention or self.ctx.attention.closed:
                         return False
-                    await asyncio.to_thread(self.ctx.attention.upsert, f"{target_id}:{event_id[:24]}", level="followup", revision=1,
-                                              title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary)
+                    if await asyncio.to_thread(self.ctx.attention.upsert, f"{target_id}:{event_id[:24]}", level="followup", revision=1,
+                                               title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary) is False:
+                        return False
                 if watch["follow_mode"] == "once":
                     await asyncio.to_thread(self.store.remove_watch, watch["ref_key"], target_id=target_id)
                 else:
@@ -511,12 +522,12 @@ class ForgeCollabPlugin(PluginBase):
     def _inbox_cards(self):
         return json.loads(self.store.get_meta("inbox_cards", "{}"))
 
-    async def fetch_event_context(self, reference: str) -> dict | None:
+    async def fetch_event_context(self, reference: str, context=None) -> dict | None:
         """Optional host-only SDK hook; never registered as a model-facing tool."""
         ref = self._parse_ref(reference)
         if ref.kind != "mr" or ref.iid < 1 or not self.sensor:
             return None
-        return await self.sensor.source_for(ref).fetch_review_context(ref)
+        return await self.sensor.source_for(ref).fetch_review_context(ref, context)
 
     async def _prepare_analysis(self, fresh):
         # Match using local project goals, never a target suggested by the notification.

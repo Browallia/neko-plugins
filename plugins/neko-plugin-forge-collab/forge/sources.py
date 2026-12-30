@@ -11,6 +11,7 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
 import re
@@ -136,39 +137,148 @@ def _rows(rows, fields, budget, text):
     return result
 
 
-async def _review_context(source, ref, files_path, file_fields, comment_paths):
-    # One page per endpoint; no comment-driven requests, pagination or redirects.
-    # Keep separately budgeted file names even when a patch is exceptionally large.
-    async def first_page(path):
-        try:
-            data, _ = await source._get(path, params={"per_page": 20, "page": 1})
-            return data if isinstance(data, list) else None
-        except (PluginHttpError, ValueError):
-            return None
+_SHA = re.compile(r"[0-9a-fA-F]{40}")
+_BUILD_FILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "*.lock", "*.min.js", "*.min.css",
+                "*.map", "*.zip", "*.gz", "*.tar", "*.tgz", "*.jar", "*.7z", "*.wasm", "*.pdf", "*.png", "*.jpg")
 
-    async with asyncio.timeout(10):
-        snap = await source.fetch_item(ref, **({"checks": False} if ref.forge == "github" else {}))
-        files, *comments = await asyncio.gather(first_page(files_path), *(first_page(p) for p in comment_paths.values()))
+
+def _skip_patch(path):
+    parts = path.lower().split("/")
+    return (any(part in {"dist", "build", "node_modules", "target", "__pycache__"} for part in parts[:-1])
+            or any(fnmatch.fnmatchcase(parts[-1], pattern) for pattern in _BUILD_FILES))
+
+
+def _last_page(headers):
+    # Reconstruct requests on the original endpoint; never follow a Link URL with credentials.
+    match = re.search(r'<[^>]*[?&]page=(\d{1,9})[^>]*>;\s*rel="last"', _header(headers, "link") or "")
+    return int(match[1]) if match else 1
+
+
+async def _optional(source, path, params=None):
+    try:
+        async with asyncio.timeout(4):
+            return await source._get(path, params=params)
+    except (PluginHttpError, ValueError, OSError, TimeoutError):
+        return None, {}
+
+
+async def _review_context(source, ref, files_path, file_fields, comment_paths, context=None):
+    github = ref.forge == "github"
+    # Older hosts drop an entire response above 32 KiB; keep their excerpts compact.
+    expanded = context is not None
+    async with asyncio.timeout(5):
+        snap = await source.fetch_item(ref, **({"checks": False} if github else {}))
+    sha = snap.head_sha
+    commit_root = f"repos/{ref.repo}/commits/{sha}"
+
+    async def file_pages():
+        files = []
+        count = 100 if expanded else 20
+        for page in range(1, (3 if expanded else 1) + 1):
+            rows, _ = await _optional(source, files_path, {"per_page": count, "page": page})
+            if not isinstance(rows, list):
+                return files or None
+            files.extend(rows[:count])
+            if len(rows) < count or snap.changed_files == len(files):
+                break
+        return files
+
+    async def latest(path):
+        params = {"per_page": 20, "page": 1}
+        rows, headers = await _optional(source, path, params)
+        if not isinstance(rows, list) or not github:
+            return rows if isinstance(rows, list) else None  # GitLab notes default to newest first
+        last = _last_page(headers)
+        if last > 1:
+            tail, _ = await _optional(source, path, dict(params, page=last))
+            if not isinstance(tail, list):
+                return None
+            if len(tail) < 20 and last > 2:
+                rows, _ = await _optional(source, path, dict(params, page=last - 1))
+            rows = (rows or []) + tail
+        return list(reversed(rows))
+
+    async def delta():
+        prev = (context or {}).get("prev_sha")
+        if (context or {}).get("head_sha") not in (None, "", sha):
+            return None, "pr (head changed since notification)"
+        if not (github and prev and _SHA.fullmatch(sha)
+                and isinstance(prev, str) and _SHA.fullmatch(prev) and prev != sha):
+            return None, "pr"
+        rows = await source.compare_files(ref, prev, sha)
+        if rows is not None:
+            return rows, "compare"
+        commit, _ = await _optional(source, commit_root)
+        if isinstance(commit, dict) and commit.get("sha") == sha and isinstance(commit.get("files"), list):
+            return commit["files"], "head commit only"
+        return None, "pr (comparison unavailable)"
+
+    async def checks():
+        if not github or not _SHA.fullmatch(sha):
+            return None
+        (data, _), (status, _) = await asyncio.gather(
+            _optional(source, commit_root + "/check-runs", {"per_page": 100}),
+            _optional(source, commit_root + "/status", {"per_page": 1}),
+        )
+        ci = {"head_sha": sha}
+        if isinstance(data, dict) and isinstance(data.get("check_runs"), list):
+            ci["runs"] = _rows([r for r in data["check_runs"] if isinstance(r, dict) and r.get("head_sha") == sha],
+                               (("name", "name", 160), ("status", "status", 32), ("conclusion", "conclusion", 48)), 2400, text)
+            if isinstance(data.get("total_count"), int):
+                ci["total"] = data["total_count"]
+        if isinstance(status, dict) and status.get("sha") == sha and status.get("total_count"):
+            ci["commit_status"] = text(status.get("state"), 32)
+        return ci if len(ci) > 1 else None
 
     def text(value, limit):
         return _bounded_text(value, limit, source._token)
 
-    patch_key = "patch" if ref.forge == "github" else "diff"
+    files, (increment, scope), ci, *comments = await asyncio.gather(
+        file_pages(), delta(), checks(), *(latest(path) for path in comment_paths.values()))
+    key = "filename" if github else "new_path"
+    patch_key = "patch" if github else "diff"
+    candidates = increment if increment is not None else files
+    patches = []
+    budget = 180 * 1024 if expanded else 12000
+    for row in sorted(candidates or [], key=lambda r: str(r.get(key, "")).lower().endswith((".md", ".rst"))):
+        if _skip_patch(str(row.get(key, ""))) or not row.get(patch_key):
+            continue
+        path = text(row.get(key), 360)
+        remaining = budget - _evidence_size({"path": path, "patch": ""}) - 2
+        if remaining < 64:
+            break
+        patch = text(row[patch_key], min(remaining, 32000 if expanded else 4200))
+        item = {"path": path, "patch": patch}
+        budget -= _evidence_size(item) + 2
+        patches.append(item)
+    index = []
+    legacy_index_budget = 5000
+    for row in files or []:
+        entry = {name: text(row.get(field), limit) for name, field, limit in file_fields if row.get(field) is not None}
+        if github:
+            entry.update({k: row[k] for k in ("additions", "deletions") if type(row.get(k)) is int})
+        if not expanded:
+            legacy_index_budget -= _evidence_size(entry) + 2
+            if legacy_index_budget < 0:
+                break
+        index.append(entry)
     return {
         "metadata": {
             "ref": text(ref.key, 512), "url": text(ref.web_url, 720), "title": text(snap.title, 300),
-            "author": text(snap.author, 128), "state": text(snap.state, 32),
+            "head_repo": text(snap.head_repo, 200), "author": text(snap.author, 128), "state": text(snap.state, 32),
             "head": text(snap.head_branch, 160), "base": text(snap.base_branch, 160),
-            "head_sha": text(snap.head_sha, 64), "diff_stat": snap.diff_stat(),
-            "body": text(snap.body, 1400),
+            "head_sha": text(sha, 64), "diff_stat": snap.diff_stat(), "body": text(snap.body, 1400),
         },
-        "files": None if files is None else _rows(files, file_fields, 5000, text),
-        "diff": None if files is None else _rows(files, (*file_fields, ("patch", patch_key, 4200)), 13000, text),
+        "files": index if files is not None else None,
+        "ci": ci,
         "comments": {kind: None if rows is None else _rows(
-            rows, (("body", "body", 900), ("path", "path", 160)), 1900, text,
+            rows, (("body", "body", 1200), ("path", "path", 160)), 3500 if expanded else 1600, text,
         ) for kind, rows in zip(comment_paths, comments, strict=True)},
-        "coverage": "First-page excerpts only; fields and lists can be truncated. Null means unavailable. "
-                    "A missing patch does not imply an unchanged file.",
+        "diff": patches if candidates is not None else None,
+        "coverage": {"diff_scope": scope, "from": text((context or {}).get("prev_sha"), 64) if scope == "compare" else None,
+                     "indexed": len(index), "index_complete": len(index) == snap.changed_files if files is not None else False,
+                     "patched": len(patches),
+                     "note": "Bounded excerpts. Generated files are index-only; absent or partial patches are not proof of no change."},
     }
 
 
@@ -314,11 +424,11 @@ class GitLabSource:
             body=str(data.get("description") or ""),
         )
 
-    async def fetch_review_context(self, ref: WorkRef) -> dict:
+    async def fetch_review_context(self, ref: WorkRef, context=None) -> dict:
         path = f"projects/{_project_path(ref.repo)}/merge_requests/{ref.iid}"
         return await _review_context(self, ref, f"{path}/diffs", (
             ("path", "new_path", 240), ("previous_path", "old_path", 240),
-        ), {"notes": f"{path}/notes"})
+        ), {"notes": f"{path}/notes"}, context)
 
     async def fetch_notes_since(
         self, ref: WorkRef, after_note_id: int, *, after_review_note_id: int = 0
@@ -561,6 +671,7 @@ class GitHubSource:
             web_url=str(data.get("html_url") or ref.web_url),
             head_sha=sha,
             head_branch=str(head.get("ref") or ""),
+            head_repo=str((head.get("repo") or {}).get("full_name") or "") if self.base_url == "https://api.github.com" else "",
             base_branch=str((data.get("base") or {}).get("ref") or ""),
             additions=data.get("additions"),
             deletions=data.get("deletions"),
@@ -574,12 +685,23 @@ class GitHubSource:
             user_notes_count=int(data.get("comments") or 0) + int(data.get("review_comments") or 0),
         )
 
-    async def fetch_review_context(self, ref: WorkRef) -> dict:
+    async def fetch_review_context(self, ref: WorkRef, context=None) -> dict:
         path = f"repos/{ref.repo}/pulls/{ref.iid}"
         return await _review_context(self, ref, f"{path}/files", (
             ("path", "filename", 240), ("previous_path", "previous_filename", 240), ("status", "status", 32),
         ), {"discussion": f"repos/{ref.repo}/issues/{ref.iid}/comments",
-            "inline": f"{path}/comments", "reviews": f"{path}/reviews"})
+            "inline": f"{path}/comments", "reviews": f"{path}/reviews"}, context)
+
+    async def compare_files(self, ref, prev, head):
+        if not all(isinstance(v, str) and _SHA.fullmatch(v) for v in (prev, head)):
+            return None
+        data, _ = await _optional(self, f"repos/{ref.repo}/compare/{prev}...{head}", {"per_page": 1})
+        if isinstance(data, dict) and data.get("status") == "ahead":
+            rows = data.get("files")
+            # GitHub caps the comparison at 300 paths and has no file continuation.
+            if isinstance(rows, list) and 0 < len(rows) < 300:
+                return rows
+        return None
 
     async def _check_status(self, repo: str, sha: str) -> tuple[str, str]:
         running = passed = False
@@ -644,11 +766,9 @@ class GitHubSource:
             return await self._get(path, params={"per_page": 50, "page": page})
 
         first, headers = await fetch(1)
-        link = _header(headers, "link") or ""
-        last = re.search(r'<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"', link)
+        end = _last_page(headers)
         collected = list(first)
-        if last and int(last[1]) > 1:
-            end = int(last[1])
+        if end > 1:
             for page in range(end, 1, -1):
                 if end - page >= _MAX_NOTE_PAGES - 1:
                     raise PluginHttpError("GitHub 评论分页超过检查上限，未更新进度")
