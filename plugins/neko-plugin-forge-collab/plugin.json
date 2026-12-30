@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "id": "neko-plugin-forge-collab",
   "name": "Git 协作",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。可以只收提醒，也可以提前告诉 Neko 收到更新后要做什么。",
   "author": {
     "name": "Neko PA contributors"
@@ -307,6 +307,139 @@
           "peer_presence_enabled": [
             true
           ]
+        }
+      },
+      "action_merged": {
+        "type": "string",
+        "title": "PR/MR 已合入",
+        "description": "合并请求合入时如何处理，不区分合入人。",
+        "default": "notify",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_closed": {
+        "type": "string",
+        "title": "议题或 PR/MR 已关闭",
+        "description": "议题或未合入的合并请求关闭时如何处理。",
+        "default": "notify",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_self_commit": {
+        "type": "string",
+        "title": "本人推送新提交",
+        "description": "提交作者为当前连接账号时如何处理，包括向他人的合并请求提交修复。",
+        "default": "notify",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_commit_pushed": {
+        "type": "string",
+        "title": "他人推送新提交或关联 PR/MR",
+        "description": "他人推送新提交或议题关联新的合并请求时如何处理。仅提醒的路径规则仍然有效。",
+        "default": "analyze",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_comment_mention": {
+        "type": "string",
+        "title": "他人评论、评审或提及",
+        "description": "收到他人评论、评审、提及或指派等动态时如何处理。",
+        "default": "analyze",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_ci_failed": {
+        "type": "string",
+        "title": "CI 失败或合并冲突",
+        "description": "自动检查失败或发现合并冲突时如何处理。",
+        "default": "analyze",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
+        }
+      },
+      "action_ci_passed": {
+        "type": "string",
+        "title": "CI 通过或等待手动运行",
+        "description": "自动检查通过或等待手动运行时如何处理。",
+        "default": "notify",
+        "enum": [
+          "analyze",
+          "notify",
+          "ignore"
+        ],
+        "x-tier": "advanced",
+        "x-group": "事件处理策略",
+        "x-widget": "segmented",
+        "x-enum-labels": {
+          "analyze": "分析 / 可派任务",
+          "notify": "仅发通知",
+          "ignore": "静默忽略"
         }
       },
       "auto_review_ignore_paths": {

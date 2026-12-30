@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from conftest import DEV_PROJECTS, REPO, approve_project_tool, enable, new_host
@@ -24,7 +25,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from forge.inbox import item_key  # noqa: E402
 from forge.sensor import DEFAULT_BOTS, ForgeSensor  # noqa: E402
-from forge.sources import AiOrgPresence, GitHubSource, GitLabSource  # noqa: E402
+from forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _evidence_size  # noqa: E402
 from forge.store import ForgeStore  # noqa: E402
 from forge.types import (  # noqa: E402
     ForgeEvent,
@@ -692,7 +693,7 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
     runs[:] = [{"status": "completed", "conclusion": "success"}]
     assert (await sensor.poll_once())["new_events"] == 1
     assert store.find_watch(ref.key)["last_ci_status"] == "success"
-    # The notification thread id is reused on the next mention.
+    # Two real mentions can arrive under the same notification thread id.
     notifications.append(
         {
             "id": "12",
@@ -702,9 +703,11 @@ async def test_github_own_pr_reviews_checks_noise_and_independent_event_ids(tmp_
             "subject": {"url": "url/42", "type": "PullRequest"},
         }
     )
-    assert (await sensor.poll_once())["new_events"] == 1
-    notifications[0]["updated_at"] = "b"
-    assert (await sensor.poll_once())["new_events"] == 1
+    for i, stamp in enumerate(("a", "b"), 104):
+        notifications[0]["updated_at"] = stamp
+        comments.append({"id": i, "user": {"login": "bob"}, "body": "@alice please review"})
+        assert (await sensor.poll_once())["new_events"] == 1
+    assert not any(e["kind"] == "inbox_item" for e in store.pending_events())
     assert (await sensor.poll_once())["new_events"] == 0
 
 
@@ -1363,6 +1366,7 @@ async def test_personal_git_and_project_follow_use_main_continuations(root, monk
     try:
         dev = await enable(host, DEV_PROJECTS)
         git = await enable(host, FORGE)
+        monkeypatch.setattr(git.ctx, "config", dict(git.ctx.config, action_merged="ignore"))
         projects = sys.modules[dev.__class__.__module__]
         pid = projects.store.create(projects.models.Create(goal="MixCode"), "user")["id"]
         source = FakeSource()
@@ -2521,6 +2525,7 @@ async def test_delivery_wire_budget(root, monkeypatch, target):
     try:
         git = await enable(host, FORGE)
         git.sensor.min_wakeup_interval_sec = 0
+        monkeypatch.setattr(git.ctx, "config", dict(git.ctx.config, action_comment_mention="ignore"))
         ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 1)
         git.store.upsert_watch(ref, target, intent="delegate")
         events = [notice(ref, str(i)) for i in range(25)]
@@ -2629,6 +2634,7 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
         assert any("note" in rows[0]["body"] for rows in result["comments"].values() if rows)
         if forge == "github":
             assert result["comments"]["reviews"] is None
+            assert not result["coverage"]["comments"]["reviews"]["complete"]
         serialized = json.dumps(result, ensure_ascii=False)
         assert len(serialized.replace("<", "\\u003c").replace(">", "\\u003e").encode()) < 32000
         assert token not in serialized
@@ -2682,6 +2688,7 @@ async def test_incremental_prefetch_index_latest_comments_and_checks(comparison,
     assert result['ci']['commit_status'] == 'success'
     assert result['ci']['head_sha'] == head and [r['name'] for r in result['ci']['runs']] == ['lint']
     assert all(notes[0]['body'] == '@mention page 9' for notes in result['comments'].values())
+    assert all(not coverage["complete"] for coverage in result["coverage"]["comments"].values())
 
 
 @pytest.mark.anyio
@@ -2700,7 +2707,7 @@ async def test_preflight_downgrades_only_complete_ignored_updates(root, monkeypa
         git.sensor.ignore_paths = [patterns] if patterns else []
         ref = WorkRef('github', 'github.com', 'org/app', 'mr', 7)
         prev, head = '3' * 40, '4' * 40
-        src.items[ref.key] = ItemSnapshot(ref, 'PR', 'opened', '1', head_sha=prev, author='alice', head_repo='org/app')
+        src.items[ref.key] = ItemSnapshot(ref, 'PR', 'opened', '1', head_sha=prev, author='bob', head_repo='org/app')
         assert (await git._follow('add', [ref.web_url], mode='analyze'))['ok']
         src.items[ref.key] = replace(src.items[ref.key], head_sha=head, updated_at='2')
         calls = []
@@ -2719,6 +2726,266 @@ async def test_preflight_downgrades_only_complete_ignored_updates(root, monkeypa
             assert not receiver.calls
         else:
             facts = receiver.calls[0][-1]
-            assert facts['review_context'] == dict(reference=ref.key, prev_sha=prev, head_sha=head, head_repo='org/app', author='alice')
+            assert facts['review_context'] == dict(reference=ref.key, prev_sha=prev, head_sha=head, head_repo='org/app', author='bob')
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+async def test_github_notification_for_object_is_not_a_mention(tmp_path):
+    ref = WorkRef("github", "github.com", "org/app", "mr", 7)
+    api_url = "https://api.github.com/repos/org/app/pulls/7"
+    notifications = []
+    for i, url in enumerate((api_url, api_url + "/reviews/10", None)):
+        notifications.append({"id": i, "reason": "mention", "repository": {"full_name": ref.repo},
+                              "subject": {"type": "PullRequest", "url": api_url, "latest_comment_url": url}})
+    source = GitHubSource(http=FakeHttpPort(
+        lambda url, _: FakeResponse(200, notifications if url.endswith("/notifications") else {"login": "alice"})
+    ))
+    store = ForgeStore(tmp_path / "db")
+    store.set_meta("inbox_baseline:github:github.com", "")
+    await ForgeSensor(store, source).poll_once()
+    assert [e["payload"]["action"] for e in store.unassigned_events()] == ["state_change", "mention", "mention"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+@pytest.mark.parametrize("case, expected", [
+    ("self", ["mr_merged"]), ("external", ["comment_added"]),
+    ("item_failed", ["inbox_item"]), ("notes_failed", ["inbox_item"]), ("reviews_failed", ["inbox_item"]),
+])
+async def test_opaque_inbox_mention_depends_on_poll_completeness(tmp_path, forge, case, expected):
+    src = FakeSource()
+    src.forge = forge
+    ref = WorkRef(forge, src.host, "org/app", "mr", 7)
+    store = ForgeStore(tmp_path / "db")
+    sensor = ForgeSensor(store, src)
+    src.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", author="alice")
+    await sensor.bind("notify:7", ref, follow_mode="analyze")
+    await sensor.poll_once()
+    src.inbox = [InboxEntry("1", "mention", ref, "", "PR", "", "")]
+
+    async def fail(*args, **kwargs):
+        raise PluginHttpError("Missing read permission")
+
+    async def approve(*args):
+        return [NoteItem(200, "alice", "Looks good", "", review_state="APPROVED")]
+
+    if case == "self":
+        src.items[ref.key] = replace(src.items[ref.key], state="merged")
+        src.fetch_reviews_since = approve
+        src.notes[ref.key] = [NoteItem(100, "alice", "Merging now", "")]
+    elif case == "external":
+        src.notes[ref.key] = [NoteItem(100, "bob", "@alice please take a look", "")]
+    elif case == "item_failed":
+        src.fail_items.add(ref.key)
+    elif case == "notes_failed":
+        src.fetch_notes_since = fail
+    else:
+        src.fetch_reviews_since = fail
+    assert (await sensor.poll_once())["new_events"] == len(expected)
+    assert [e["kind"] for e in store.pending_events()] == expected
+
+
+@pytest.mark.anyio
+async def test_gitlab_todos_preserve_author_and_note_matching(tmp_path):
+    ref = WorkRef("gitlab", "gitlab.example.com", "org/app", "mr", 7)
+    todos, notes = [], []
+
+    def handler(url, _):
+        path = url.rsplit("/", 1)[-1]
+        return FakeResponse(200, {"user": {"username": "alice"}, "todos": todos,
+                                  "7": {"author": {"username": "alice"}, "updated_at": "1"},
+                                  "discussions": [{"notes": notes}]}[path])
+
+    src = GitLabSource("https://gitlab.example.com", "", http=FakeHttpPort(handler))
+    store = ForgeStore(tmp_path / "db")
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("notify:7", ref, follow_mode="analyze")
+    await sensor.poll_once()
+    for i, user in enumerate(("bob", "bob", "alice"), 1):
+        author = {"username": user}
+        todos.append({"id": i, "action_name": "mentioned", "target_type": "MergeRequest", "target": {"iid": 7},
+                      "project": {"path_with_namespace": ref.repo}, "author": author,
+                      "body": "@alice question", "target_url": f"{ref.web_url}#note_{i}"})
+        notes.append({"id": i, "author": author, "body": "@alice different text", "system": i == 2})
+    assert (await sensor.poll_once())["new_events"] == 2
+    events = {e["kind"]: e["payload"] for e in store.pending_events()}
+    assert events["comment_added"]["note_id"] == 1  # Matched by note URL, not the body.
+    assert events["inbox_item"]["inbox_id"] == "2"  # Rich todo survives if no note was found.
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+async def test_commit_author_is_read_once_per_changed_head(tmp_path, forge):
+    sha, head = "1" * 40, "2" * 40
+    state = {"sha": sha, "owner": "bob", "author": "alice"}
+    ref = WorkRef(forge, "github.com" if forge == "github" else "gitlab.example.com", "org/app", "mr", 7)
+    commit_calls = []
+
+    def handler(url, _):
+        user = {"login": state["owner"], "username": state["owner"]}
+        if url.endswith("/user"):
+            return FakeResponse(200, {"login": "alice", "username": "alice", "commit_email": "a@example.com"})
+        if url.endswith("/7"):
+            return FakeResponse(200, {"head": {"sha": state["sha"]}, "sha": state["sha"], "user": user, "author": user})
+        if url.endswith("/commits/" + state["sha"]):
+            commit_calls.append(url)
+            if not state["author"]:
+                return FakeResponse(403)
+            return FakeResponse(200, {"author": {"login": state["author"]},
+                                      "author_name": "Developer", "author_email": state["author"][0] + "@example.com"})
+        if url.endswith(("/check-runs", "/status")):
+            return FakeResponse(200, {})
+        return FakeResponse(200, [])
+
+    http = FakeHttpPort(handler)
+    src = GitHubSource(http=http) if forge == "github" else GitLabSource("https://gitlab.example.com", "", http=http)
+    store = ForgeStore(tmp_path / "db")
+    sensor = ForgeSensor(store, src)
+    await sensor.bind("notify:7", ref, follow_mode="analyze")
+    await sensor.poll_once()
+    assert not commit_calls
+    for sha, owner, author, is_self in [(head, "bob", "alice", True), ("3" * 40, "alice", "bob", False),
+                                        ("4" * 40, "alice", "", True), ("5" * 40, "bob", "", False)]:
+        state.update(sha=sha, owner=owner, author=author)
+        assert (await sensor.poll_once())["new_events"] == 1
+        assert (await sensor.poll_once())["new_events"] == 0
+        event = next(e for e in store.pending_events() if e["payload"]["sha"] == sha)
+        assert event["payload"]["self_commit"] is is_self
+    path = "repos/org/app/commits/" if forge == "github" else "projects/org%2Fapp/repository/commits/"
+    assert [url.split(path)[1] for url in commit_calls] == [head, "3" * 40, "4" * 40, "5" * 40]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prefix,kind,payload,action,default,title", [
+    ("mr_merged", "mr_merged", {}, "merged", "notify", "合并请求已合入"),
+    ("item_closed", "item_closed", {}, "closed", "notify", "已关闭"),
+    ("new_commit", "mr_updated", {"self_commit": True}, "self_commit", "notify", "已推送新提交"),
+    ("new_commit", "mr_updated", {}, "commit_pushed", "analyze", None),
+    ("mr_discovered", "mr_discovered", {}, "commit_pushed", "analyze", None),
+    ("review", "comment_added", {}, "comment_mention", "analyze", None),
+    ("peer_hold", "peer_hold", {}, "comment_mention", "analyze", None),
+    ("inbox", "inbox_item", {"action": "assigned"}, "comment_mention", "analyze", None),
+    ("inbox", "inbox_item", {"action": "review_requested"}, "comment_mention", "analyze", None),
+    ("ci_fail", "mr_attention", {}, "ci_failed", "analyze", None),
+    ("mr_unmergeable", "mr_attention", {}, "ci_failed", "analyze", None),
+    ("inbox", "mr_attention", {"action": "build_failed"}, "ci_failed", "analyze", None),
+    ("ci_success", "mr_updated", {}, "ci_passed", "notify", "自动检查已通过"),
+    ("mr_manual_ci", "mr_updated", {}, "ci_passed", "notify", "Git 有新动态"),
+])
+async def test_follow_action_settings_and_defaults(root, monkeypatch, prefix, kind, payload, action, default, title):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        setting = "action_" + action
+        schema = host.get(FORGE).manifest["config_schema"]["properties"][setting]
+        assert schema["default"] == default and schema["enum"] == ["analyze", "notify", "ignore"]
+        assert schema["x-tier"] == "advanced" and schema["x-group"] == "事件处理策略"
+        assert schema["x-widget"] == "segmented" and set(schema["x-enum-labels"]) == set(schema["enum"])
+        analyze, notify = FakeAnalyze(), Mock(return_value=True)
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyze, raising=False)
+        monkeypatch.setattr(git.ctx.attention, "upsert", notify)
+        alternate = "notify" if default == "analyze" else "analyze"
+        for i, (mode, override, expected) in enumerate([
+            ("analyze", None, default), ("analyze", "ignore", "ignore"),
+            ("analyze", alternate, alternate),
+            ("continuous", "analyze", "notify"), ("continuous", "ignore", "ignore"),
+        ]):
+            analyze.calls.clear()
+            notify.reset_mock()
+            monkeypatch.setattr(git.ctx, "config", {setting: override} if override else {})
+            ref = WorkRef("gitlab", "gitlab.example.com", "org/app", "mr", i + 1)
+            target = f"notify:{ref.iid}"
+            git.store.upsert_watch(ref, target, intent="own_pr", follow_mode=mode)
+            git.store.enqueue_events([ForgeEvent(f"{prefix}:{ref.key}:{i}", target, ref, kind, "Test update", payload)])
+            await git.sensor._dispatch_pending(immediate=target)
+            assert not git.store.pending_events()
+            assert bool(analyze.calls) is (expected == "analyze")
+            assert notify.call_count == int(expected == "notify")
+            if notify.called:
+                assert notify.call_args.kwargs["level"] == "followup"
+                if title:
+                    assert notify.call_args.kwargs["title"] == title
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("comment_policy", ["analyze", "notify"])
+async def test_follow_action_batch_filters_ignored_and_keeps_notify_context(root, monkeypatch, comment_policy):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        analyze, notify = FakeAnalyze(False, True), Mock(return_value=True)
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyze, raising=False)
+        monkeypatch.setattr(git.ctx.attention, "upsert", notify)
+        monkeypatch.setattr(git.ctx, "config", {"action_ci_passed": "ignore", "action_comment_mention": comment_policy})
+        ref = WorkRef("github", "github.com", "org/app", "mr", 7)
+        target = "notify:7"
+        git.store.upsert_watch(ref, target, intent="own_pr", follow_mode="analyze")
+        git.store.enqueue_events([
+            ForgeEvent("ci_success:7", target, ref, "mr_updated", "ignored check"),
+            ForgeEvent("mr_merged:7", target, ref, "mr_merged", "merged update"),
+            ForgeEvent("note:7", target, ref, "comment_added", "external question"),
+        ])
+        await git.sensor._dispatch_pending(immediate=target)
+        if comment_policy == "analyze":
+            assert {e["event_key"] for e in git.store.pending_events()} == {"mr_merged:7", "note:7"}
+            await git.sensor._dispatch_pending(immediate=target)
+            assert len(analyze.calls) == 2 and analyze.calls[0] == analyze.calls[1] and not notify.called
+            assert set(analyze.calls[0][-1]["changes"]) == {"merged update", "external question"}
+        else:
+            notify.assert_called_once()
+            assert not analyze.calls
+            summary = notify.call_args.kwargs["summary"]
+            assert "merged update" in summary and "external question" in summary and "ignored check" not in summary
+        assert not git.store.pending_events()
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+async def test_prefetch_comment_metadata_byte_budgets_and_coverage(forge):
+    stamp = "2026-01-01T01:00:00Z"
+    token = "opaque-configured-access-token"
+    ref = WorkRef(forge, "github.com" if forge == "github" else "gitlab.example.com", "org/app", "mr", 7)
+    note = {"id": 123, "user": {"login": "reviewer"}, "author": {"username": "reviewer"},
+            "html_url": ref.web_url + "#discussion_r123" if forge == "github" else None,
+            "created_at": stamp, "body": "Looks good", "path": "src/app.py", "line": 9}
+
+    def handler(url, _):
+        if url.endswith("/7"):
+            return FakeResponse(200, {"merged_at": stamp, "updated_at": stamp})
+        if url.endswith("/reviews"):
+            return FakeResponse(200, [dict(note, created_at="", submitted_at=stamp, state="APPROVED")])
+        if url.endswith("/pulls/7/comments"):
+            return FakeResponse(200, [note])
+        if url.endswith("/issues/7/comments"):
+            return FakeResponse(200, [dict(note, id=i, body=token + "评" * 1600) for i in range(5)])
+        if url.endswith("/notes"):
+            return FakeResponse(200, [note, dict(note, system=True, body="System update")])
+        return FakeResponse(200, [])
+
+    http = FakeHttpPort(handler)
+    src = GitHubSource(token=token, http=http) if forge == "github" else GitLabSource("https://gitlab.example.com", token, http=http)
+    result = await src.fetch_review_context(ref, {})
+    assert result["metadata"]["merged_at"] == result["metadata"]["updated_at"] == stamp
+    kind = "inline" if forge == "github" else "notes"
+    assert result["comments"][kind] == [{"id": 123, "author": "reviewer", "created_at": stamp,
+                                        "url": note["html_url"] or ref.web_url + "#note_123", "path": "src/app.py",
+                                        "line": 9, "body": "Looks good"}]
+    assert result["coverage"]["comments"][kind] == {"complete": True, "fetched": 1, "included": 1, "truncated_bodies": 0}
+    if forge == "github":
+        review = result["comments"]["reviews"][0]
+        assert review["state"] == "APPROVED" and review["created_at"] == stamp
+        rows = result["comments"]["discussion"]
+        assert 1200 < _evidence_size(rows[0]["body"]) <= 3200
+        assert _evidence_size(rows) <= 10000 and token not in json.dumps(rows)
+        assert result["coverage"]["comments"]["discussion"] == {
+            "complete": False, "fetched": 5, "included": len(rows), "truncated_bodies": len(rows),
+        }
+        compact = await src.fetch_review_context(ref)
+        rows = compact["comments"]["discussion"]
+        assert _evidence_size(rows) <= 1600 and _evidence_size(rows[0]["body"]) <= 1200

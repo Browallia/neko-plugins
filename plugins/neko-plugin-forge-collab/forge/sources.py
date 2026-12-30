@@ -105,12 +105,16 @@ def _evidence_size(value):
     return len(encoded.encode()) + 5 * (encoded.count("<") + encoded.count(">"))
 
 
-def _bounded_text(value, limit, token):
+def _evidence_text(value, token):
     # Redact before truncating so a recognizable secret cannot straddle the cut.
     text = str(value if value is not None else "")
     if token:
         text = redact(text, (token,))
-    text = safe_text(text).encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+    return safe_text(text).encode("utf-8", "replace").decode()
+
+
+def _fit_text(text, limit):
+    text = text.encode()[:limit].decode("utf-8", "ignore")
     # Fit serialization and envelope escaping in the same per-field byte budget.
     lo, hi = 0, len(text)
     while _evidence_size(text[:hi]) > limit:
@@ -124,6 +128,10 @@ def _bounded_text(value, limit, token):
     return text[:hi]
 
 
+def _bounded_text(value, limit, token):
+    return _fit_text(_evidence_text(value, token), limit)
+
+
 def _rows(rows, fields, budget, text):
     result = []
     for row in rows[:20]:
@@ -135,6 +143,54 @@ def _rows(rows, fields, budget, text):
             break
         result.append(item)
     return result
+
+
+def _comment_rows(rows, ref, budget, token, *, body_limit, all_pages):
+    if rows is None:
+        return None, {"fetched": None, "included": 0, "truncated_bodies": 0, "complete": False}
+    rows = [row for row in rows if not (
+        ref.forge == "gitlab" and isinstance(row, dict) and row.get("system")
+    )]
+    result, truncated = [], 0
+    for row in rows[:20]:
+        if not isinstance(row, dict):
+            continue
+        user = row.get("user") or row.get("author")
+        user = user if isinstance(user, dict) else {}
+        note_id = row.get("id")
+        url = row.get("html_url")
+        if not url and ref.forge == "gitlab" and type(note_id) is int:
+            url = f"{ref.web_url}#note_{note_id}"
+        position = row.get("position")
+        position = position if isinstance(position, dict) else {}
+        item = {}
+        if type(note_id) is int:
+            item["id"] = note_id
+        for key, value, limit in (
+            ("author", user.get("login") or user.get("username"), 128),
+            ("created_at", row.get("submitted_at") or row.get("created_at"), 64),
+            ("url", url, 720),
+            ("state", row.get("state"), 48),
+            ("path", row.get("path") or position.get("new_path") or position.get("old_path"), 160),
+        ):
+            if value:
+                item[key] = _bounded_text(value, limit, token)
+        line = row.get("line") or row.get("original_line") or position.get("new_line") or position.get("old_line")
+        if type(line) is int:
+            item["line"] = line
+        item["body"] = ""
+        available = budget - _evidence_size(item)
+        if available < 2:
+            break
+        body = _evidence_text(row.get("body"), token)
+        item["body"] = _fit_text(body, min(body_limit, available))
+        truncated += item["body"] != body
+        budget -= _evidence_size(item) + 2  # List separators and brackets.
+        result.append(item)
+    return result, {
+        "fetched": len(rows), "included": len(result), "truncated_bodies": truncated,
+        "complete": all_pages and len(result) == len(rows) and not truncated,
+    }
 
 
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
@@ -152,6 +208,11 @@ def _last_page(headers):
     # Reconstruct requests on the original endpoint; never follow a Link URL with credentials.
     match = re.search(r'<[^>]*[?&]page=(\d{1,9})[^>]*>;\s*rel="last"', _header(headers, "link") or "")
     return int(match[1]) if match else 1
+
+
+def _has_next_page(headers):
+    return bool((_header(headers, "x-next-page") or "").strip()
+                or 'rel="next"' in (_header(headers, "link") or ""))
 
 
 async def _optional(source, path, params=None):
@@ -186,17 +247,20 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
     async def latest(path):
         params = {"per_page": 20, "page": 1}
         rows, headers = await _optional(source, path, params)
-        if not isinstance(rows, list) or not github:
-            return rows if isinstance(rows, list) else None  # GitLab notes default to newest first
+        if not isinstance(rows, list):
+            return None, False
+        if not github:  # GitLab notes default to newest first.
+            return rows, not _has_next_page(headers) and _last_page(headers) == 1
         last = _last_page(headers)
         if last > 1:
-            tail, _ = await _optional(source, path, dict(params, page=last))
+            tail, tail_headers = await _optional(source, path, dict(params, page=last))
             if not isinstance(tail, list):
-                return None
+                return None, False
             if len(tail) < 20 and last > 2:
                 rows, _ = await _optional(source, path, dict(params, page=last - 1))
-            rows = (rows or []) + tail
-        return list(reversed(rows))
+            rows = (rows if isinstance(rows, list) else []) + tail
+            return list(reversed(rows)), last == 2 and not _has_next_page(tail_headers)
+        return list(reversed(rows)), not _has_next_page(headers)
 
     async def delta():
         prev = (context or {}).get("prev_sha")
@@ -262,22 +326,27 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
             if legacy_index_budget < 0:
                 break
         index.append(entry)
+    comment_rows, comment_coverage = {}, {}
+    for kind, (rows, all_pages) in zip(comment_paths, comments, strict=True):
+        comment_rows[kind], comment_coverage[kind] = _comment_rows(
+            rows, ref, 10000 if expanded else 1600, source._token,
+            body_limit=3200 if expanded else 1200, all_pages=all_pages,
+        )
     return {
         "metadata": {
             "ref": text(ref.key, 512), "url": text(ref.web_url, 720), "title": text(snap.title, 300),
             "head_repo": text(snap.head_repo, 200), "author": text(snap.author, 128), "state": text(snap.state, 32),
             "head": text(snap.head_branch, 160), "base": text(snap.base_branch, 160),
             "head_sha": text(sha, 64), "diff_stat": snap.diff_stat(), "body": text(snap.body, 1400),
+            "merged_at": text(snap.merged_at, 64), "updated_at": text(snap.updated_at, 64),
         },
         "files": index if files is not None else None,
         "ci": ci,
-        "comments": {kind: None if rows is None else _rows(
-            rows, (("body", "body", 1200), ("path", "path", 160)), 3500 if expanded else 1600, text,
-        ) for kind, rows in zip(comment_paths, comments, strict=True)},
+        "comments": comment_rows,
         "diff": patches if candidates is not None else None,
         "coverage": {"diff_scope": scope, "from": text((context or {}).get("prev_sha"), 64) if scope == "compare" else None,
                      "indexed": len(index), "index_complete": len(index) == snap.changed_files if files is not None else False,
-                     "patched": len(patches),
+                     "patched": len(patches), "comments": comment_coverage,
                      "note": "Bounded excerpts. Generated files are index-only; absent or partial patches are not proof of no change."},
     }
 
@@ -300,6 +369,7 @@ class GitLabSource:
         self._http = http
         self._allow_private = allow_private and self.host.split(":")[0].rstrip(".") != "gitlab.com"
         self._etag = _ETagCache()
+        self._identity: dict[str, str] = {}
 
     async def aclose(self) -> None:
         return None
@@ -344,7 +414,22 @@ class GitLabSource:
 
     async def probe_identity(self) -> str:
         data, _ = await self._get("user")
+        self._identity = {key: str((data or {}).get(key) or "").strip().lower()
+                          for key in ("username", "name", "email", "commit_email")}
         return str((data or {}).get("username") or "").strip()
+
+    async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
+        if not _SHA.fullmatch(sha):
+            return ""
+        data, _ = await _optional(self, f"projects/{_project_path(ref.repo)}/repository/commits/{sha}")
+        if not isinstance(data, dict):
+            return ""
+        name = str(data.get("author_name") or "").strip().lower()
+        email = str(data.get("author_email") or data.get("committer_email") or "").strip().lower()
+        if ((email and email in (self._identity.get("email"), self._identity.get("commit_email")))
+                or (name and name in (self._identity.get("name"), self._identity.get("username")))):
+            return self._identity.get("username", "")
+        return name or email
 
     async def fetch_inbox(self) -> list[InboxEntry]:
         rows, _ = await self._get("todos", params={"state": "pending", "per_page": 30})
@@ -422,6 +507,7 @@ class GitLabSource:
             changed_files=int(count) if (count := str(data.get("changes_count", ""))).isascii()
             and count.isdigit() and len(count) <= 9 else None,
             body=str(data.get("description") or ""),
+            merged_at=str(data.get("merged_at") or ""),
         )
 
     async def fetch_review_context(self, ref: WorkRef, context=None) -> dict:
@@ -603,6 +689,14 @@ class GitHubSource:
         data, _ = await self._get("user")
         return str((data or {}).get("login") or "").strip()
 
+    async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
+        if not _SHA.fullmatch(sha):
+            return ""
+        data, _ = await _optional(self, f"repos/{ref.repo}/commits/{sha}")
+        if not isinstance(data, dict):
+            return ""
+        return str((data.get("author") or {}).get("login") or (data.get("committer") or {}).get("login") or "")
+
     async def fetch_inbox(self) -> list[InboxEntry]:
         rows, _ = await self._get("notifications", params={"all": "false", "per_page": 30})
         entries: list[InboxEntry] = []
@@ -616,6 +710,9 @@ class GitHubSource:
             tail = subj_url.rstrip("/").rsplit("/", 1)[-1]
             if not repo or not tail.isdigit():
                 continue
+            action = str(row.get("reason") or "")
+            if action == "mention" and subject.get("latest_comment_url") == subj_url:
+                action = "state_change"
             ref = WorkRef(
                 "github",
                 self.host,
@@ -627,7 +724,7 @@ class GitHubSource:
                 InboxEntry(
                     # GitHub reuses the thread id across multiple notifications.
                     inbox_id=f"{row.get('id')}@{row.get('updated_at') or ''}",
-                    action=str(row.get("reason") or ""),
+                    action=action,
                     ref=ref,
                     author="",
                     title=str(subject.get("title") or ""),
@@ -680,6 +777,7 @@ class GitHubSource:
             pipeline_status=pipeline_status,
             pipeline_id=pipeline_id,
             merge_commit_sha=str(data.get("merge_commit_sha") or ""),
+            merged_at=str(data.get("merged_at") or ""),
             draft=bool(data.get("draft")),
             unmergeable=unmergeable,
             user_notes_count=int(data.get("comments") or 0) + int(data.get("review_comments") or 0),

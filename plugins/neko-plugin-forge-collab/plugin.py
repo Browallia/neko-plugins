@@ -25,10 +25,12 @@ from neko_plugin_sdk import (
 
 from .forge import inbox
 from .forge.sensor import (
+    ACTION_DEFAULTS,
     DEFAULT_BOTS,
     BatchTooLarge,
     ForgeSensor,
     _tag,
+    event_action,
     format_leader_batch,
 )
 from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _clean_host
@@ -71,6 +73,30 @@ def _change_text(event):
             summary = f"{link} {summary}".strip()
         summary += " " + (payload.get("review_excerpt") or "")
     return summary.strip()[:300]
+
+
+def _followup_title(events):
+    if all(e["event_key"].startswith("ci_success:") for e in events):
+        return "自动检查已通过"
+    actions = {event_action(e) for e in events}
+    if len(actions) == 1:
+        return {
+            "action_merged": "合并请求已合入",
+            "action_closed": "已关闭",
+            "action_self_commit": "已推送新提交",
+        }.get(next(iter(actions)), "Git 有新动态")
+    return "Git 有新动态"
+
+
+def _event_policy(event, config, mode):
+    action = event_action(event)
+    default = ACTION_DEFAULTS.get(action, "analyze")
+    policy = config.get(action, default) if action else default
+    if policy not in ("analyze", "notify", "ignore"):
+        policy = default
+    if policy == "analyze" and (mode == "continuous" or event["payload"].get("reminder_only")):
+        return "notify"
+    return policy
 
 
 class ForgeCollabPlugin(PluginBase):
@@ -279,14 +305,27 @@ class ForgeCollabPlugin(PluginBase):
                 return False
             merge_only = watch["intent"] == "dependency"
             matched = [e for e in events if not merge_only or e["kind"] == "mr_merged"]
+            mode = watch["follow_mode"]
+            analyze_batch = False
+            if mode in ("analyze", "continuous"):
+                kept, ignored = [], []
+                for event in matched:
+                    policy = _event_policy(event, self.ctx.config, mode)
+                    if policy == "ignore":
+                        ignored.append(event["event_key"])
+                    else:
+                        kept.append(event)
+                        analyze_batch |= policy == "analyze"
+                if ignored and kept:
+                    await asyncio.to_thread(self.store.mark_done, ignored, target_id=target_id)
+                matched = kept
             if matched:
                 ref = WorkRef.parse(watch["ref_key"])
                 link = f"[{_tag(ref)}]({ref.web_url})"
                 prefix = link if len(link) <= 300 else _tag(ref)
                 summary = (prefix + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
                 event_id = hashlib.sha256(matched[0]["event_key"].encode()).hexdigest()
-                reminder = all(e["payload"].get("reminder_only") for e in matched)
-                if not reminder and watch["follow_mode"] == "analyze" and callable(getattr(self.ctx.attention, "analyze", None)):
+                if analyze_batch and callable(getattr(self.ctx.attention, "analyze", None)):
                     facts = {"url": ref.web_url, "state": watch["last_state"], "checks": watch["last_ci_status"],
                              "changes": [_change_text(e) for e in matched]}
                     if ref.kind == "mr" and len(ref.key) <= 512:
@@ -304,7 +343,7 @@ class ForgeCollabPlugin(PluginBase):
                         title="Git 关注有更新", summary=summary, facts=facts,
                     ):
                         return False
-                elif not reminder and target_id.startswith("personal:"):
+                elif mode == "once" and target_id.startswith("personal:"):
                     result = await asyncio.to_thread(self.ctx.continuations.signal, target_id.split(":")[1],
                         event_id=event_id, summary=summary)
                     if result == "retry":
@@ -313,9 +352,9 @@ class ForgeCollabPlugin(PluginBase):
                     if not self.ctx.attention or self.ctx.attention.closed:
                         return False
                     if await asyncio.to_thread(self.ctx.attention.upsert, f"{target_id}:{event_id[:24]}", level="followup", revision=1,
-                                               title="合并请求已合入" if merge_only else "Git 有新动态", summary=summary) is False:
+                                               title=_followup_title(matched), summary=summary) is False:
                         return False
-                if watch["follow_mode"] == "once":
+                if mode == "once":
                     await asyncio.to_thread(self.store.remove_watch, watch["ref_key"], target_id=target_id)
                 else:
                     await asyncio.to_thread(self.store.mark_done, event_keys, target_id=target_id)

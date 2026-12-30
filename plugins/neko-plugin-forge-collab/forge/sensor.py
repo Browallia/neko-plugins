@@ -101,6 +101,42 @@ _ACTION_LABELS = {
     "comment": "有新评论",
     "state_change": "状态已变更",
 }
+ACTION_DEFAULTS = {
+    "action_merged": "notify",
+    "action_closed": "notify",
+    "action_self_commit": "notify",
+    "action_commit_pushed": "analyze",
+    "action_comment_mention": "analyze",
+    "action_ci_failed": "analyze",
+    "action_ci_passed": "notify",
+}
+
+
+def event_action(event: dict[str, Any]) -> str | None:
+    match event["kind"]:
+        case "mr_merged":
+            return "action_merged"
+        case "item_closed":
+            return "action_closed"
+        case "mr_discovered":
+            return "action_commit_pushed"
+        case "comment_added" | "peer_hold":
+            return "action_comment_mention"
+        case "mr_attention":
+            return "action_ci_failed"
+        case "inbox_item":
+            action = event["payload"].get("action")
+            if action in _ATTENTION:
+                return "action_ci_failed"
+            if action in _DIRECT | {"assign", "assigned"}:
+                return "action_comment_mention"
+        case "mr_updated":
+            prefix = event["event_key"].partition(":")[0]
+            if prefix == "new_commit":
+                return "action_self_commit" if event["payload"].get("self_commit") else "action_commit_pushed"
+            if prefix in ("ci_success", "mr_manual_ci"):
+                return "action_ci_passed"
+    return None
 
 
 def _ignored_files(rows, patterns):
@@ -314,14 +350,14 @@ class ForgeSensor:
         return user
 
     async def _reviews(self, source, ref, cursor: int) -> tuple[list[NoteItem], bool]:
-        if ref.forge != "github" or ref.kind != "mr":
+        if ref.kind != "mr":
             return [], True
         try:
             return await source.fetch_reviews_since(ref, cursor), True
         except PluginHttpError as exc:
             # PR reviews have their own permissions/cursor. Retry on the next
             # pass even if the item timestamp hasn't changed.
-            logger.warning("GitHub reviews: %s", safe_text(str(exc))[:140])
+            logger.warning("Forge reviews: %s", safe_text(str(exc))[:140])
             return [], False
 
     async def _baseline(self, source, ref, *, require_reviews=False):
@@ -517,22 +553,28 @@ class ForgeSensor:
                     continue
             fresh.append(entry)
         forced = {e.ref.key for e in fresh if e.action in _DIRECT}
-        inserted = []
-        for watch in watches.values():
+        inserted, complete_watches = [], set()
+
+        async def poll_watch(watch, force):
+            key = watch["ref_key"]
             try:
-                inserted.extend(await self._poll_watch(source, watch, me, watch["ref_key"] in forced))
+                events, complete = await self._poll_watch(source, watch, me, force)
             except Exception as exc:
-                logger.warning("Forge watch: %s", safe_text(f"{watch['ref_key']}: {exc}")[:200])
+                logger.warning("Forge watch: %s", safe_text(f"{key}: {exc}")[:200])
+            else:
+                inserted.extend(events)
+                if complete:
+                    complete_watches.add(key)
+
+        for watch in watches.values():
+            await poll_watch(watch, watch["ref_key"] in forced)
         if inbox_error:
             return len(inserted), inbox_error
         # Resolve only after polling: a new child or promoted branch may now own the entry.
         for key in forced - watches.keys():
             if watch := await asyncio.to_thread(self.store.find_watch, key):
-                try:
-                    inserted.extend(await self._poll_watch(source, watch, me, True))
-                except Exception as exc:
-                    logger.warning("Forge child: %s", safe_text(str(exc))[:140])
-        fallback = await self._inbox_fallback(fresh, inserted, me)
+                await poll_watch(watch, True)
+        fallback = await self._inbox_fallback(fresh, inserted, me, complete_watches)
         inserted.extend(await asyncio.to_thread(self.store.enqueue_events, fallback))
         # Consume matched notifications too, otherwise the next poll emits a false fallback.
         current = [safe_text(e.inbox_id) for e in entries]
@@ -543,7 +585,7 @@ class ForgeSensor:
         return len(inserted), ""
 
     async def _inbox_fallback(
-        self, fresh: list[InboxEntry], inserted: list[ForgeEvent], me: str
+        self, fresh: list[InboxEntry], inserted: list[ForgeEvent], me: str, complete_watches: set[str]
     ) -> list[ForgeEvent]:
         fallback = []
         for entry in fresh:
@@ -552,6 +594,10 @@ class ForgeSensor:
                 if watch["ignored"] or watch["intent"] == "dependency":
                     continue
                 if entry.action not in _DIRECT | _ATTENTION:
+                    continue
+                # A thread can retain its mention reason after unrelated activity.
+                if (entry.action in _MENTIONS and not entry.author and not entry.body
+                        and entry.ref.key in complete_watches):
                     continue
                 if watch["intent"] == "mention_only":
                     if entry.action not in _MENTIONS:
@@ -661,7 +707,7 @@ class ForgeSensor:
             note.created_at,
         )
 
-    async def _poll_watch(self, source, watch, me, force_refresh) -> list[ForgeEvent]:
+    async def _poll_watch(self, source, watch, me, force_refresh) -> tuple[list[ForgeEvent], bool]:
         if (
             not force_refresh
             and watch["last_updated_at"]
@@ -669,7 +715,7 @@ class ForgeSensor:
             and not watch.get("follow_mode")
             and not watch["target_id"].startswith(("personal:", "notify:"))
         ):
-            return []
+            return [], False
         key = watch["ref_key"]
         try:
             events = await self._check_item(source, watch, me, force_refresh)
@@ -706,7 +752,7 @@ class ForgeSensor:
             else await self._reviews(source, ref, watch["last_review_id"])
         )
         if unchanged and not force_refresh and not notes and reviews_complete:
-            return []
+            return [], False
         events, children = [], []
         complete = reviews_complete
         if intent != "dependency":
@@ -759,14 +805,25 @@ class ForgeSensor:
             rows = await compare(ref, watch["last_head_sha"], snap.head_sha)
             if _ignored_files(rows, self.ignore_paths):
                 for event in edges:
-                    event.payload["reminder_only"] = True
+                    if event.event_key.startswith("new_commit:"):
+                        event.payload["reminder_only"] = True
+        for event in edges:
+            if not event.event_key.startswith("new_commit:"):
+                continue
+            author = ""
+            if me and (fetch_author := getattr(source, "fetch_commit_author", None)):
+                try:
+                    async with asyncio.timeout(4):
+                        author = (await fetch_author(ref, snap.head_sha)).strip()
+                except Exception as exc:
+                    logger.debug("Commit author unavailable: %s", type(exc).__name__)
+            event.payload["self_commit"] = bool(me and (author or snap.author).lower() == me)
+            event.payload["prev_sha"] = watch["last_head_sha"]
         events.extend(edges)
         for event in events:
             if ref.kind == "mr" and event.ref.key == ref.key:
                 event.payload.update(head_sha=snap.head_sha, head_repo=snap.head_repo, pr_author=snap.author)
-                if event.event_key.startswith("new_commit:"):
-                    event.payload["prev_sha"] = watch["last_head_sha"]
-        return await asyncio.to_thread(
+        inserted = await asyncio.to_thread(
             self.store.advance_watch_and_enqueue,
             ref.key,
             snapshot=snap,
@@ -777,6 +834,7 @@ class ForgeSensor:
             discovered_children=tuple(children),
             **{f"new_{k}": v for k, v in _cursors(notes, ref, watch).items()},
         )
+        return inserted, complete and intent != "dependency"
 
     async def _edges(self, watch, snap, intent) -> list[ForgeEvent]:
         ref, sha = snap.ref, snap.head_sha
