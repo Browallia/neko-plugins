@@ -235,7 +235,8 @@ class ForgeCollabPlugin(PluginBase):
                 continue
             key = (source.forge, source.host)
             self.sources[key] = source
-            usernames[key] = str(cfg.get(prefix + "username") or "")
+            username = str(cfg.get(prefix + "username") or "")
+            usernames[key] = username.strip().removeprefix("@") if kind == "github" else username
         presence = None
         if cfg.get("peer_presence_enabled") and str(cfg.get("peer_presence_url") or "").strip():
             try:
@@ -612,12 +613,8 @@ class ForgeCollabPlugin(PluginBase):
         limit = asyncio.Semaphore(3)
 
         async def identity(source):
-            try:
-                async with asyncio.timeout(3):
-                    me = await self.sensor.ensure_identity(source)
-                    return me if safe_text(me) == me else ""
-            except TimeoutError:
-                return ""
+            me = await self.sensor.ensure_identity(source)
+            return me if safe_text(me) == me else ""
 
         sources = list(dict.fromkeys(source for source, _ in groups.values()))
         identities = dict(zip(sources, await asyncio.gather(*(identity(source) for source in sources)), strict=True))
@@ -634,6 +631,7 @@ class ForgeCollabPlugin(PluginBase):
             if before is not None and before < min(times):
                 current["head_changed"] = previous["head_sha"] != head
             since = before if (current.get("head_changed") is False and len(times) == 1
+                               and previous.get("draft") is current["draft"]
                                and current["state"] == "opened") else None
             newest = max(times).astimezone(UTC)
             try:
@@ -644,7 +642,8 @@ class ForgeCollabPlugin(PluginBase):
             except (PluginHttpError, ValueError, OSError, TimeoutError):
                 return ref.key, None, []
             current.update(activity)
-            checkpoint = (dict(head_sha=head, login=me, notified_at=newest.isoformat(), activity_ids=boundary)
+            checkpoint = (dict(head_sha=head, login=me, draft=current["draft"],
+                               notified_at=newest.isoformat(), activity_ids=boundary)
                           if me and (before is None or newest > before) else None)
             # Object-only mentions explicitly point to the PR itself, not a comment.
             skip = [e["event_key"] for e in events if not e["payload"].get("object_only")] if only_self else []

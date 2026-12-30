@@ -17,7 +17,6 @@ import logging
 import re
 import time
 from datetime import UTC, datetime
-from itertools import pairwise
 from typing import Any
 
 from neko_plugin_sdk import PluginHttpError, PluginHttpPort, redact
@@ -805,8 +804,8 @@ class GitHubSource:
         )
 
     async def _activity_tail(self, path, *, reviews=False):
-        # These lists are oldest first. Inspect at most two pages per endpoint;
-        # don't claim coverage if we cannot reach the previous notification.
+        # The lists are ordered by creation. An edit or a review submission can
+        # appear on an earlier page, so a tail alone cannot prove coverage.
         params = {"per_page": 100, "page": 1}
         rows, headers = await _optional(self, path, params)
         if not isinstance(rows, list):
@@ -828,6 +827,11 @@ class GitHubSource:
             at = parse_timestamp(row.get("submitted_at" if reviews else "created_at"))
             if at is None:
                 return None, False
+            if not reviews and row.get("updated_at") is not None:
+                updated_at = parse_timestamp(row["updated_at"])
+                if updated_at is None:
+                    return None, False
+                at = max(at, updated_at)
             user = row.get("user")
             login = _github_login(user.get("login"), self._token) if isinstance(user, dict) else ""
             activity.append((at, login, row))
@@ -847,7 +851,8 @@ class GitHubSource:
         facts = {}
         reviews, all_reviews = buckets[-1]
         if me and head_sha and reviews is not None:
-            reviewed = any(login.lower() == me and row.get("commit_id") == head_sha
+            head_sha = head_sha.lower()
+            reviewed = any(login.lower() == me and str(row.get("commit_id") or "").lower() == head_sha
                            and row.get("state") != "DISMISSED" for _, login, row in reviews)
             if reviewed or all_reviews:
                 facts["self_reviewed_head"] = reviewed
@@ -867,9 +872,7 @@ class GitHubSource:
         facts["latest_activity_at"] = latest.astimezone(UTC).isoformat()
         if since is None or latest != notified_at or not facts.get("latest_activity_is_self"):
             return facts, False, boundary
-        covered = all(complete or (rows[0][0] < since and all(
-            a[0] <= b[0] for a, b in pairwise(rows)
-        )) for rows, complete in buckets)
+        covered = all(complete for _, complete in buckets)
         # Timestamps are only second-resolution. Ignore previously observed IDs
         # at the boundary, not a different actor's new activity in that second.
         only_self = all(login.lower() == me or at < since or (at == since and key in seen_at_boundary)

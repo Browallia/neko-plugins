@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 from neko_plugin_sdk import PluginHttpError
@@ -43,6 +44,7 @@ INBOX_EXCERPT_LIMIT = 1200
 DEFAULT_BOTS = (
     "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]"
 )
+_GITHUB_IDENTITY_RETRY_SEC = 60
 _MENTIONS = {"mentioned", "directly_addressed", "mention"}
 _DIRECT = _MENTIONS | {"review_requested"}
 _ATTENTION = {"unmergeable", "build_failed"}
@@ -286,6 +288,7 @@ class ForgeSensor:
         self.usernames = {
             k: (usernames or {}).get(k, self_username).strip().lower() for k in self.sources
         }
+        self._identity_retry_at: dict[SourceKey, float] = {}
         bots = ignored_bots.split(",") if isinstance(ignored_bots, str) else ignored_bots
         self.ignored_bots = {bot.strip().lower() for bot in bots if bot.strip()}
         self.ignore_paths = [p.strip() for p in auto_review_ignore_paths.split(",") if p.strip()]
@@ -333,11 +336,17 @@ class ForgeSensor:
         key = (source.forge, source.host)
         if user := self.usernames.get(key):
             return user
-        try:
-            user = (await source.probe_identity()).strip().lower()
-        except Exception as exc:
-            logger.warning("Forge identity: %s", safe_text(str(exc))[:140])
+        github = source.forge == "github"
+        if github and monotonic() < self._identity_retry_at.get(key, 0):
             return ""
+        try:
+            async with asyncio.timeout(3 if github else None):
+                user = (await source.probe_identity()).strip().lower()
+        except Exception as exc:
+            logger.warning("Forge identity: %s", safe_text(str(exc) or type(exc).__name__)[:140])
+            user = ""
+        if github and not user:
+            self._identity_retry_at[key] = monotonic() + _GITHUB_IDENTITY_RETRY_SEC
         self.usernames[key] = user
         return user
 
