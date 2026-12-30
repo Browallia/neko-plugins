@@ -2693,7 +2693,7 @@ async def test_preflight_downgrades_only_complete_ignored_updates(root, monkeypa
     try:
         git = await enable(host, FORGE)
         receiver = FakeAnalyze()
-        monkeypatch.setattr(git.ctx.attention, 'analyze', receiver)
+        monkeypatch.setattr(git.ctx.attention, 'analyze', receiver, raising=False)
         src = FakeSource()
         src.forge, src.host = 'github', 'github.com'
         git.sensor.source = src
