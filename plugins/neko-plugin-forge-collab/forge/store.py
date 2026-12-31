@@ -224,6 +224,24 @@ class ForgeStore:
             (utc_now(), *aliases),
         )
 
+    def reset_project_watches(self, target_id: str, revision: int, *, archived: bool) -> None:
+        """A missed archive and its restore converge in a single transaction."""
+        key = "watch_reset:" + owner_key(target_id)
+        with self.connect(write=True) as db:
+            previous = db.execute("SELECT value FROM forge_meta WHERE key=?", (key,)).fetchone()
+            if previous and int(previous[0]) >= revision:
+                return  # Retried ACKs must not remove newly added watches.
+            self._archive_target(db, target_id)
+            if not archived:
+                db.execute("DELETE FROM forge_meta WHERE key=?", ("archived:" + owner_key(target_id),))
+            db.execute("INSERT OR REPLACE INTO forge_meta VALUES(?,?)", (key, str(revision)))
+
+    def unarchive_target(self, target_id: str) -> None:
+        if not target_id or safe_text(target_id) != target_id:
+            return
+        with self.connect(write=True) as db:
+            db.execute("DELETE FROM forge_meta WHERE key=?", (f"archived:{owner_key(target_id)}",))
+
     def upsert_branch_watch(
         self, target_id: str, forge: str, host: str, repo: str, branch: str, intent: str = "own_pr"
     ) -> bool:

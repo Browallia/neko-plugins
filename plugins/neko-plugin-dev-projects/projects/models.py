@@ -11,11 +11,26 @@ RequestId = Annotated[
         to_lower=True, pattern=r"^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$"
     ),
 ]
-Action = Literal["pause", "resume", "archive"]
+Action = Literal["pause", "resume", "archive", "unarchive"]
 
 
 class Body(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ArchiveItem(Body):
+    project_id: Name
+    expected_revision: int = Field(ge=1)
+
+
+class BatchArchive(Body):
+    items: list[ArchiveItem] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def unique_projects(self):
+        if len({item.project_id for item in self.items}) != len(self.items):
+            raise ValueError("请勿重复选择同一项目")
+        return self
 
 
 class Create(Body):
@@ -29,6 +44,18 @@ class Create(Body):
 class Send(Body):
     request_id: RequestId
     text: Text
+
+
+class SessionChoice(Body):
+    request_id: RequestId
+    query: str = Field(default="", max_length=160)
+    project_id: Name | None = None
+    offset: int = Field(default=0, ge=0, le=1000000)
+    preview: RequestId | None = None
+
+
+class FromSession(Create):
+    session_id: RequestId
 
 
 class Track(Body):
@@ -48,6 +75,16 @@ class Criterion(Body):
         if self.verified and not self.evidence.strip():
             raise ValueError("请填写验收依据")
         return self
+
+
+class ReadCodexSession(Body):
+    session_id: RequestId
+    before: int | None = Field(None, gt=0, lt=2**63)
+
+
+class LinkCodexSession(Body):
+    session_id: RequestId
+    expected_revision: int = Field(ge=1)
 
 
 class Update(Body):

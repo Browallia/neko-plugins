@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowLeft, Ellipsis, FolderOpen, MessagesSquare, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, Ellipsis, FolderOpen, MessagesSquare, MessageCircle, PanelsTopLeft, Pause, Play, RefreshCw, Sparkles } from "lucide-react";
 import { DialogClose, ModalDialog, SheetHandle } from "@neko/host-ui";
 import { PROJECT_PLUGIN_ID, ProjectRequestError, type Project, type ProjectChange, type ProjectMessage, type ProjectsClient } from "./projects-client";
-import { errorText, Notice, progress, Status, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
+import { errorText, Notice, progress, Status, Timestamp, useRefresh, useSnapshot, type ProjectEvents } from "./project-shared";
 import { DirectoryDialog } from "./project-directories";
 import { ProjectChat } from "./project-chat";
 import { CodexDialog } from "./project-sources";
@@ -47,7 +47,9 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
     if (project_id === project.id && active && message_id === active.message_id && typeof title === "string")
       setStep({ id: active.message_id, title: title.slice(0, 160) });
   }), [subscribe, project.id, active?.message_id]);
-  if (project.status === "archived") return null;
+  if (project.status === "archived") return <div className="pr-activity" role="status">
+    项目已归档，仅供查阅{project.archived_at && <> · 归档于 <Timestamp value={project.archived_at} /></>}
+  </div>;
   if (offline) return <div className="pr-activity pr-warn" role="status">连接已中断，进展可能已过时。</div>;
   const tasks = project.tasks as { status: string; delivery_status?: string }[];
   const count = (...states: string[]) => tasks.filter(t => states.includes(t.status) ||
@@ -61,7 +63,7 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
   const live = active && !paused && project.status === "running";
   const title = live && (step?.id === active.message_id ? step.title : active.title);
   const parts = [
-    paused && "负责人已暂停",
+    paused && (project.budget_paused ? "额度不足，消息已保留。额度恢复后请恢复项目。" : "负责人已暂停"),
     project.status === "failed" && "本轮处理失败，请查看项目会话",
     live && "负责人正在处理",
     !!project.queued && project.queued + " 条消息排队中",
@@ -84,6 +86,7 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
 
 export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
   const [actions, setActions] = useState(false);
+  const [reviewId, setReviewId] = useState<number>();
   const [sources, setSources] = useState<string>();
   const [directories, setDirectories] = useState(false);
   const [recent, setRecent] = useState<ProjectMessage[]>([]);
@@ -101,7 +104,8 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
   const paused = project?.status === "paused";
 
   async function update(change: ProjectChange) {
-    if (!project || busy || archived || readError) return false;
+    if (!project || busy || readError) return false;
+    if (archived && !("action" in change && change.action === "unarchive")) return false;
     setBusy(true);
     setError("");
     setConfirmArchive(undefined);
@@ -113,6 +117,22 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         ? "项目有新变化，未保存本次操作。请核对最新内容后重试。" : errorText(e));
       return false;
     } finally {
+      refresh();
+      setBusy(false);
+    }
+  }
+
+  const check = project?.checks?.find(item => item.message_id === reviewId);
+  async function review() {
+    if (!check || busy || readError || archived) return;
+    setBusy(true);
+    setError("");
+    try {
+      await client.review(id, check.message_id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setReviewId(undefined);
       refresh();
       setBusy(false);
     }
@@ -147,16 +167,38 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
           onClick={() => setActions(true)}><Ellipsis aria-hidden /></button>}
       </div>
       {project && confirmArchive === project.revision && !archived && <div className="pr-confirm">
-        归档后，项目将仅供查阅。
+        <span>归档后，项目将移入「已归档」，仅供查阅。
+          {(!!project.queued || project.status === "running") && "未处理的消息将不再回复。"}
+          {(!!project.queued || project.status === "running" || project.tasks.some(task => {
+            const { status, delivery_status } = task as { status: string; delivery_status?: string };
+            return [status, delivery_status].some(s => s === "queued" || s === "running");
+          })) && "已派发的后台任务不会自动停止。"}
+          {project.watch_status && "将停止关注关联的 Git 动态。"}
+        </span>
         <button onClick={() => setConfirmArchive(undefined)}>取消</button>
         <button className="pr-warn" disabled={busy || !!readError} onClick={() => update({ action: "archive" })}>确认归档</button>
       </div>}
       {project && !readError && <Activity project={project} subscribe={subscribeEvents} />}
+      {!readError && !archived && !!project?.checks?.length &&
+        <button disabled={busy} onClick={() => setReviewId(project.checks?.[0]?.message_id)}>核对操作</button>}
       {readError && <Notice text={project ? `进展可能已过时。${readError}` : readError} retry={refresh} />}
       {error && <Notice text={error} />}
       {!project && !readError && <p role="status">正在读取项目…</p>}
     </header>
     {project && <>
+      {check && !archived && <ModalDialog sheet className="pr-sheet pr-action-sheet" aria-label="核对操作"
+        onDismiss={() => setReviewId(undefined)}>
+        <header data-sheet-header><SheetHandle /><h2>核对操作</h2><DialogClose /></header>
+        <div className="pr-options">
+          <strong>{check.label}</strong>
+          {check.created_at && <Timestamp value={check.created_at} />}
+          {check.message && <p>相关消息「{check.message}」</p>}
+          <p>请先查看{check.location}，确认实际变化。
+            确认后只会移除这条提示，不会重新执行任务。</p>
+          <button onClick={() => setReviewId(undefined)}>稍后核对</button>
+          <button disabled={busy || !!readError} onClick={review}>已核对</button>
+        </div>
+      </ModalDialog>}
       {actions && <ModalDialog sheet className="pr-sheet pr-action-sheet" aria-label="项目操作" onDismiss={() => setActions(false)}>
         <header data-sheet-header><SheetHandle /><h2>项目操作</h2><DialogClose /></header>
         <div className="pr-options">
@@ -174,7 +216,12 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
           <button disabled={busy || !!readError} onClick={() => { setActions(false); setError(""); setSources(""); }}>
             <MessagesSquare aria-hidden />Codex 会话{project.codex_sessions?.length ? " · " + project.codex_sessions.length : ""}
           </button>
-          {!archived && <>
+          {archived ? <>
+            <button disabled={busy || !!readError} className="pr-separate" onClick={() => {
+              setActions(false); void update({ action: "unarchive" });
+            }}><ArchiveRestore aria-hidden />恢复项目</button>
+            <small className="pr-muted">恢复后可继续对话和编辑文档。旧消息不会重新处理，Git 关注需重新添加。</small>
+          </> : <>
             <button disabled={busy || !!readError} className="pr-separate" onClick={() => {
               setActions(false); void update({ action: paused ? "resume" : "pause" });
             }}>{paused ? <><Play aria-hidden />恢复</> : <><Pause aria-hidden />暂停</>}</button>
@@ -184,7 +231,7 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
           </>}
         </div>
       </ModalDialog>}
-      {sources !== undefined && <CodexDialog initial={sources} client={client} project={project} busy={busy || !!readError} error={error}
+      {sources !== undefined && !readError && <CodexDialog key={project.id} initial={sources} client={client} project={project} busy={busy || !!readError} error={error}
         update={update} close={() => setSources(undefined)} />}
       {directories && !archived && <DirectoryDialog project={project} busy={busy || !!readError} error={error}
         update={update} close={() => setDirectories(false)} />}

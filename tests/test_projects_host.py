@@ -147,7 +147,8 @@ def test_workbench_and_tools_share_the_real_host(root, monkeypatch):
                     ("user", sent["text"]),
                     ("system", relay["text"]),
                 ]
-                assert all(m["status"] == "failed" for m in messages)
+                assert messages[-1]["status"] == "failed"
+                assert all(m["status"] in {"failed", "stopped"} for m in messages)
                 paused = await plugin.invoke_tool(
                     "control_project", dict(args, expected_revision=2, action="pause")
                 )
@@ -319,12 +320,13 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                 assert plan["ok"], plan
         elif not lead.instruction:
             dispatched = await lead.invoke("dispatch_subtask", {"prompt": "伪造用户指令"}, "fake")
-        else:
-            dispatched = None
-            if grouped and lead.instruction == instruction:
+            if grouped and "后续要求：综合两项结果" in task["prompt"].split("用户在项目中发来的消息：")[-1] and group:
                 assert "综合两项结果" in task["prompt"]
                 assert all(f"#{tid}（第 1 次" in task["prompt"] for tid in group)
                 assert "delivery_status" in task["prompt"]
+                group.clear()
+        else:
+            dispatched = None
         results.put_nowait((lead.instruction, check, dispatched))
         return RunnerResult("完成")
 
@@ -332,6 +334,7 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
 
     async def run():
         host = await new_host(root)
+        host.runtime_executor = model
         previous = manager.host()
         manager.set_host(host)
         try:
@@ -362,7 +365,8 @@ def test_project_input_dispatch_and_receipt_without_linked_directory(root, monke
                     second = subtasks.claim()
                     assert second["id"] == group[1]
                     await subtasks.execute(second)
-                assert (await results.get())[0] == instruction
+                original, _, denied = await results.get()
+                assert original is None and not denied["ok"]
                 assert (await client.get(path)).json()["workdirs"] == []
 
             name = "plugin__" + DEV_PROJECTS + "__send_project_message"

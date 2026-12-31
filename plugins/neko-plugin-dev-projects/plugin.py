@@ -193,6 +193,9 @@ class Companion(PluginBase):
 
     async def on_forge_watches_updated(self, event, data):
         pid = str(data.get("project_id") or "").strip().removeprefix("project:")
+        if pid and type(data.get("reset_revision")) is int:
+            await asyncio.to_thread(forge.confirm_reset, pid, data["reset_revision"])
+            return
         if pid and isinstance(data.get("watches"), list):
             await asyncio.to_thread(forge.set_watches, pid, data["watches"], data.get("removed"), data)
             if data.get("removed") and getattr(self.ctx.runtime, "supports_followup_confirmation", False):

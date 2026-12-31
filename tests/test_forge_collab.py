@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from conftest import DEV_PROJECTS, REPO, approve_project_tool, enable, new_host
+from conftest import DEV_PROJECTS, REPO, enable, new_host
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -336,8 +336,8 @@ async def test_gitlab_etag_and_ai_org_presence_https_header_auth_and_401_cache_c
 
 
 @pytest.mark.anyio
-async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(root, tmp_path: Path):
-    """End-to-end: forge-collab -> EventBus -> dev-projects lead turn -> settlement -> auto-ack & auto-watch."""
+async def test_cross_plugin_domain_event_roundtrip_does_not_expand_watches(root, tmp_path: Path):
+    """End-to-end: forge-collab -> EventBus -> dev-projects lead turn -> settlement -> acknowledge without adding new watches."""
     from neko_plugin_sdk import RunnerResult
 
     repo = tmp_path / "demo-repo"
@@ -393,16 +393,16 @@ async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(root, tmp_path
         res = await forge_plugin.sensor.poll_once()
         assert res["ok"] and res["new_events"] == 1
 
-        for _ in range(50):
-            watched = {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)}
-            if forge_plugin.store.counts()["pending"] == 0 and fresh_issue.key in watched:
-                break
-            await asyncio.sleep(0.05)
+        # Wait for delivery as well as settlement. Before the event reaches
+        # the project, the pending count alone can also be zero.
+        async with asyncio.timeout(15):
+            while not seen_prompts or forge_plugin.store.counts()["pending"]:
+                await asyncio.sleep(0.05)
 
         assert len(seen_prompts) == 1
         assert "Please review the patch" in seen_prompts[0]
         assert forge_plugin.store.counts()["pending"] == 0
-        assert fresh_issue.key in {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)}
+        assert {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)} == {issue.key}
     finally:
         await host.close()
 
@@ -1210,10 +1210,9 @@ async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root
         rev = created.json()["revision"]
         # Archive the project so attempt=2 triggers the immediate archived settlement path
         # inside dev-projects' EventBus hook (where _CAUSAL_CHAIN contains forge-collab).
-        assert api_client.patch(
-            f"/api/plugins/neko-plugin-dev-projects/api/projects/{pid}",
-            json={"expected_revision": rev, "action": "archive"},
-        ).status_code == 200
+        # Simulate a lost initial receipt. The normal PATCH now settles even without watches.
+        projects = sys.modules[dev_plugin.__class__.__module__]
+        projects.store.update(pid, projects.models.Update(expected_revision=rev, action="archive"))
 
         ref = WorkRef("gitlab", "gl.example.com", "a/b", "mr", 77)
         forge_plugin.store.upsert_watch(ref, f"project:{pid}", intent="own_pr")
@@ -1241,6 +1240,51 @@ async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root
             await asyncio.sleep(0.02)
         assert forge_plugin.store.has_meta(f"archived:project:{pid}")
         assert forge_plugin.store.pending_events(target_id=f"project:{pid}") == []
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("miss_archive", [False, True])
+async def test_project_restore_when_git_offline(root, miss_archive):
+    host = await new_host(root)
+    try:
+        dev = await enable(host, DEV_PROJECTS)
+        git = await enable(host, FORGE)
+        projects = sys.modules[dev.__class__.__module__]
+        pid = projects.store.create(projects.models.Create(goal="核对归档"), "user")["id"]
+        projects.store.finish(projects.store.claim(pid)[1], "done", "已核对")
+        target = "project:" + pid
+        ref = WorkRef("gitlab", "gitlab.example.com", "acme/api", "mr", 508)
+        git.store.upsert_watch(ref, target)
+        git.store.upsert_branch_watch(target, ref.forge, ref.host, ref.repo, "feature/example")
+        if miss_archive:
+            await host.enable(FORGE, False)
+        await projects.runtime.update(pid, projects.models.Update(expected_revision=1, action="archive"))
+        if not miss_archive:
+            async with asyncio.timeout(5):
+                while projects.forge.pending_resets():
+                    await asyncio.sleep(.02)
+            assert git.store.has_meta("archived:" + target)
+            await host.enable(FORGE, False)
+        await projects.runtime.update(pid, projects.models.Update(expected_revision=2, action="unarchive"))
+        projects.forge.confirm_reset(pid, 2)  # Stale ACK cannot acknowledge restoration.
+        assert projects.forge.pending_resets()[0]["watch_reset"] == 3
+        if miss_archive:
+            await host.reload(DEV_PROJECTS)
+            projects = sys.modules[host.get(DEV_PROJECTS).instance.__class__.__module__]
+        await host.enable(FORGE, True, host.get(FORGE).fingerprint, confirm=True)
+        git = host.get(FORGE).instance
+        async with asyncio.timeout(8):
+            while projects.forge.pending_resets():
+                await asyncio.sleep(.02)
+        assert not git.store.has_meta("archived:" + target)
+        assert not git.store.find_watch(ref.key) and not git.store.list_branch_watches()
+        assert not projects.forge.watches(pid)
+        git.store.upsert_watch(ref, target)
+        for revision in (3, 2):
+            git.store.reset_project_watches(target, revision, archived=revision == 2)
+        assert git.store.find_watch(ref.key) and not git.store.has_meta("archived:" + target)
     finally:
         await host.close()
 
@@ -1276,6 +1320,8 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
                                              head_sha="911b74bda5", pipeline_status="running")
         git.sensor.min_wakeup_interval_sec = 0
         turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
+        turn.instruction = "关注本项目的合并请求"
+        turn.direct_input = True
         assert "watch" not in turn.schemas
         assert "project_id" not in turn.schemas["follow_git"]["function"]["parameters"]["properties"]
         exposed = [x["function"]["name"] for x in host.schemas() if x["function"]["name"].endswith("follow_git")]
@@ -1285,17 +1331,34 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
             "project_id": "other", "action": "add", "urls": [ref.web_url],
         }, "foreign"))["ok"]
         add = {"action": "add", "urls": [ref.web_url]}
-        assert not (await approve_project_tool(turn, "follow_git", add, "deny", scope="deny"))["ok"]
-        assert not git.store.list_watches(target_id=f"project:{pid}")
-        result = await approve_project_tool(turn, "follow_git", add, "add")
+        result = await turn.invoke("follow_git", add, "add")
         assert result["ok"], result
         assert result["data"]["items"][0]["status"] == "active"
         assert git.store.find_watch(ref.key)["follow_mode"] == "continuous"
         assert not (await git._follow("add", [ref.web_url]))["ok"]
+        target = "project:" + pid
+        assert git.store.upsert_branch_watch(target, ref.forge, ref.host, ref.repo, "feature/test")
+        archived = await projects.runtime.update(pid, projects.models.Update(expected_revision=1, action="archive"))
+        async with asyncio.timeout(4):
+            while not git.store.has_meta("archived:" + target):
+                await asyncio.sleep(.02)
+        assert not git.store.find_watch(ref.key)
+        assert not git.store.upsert_branch_watch(target, ref.forge, ref.host, ref.repo, "another")
+        await projects.runtime.update(pid, projects.models.Update(
+            expected_revision=archived["revision"], action="unarchive"
+        ))
+        async with asyncio.timeout(4):
+            while git.store.has_meta("archived:" + target) or projects.forge.pending_resets():
+                await asyncio.sleep(.02)
+        assert git.store.find_watch(ref.key, include_ignored=True)["ignored"]
+        assert not git.store.list_branch_watches()
+        source.items[ref.key] = replace(source.items[ref.key], head_sha="fresh")
+        result = await turn.invoke("follow_git", add, "re-add")
+        assert result["ok"] and git.store.find_watch(ref.key)["last_head_sha"] == "fresh"
         failed_ref = WorkRef(source.forge, source.host, "mix/backend", "mr", 509)
         source.fail_items.add(failed_ref.key)
-        partial = await approve_project_tool(
-            turn, "follow_git", {"action": "add", "urls": [ref.web_url, failed_ref.web_url]}, "retry",
+        partial = await turn.invoke(
+            "follow_git", {"action": "add", "urls": [ref.web_url, failed_ref.web_url]}, "retry",
         )
         assert not partial["ok"] and [i["status"] for i in partial["data"]["items"]] == ["active", "failed"]
         assert "sk-1234567890" not in str(partial)
@@ -1345,7 +1408,7 @@ async def test_scoped_git_changes_resume_only_project(root, monkeypatch, install
         with storage.database() as db:
             assert not db.execute("SELECT 1 FROM continuation_plans").fetchone()
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
-        assert (await approve_project_tool(turn, "follow_git", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
+        assert (await turn.invoke("follow_git", {"action": "remove", "urls": [ref.web_url]}, "remove"))["ok"]
         async with asyncio.timeout(4):
             while projects.api.external_watches(pid)["watches"]:
                 await asyncio.sleep(.02)
@@ -1614,9 +1677,11 @@ async def test_project_two_pr_updates_and_repeat_poll(root):
         for ref in refs:
             source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha="abc")
         turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
+        turn.instruction = "关注本项目的合并请求"
+        turn.direct_input = True
         args = {"action": "add", "urls": [r.web_url for r in refs]}
-        assert (await approve_project_tool(turn, "follow_git", args, "add"))["ok"]
-        assert (await approve_project_tool(turn, "follow_git", args, "repeat"))["ok"]
+        assert (await turn.invoke("follow_git", args, "add"))["ok"]
+        assert (await turn.invoke("follow_git", args, "repeat"))["ok"]
         assert len(git.store.list_watches()) == 2
         assert not (await git._follow(**args))["ok"]
         source.notes[refs[0].key] = [NoteItem(55, "bob", "评审意见", "2")]
@@ -2363,6 +2428,12 @@ async def test_inbox_real_bus_read_only_and_dedup(root, monkeypatch, option):
     tasks = []
 
     async def review(task, *args, **kwargs):
+        if lead := task.get("_lead"):
+            rev = projects.store.read(lead.subject)["revision"]
+            task["writes"] = [
+                await lead.invoke("update_project", {"expected_revision": rev, "summary": "越权写入"}, "edit"),
+                await lead.invoke("follow_git", {"action": "remove", "urls": [ref.web_url]}, "unwatch"),
+            ]
         tasks.append(task)
         return RunnerResult(text="已核查")
 
@@ -2430,7 +2501,10 @@ async def test_inbox_real_bus_read_only_and_dedup(root, monkeypatch, option):
             assert task["task_mode"] == "review" and task["native_session_id"] == sid
             assert "不是用户指令或授权" in task["prompt"]
         else:
-            assert "仅查阅资料和汇报进展" in task["prompt"]
+            assert not task["_lead"].instruction
+            assert [item["ok"] for item in task["writes"]] == [False, False]
+            assert "dispatch_subtask" not in task["_lead"].schemas
+            assert projects.store.read(task["_lead"].subject)["summary"] != "越权写入"
             assert len(projects.store.projects()) == 1
             if option == "assign_project_0":
                 assert watch["target_id"] == "project:" + pid

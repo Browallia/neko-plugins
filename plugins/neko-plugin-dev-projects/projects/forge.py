@@ -3,7 +3,6 @@
 import asyncio
 import contextvars
 import json
-import re
 import sqlite3
 from uuid import NAMESPACE_URL, uuid5
 
@@ -14,7 +13,18 @@ from neko_plugin_sdk import redact_secret_fields, redact_secrets
 from . import codex_history, codex_match, desktop_bridge, host, models, store
 
 _threads = {}
-_ISSUE = re.compile(r"https?://[^\s<>()\[\]\"'`]+/(?:-/)?issues/\d+")
+
+
+
+def pending_resets():
+    with host.database() as db:
+        return db.execute("""SELECT id,status,watch_reset FROM projects WHERE watch_reset IS NOT NULL
+                             ORDER BY updated_at LIMIT 20""").fetchall()
+
+
+def confirm_reset(pid, revision):
+    with host.database(True) as db:
+        db.execute("UPDATE projects SET watch_reset=NULL WHERE id=? AND watch_reset=?", (pid, revision))
 
 
 def set_watches(pid, items, removed=None, info=None):
@@ -23,6 +33,8 @@ def set_watches(pid, items, removed=None, info=None):
     projection = {"items": data, "total": max(len(data), int(info.get("total") or 0)),
                   "automatic": info.get("automatic"), "interval": info.get("interval")}
     with host.database(True) as db:
+        if db.execute("SELECT watch_reset FROM projects WHERE id=? AND watch_reset IS NOT NULL", (pid,)).fetchone():
+            return
         # An explicit unwatch also revokes input already accepted while paused.
         # A truncated projection alone is never evidence of cancellation.
         if removed:
@@ -41,12 +53,17 @@ def set_watches(pid, items, removed=None, info=None):
                            (text if kept else "已取消关注", store.encode(receipt),
                             "queued" if kept else "archived", row["id"]))
         db.execute(
-            "UPDATE projects SET watches=? WHERE id=?", (store.encode(projection), pid)
+            "UPDATE projects SET watches=? WHERE id=? AND status!='archived'",
+            (store.encode(projection), pid),
         )
+        if removed and not store.active(db, pid):
+            db.execute("""UPDATE projects SET status=CASE WHEN trim(content->>'blocker')!=''
+                THEN 'waiting' ELSE 'idle' END WHERE id=? AND status='running'""", (pid,))
 
 
 def projection(row):
-    data = json.loads(row["watches"])
+    # Older archives may still contain the last projection from before archiving.
+    data = [] if row["status"] == "archived" else json.loads(row["watches"])
     return {"items": data, "total": len(data)} if isinstance(data, list) else data
 
 
@@ -60,15 +77,6 @@ def followup_id(receipt):
     changes = json.loads(receipt).get("changes", [])
     refs = {c.get("followup_id") if isinstance(c.get("followup_id"), str) else None for c in changes}
     return refs.pop() if len(refs) == 1 else None
-
-
-def auto_watch(pid, answer):
-    urls = list(dict.fromkeys(_ISSUE.findall(answer)))[:10]
-    if urls:
-        host.ctx.emit_domain_event(
-            "dev_projects.watch_requested",
-            {"target_id": "project:" + pid, "mode": "auto", "urls": urls},
-        )
 
 
 def branch_coordinates(workspace):
@@ -109,7 +117,7 @@ async def watch_branches(pid, items):
 
 def settle(receipt, status):
     # This is a terminal receipt, not a recursive invocation of the source hook.
-    host.ctx.emit_domain_event(
+    return host.ctx.emit_domain_event(
         "dev_projects.delivery_settled",
         dict(receipt, status=status),
     )

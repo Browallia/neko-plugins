@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  createProjectsClient, parseProjectHash, projectHash, PROJECT_PLUGIN_ID, type Project, type ProjectApi, type ProjectMessage,
+  codexSessionId, createProjectsClient, parseProjectHash, projectHash, PROJECT_PLUGIN_ID, type Project, type ProjectApi, type ProjectMessage,
 } from "../plugins/neko-plugin-dev-projects/ui_src/projects-client.ts";
 import type { ComposeRequest, HostBridge, ScopedEvent } from "../plugins/neko-plugin-dev-projects/ui_src/workbench-bridge.d.ts";
 
@@ -245,13 +245,13 @@ test("without task renderer, only text; Ask Neko stages a bounded, traceable dra
 });
 
 test("pause, resume and confirmed archive patch only the displayed revision and lock chat", async t => {
-  const item = project();
+  const item = project({ queued: 2, watch_status: "正在关注 1 条 Git 动态" });
   const writes: unknown[] = [];
   const ui = await mount(t, async (path, init) => {
     if (init?.method === "PATCH") {
       const body = JSON.parse(String(init.body));
       writes.push([path, body]);
-      item.status = body.action === "pause" ? "paused" : body.action === "resume" ? "idle" : "archived";
+      item.status = body.action === "pause" ? "paused" : body.action === "archive" ? "archived" : "idle";
       item.revision++;
     }
     return Response.json(path === detail ? item : { items: [] });
@@ -266,6 +266,7 @@ test("pause, resume and confirmed archive patch only the displayed revision and 
   assert.equal(ui.host.querySelector("textarea")!.value, "保留草稿");
   await ui.click("更多项目操作");
   await ui.click("归档");
+  assert.match(ui.host.textContent, /未处理的消息将不再回复.*后台任务不会自动停止.*停止关注关联的 Git 动态/);
   assert.equal(writes.length, 2);
   await ui.click("确认归档");
   assert.deepEqual(writes, [
@@ -275,6 +276,74 @@ test("pause, resume and confirmed archive patch only the displayed revision and 
   ]);
   assert.doesNotMatch(ui.host.textContent, /编辑文档|暂停|恢复|确认归档/);
   assert.equal(ui.host.querySelector("textarea"), null);
+  assert.match(ui.host.textContent, /项目已归档，仅供查阅/);
+  await ui.click("更多项目操作");
+  await ui.click("恢复项目");
+  assert.deepEqual(writes.at(-1), [detail, { expected_revision: 6, action: "unarchive" }]);
+  assert.ok(ui.host.querySelector(".pr-compose"));
+});
+
+test("list archive and restore require separate confirmation without opening the room", async t => {
+  const item = project({ watch_status: "正在关注 1 条 Git 动态" });
+  const writes: unknown[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body));
+      writes.push([path, body]);
+      item.status = body.action === "archive" ? "archived" : "idle";
+      item.archived_at = now;
+      item.revision++;
+      return Response.json(item);
+    }
+    return Response.json({ items: [item] });
+  }, "#projects");
+  assert.equal(ui.host.querySelector("button button"), null);
+  await ui.click("归档 注册流程");
+  assert.equal(writes.length, 0);
+  assert.match(ui.host.textContent, /停止关注 Git 动态/);
+  await ui.click("确认归档");
+  assert.match(ui.host.textContent, /归档于/);
+  await ui.click("恢复 注册流程");
+  await ui.click("确认恢复");
+  assert.deepEqual(writes, [
+    [detail, { expected_revision: 3, action: "archive" }],
+    [detail, { expected_revision: 4, action: "unarchive" }],
+  ]);
+  assert.equal(window.location.hash, "#projects");
+});
+
+test("organize selects quiet projects, skips running rows and retains conflicts", async t => {
+  const items = [project(), project({ id: "beta", title: "测试项目" }),
+    project({ id: "watch", title: "关注项目", watch_status: "正在关注 1 条 Git 动态" }),
+    project({ id: "run", title: "运行项目", status: "running" }),
+    project({ id: "wait", title: "受阻项目", blocker: "缺少权限" })];
+  const writes: unknown[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (init?.method === "POST") {
+      writes.push([path, JSON.parse(String(init.body))]);
+      items[0].status = "archived";
+      items[1].revision++;
+      return Response.json({ archived: ["alpha"], skipped: [{ project_id: "beta", reason: "conflict", message: "已更新" }] });
+    }
+    return Response.json({ items });
+  }, "#projects");
+  assert.equal(ui.host.querySelectorAll(".pr-row-archive").length, 3);
+  await ui.click("整理");
+  assert.ok(ui.button("运行项目").disabled);
+  await ui.click("选本轮结束");
+  assert.equal(ui.button("关注项目").getAttribute("aria-checked"), "false");
+  assert.equal(ui.button("受阻项目").getAttribute("aria-checked"), "false");
+  await ui.click("归档所选 (2)");
+  assert.equal(writes.length, 0);
+  assert.doesNotMatch(ui.host.textContent, /裂变|槽位|旁路|墓碑|投影|闭环/);
+  await ui.click("确认归档");
+  assert.deepEqual(writes, [[base + "/archive", { items: [
+    { project_id: "alpha", expected_revision: 3 }, { project_id: "beta", expected_revision: 3 },
+  ] }]]);
+  assert.match(ui.host.textContent, /已归档 1 个项目。1 个项目有变化/);
+  assert.equal(ui.button("测试项目").getAttribute("aria-checked"), "true");
+  await ui.click("测试项目");
+  assert.ok(ui.button("归档所选 (0)").disabled);
 });
 
 test("document conflict refreshes without losing edits or blindly overwriting concurrent changes", async t => {
@@ -516,11 +585,13 @@ test("changing a directory after failed creation gives the new request a fresh i
 
 test("Codex links are explicit, show text only and disappear on removal", async t => {
   const sid = "01a22222-1122-7788-8888-012345678abc";
+  const pending = Promise.withResolvers<Response>();
   let item = project();
   const ui = await mount(t, async (path, init) => {
     if (path === messages) return Response.json({ items: [] });
     if (path === detail + "?codex_session_id=" + sid)
-      return Response.json({ messages: [{ role: "assistant", text: "参考材料 <script>abc</script>" }] });
+      return Response.json({ next_before: 7, messages: [{ role: "assistant", text: "参考材料 <script>abc</script>" }] });
+    if (path === detail + "?codex_session_id=" + sid + "&before=7") return pending.promise;
     assert.equal(path, detail);
     if (init?.method === "PATCH") {
       const body = JSON.parse(String(init.body));
@@ -529,17 +600,78 @@ test("Codex links are explicit, show text only and disappear on removal", async 
     }
     return Response.json(item);
   });
-  await ui.type("查阅 Codex 会话 " + sid);
+  const url = "codex://threads/" + sid.toUpperCase();
+  assert.equal(codexSessionId(url), sid);
+  assert.equal(codexSessionId(url + "/extra"), "");
+  await ui.type("Codex " + url + " 还有 " + sid.replace("abc", "def"));
+  assert.doesNotMatch(ui.host.textContent, /关联此 Codex 会话/);
+  await ui.type("查阅 " + url);
   await ui.click("关联此 Codex 会话");
+  assert.match(ui.host.querySelector("dialog")!.textContent, /注册流程.*alpha/);
   assert.equal(ui.host.querySelector("dialog input")!.value, sid);
   assert.equal(item.codex_sessions, undefined);
   await ui.click("关联会话");
   assert.deepEqual(item.codex_sessions, [sid]);
   assert.match(ui.host.textContent, /参考材料/);
   assert.equal(ui.host.querySelector("script"), null);
+  item = { ...item, codex_access_denied: true };
+  await ui.publish();
+  assert.doesNotMatch(ui.host.textContent, /参考材料/);
+  item = { ...item, codex_access_denied: false };
+  await ui.publish();
+  await ui.click("查阅对话");
+  await ui.click("查看更早内容");
   await ui.click("解除关联");
+  await act(async () => {
+    pending.resolve(Response.json({ messages: [{ role: "user", text: "参考材料" }] }));
+  });
   assert.deepEqual(item.codex_sessions, []);
   assert.doesNotMatch(ui.host.textContent, /参考材料/);
+});
+
+test("review acknowledges only the selected interrupted message", async t => {
+  const requests: unknown[] = [];
+  const item = project({ status: "running", checks: [
+    { message_id: 7, label: "更新项目资料", location: "项目资料", message: "记录检查结果" }
+  ] });
+  const ui = await mount(t, async (path, init) => {
+    if (path === detail) return Response.json(item);
+    if (init?.method === "POST") requests.push([path, JSON.parse(String(init.body))]);
+    return Response.json({ items: [] });
+  });
+  await ui.click("核对操作");
+  assert.match(ui.host.querySelector("dialog")!.textContent, /记录检查结果/);
+  await ui.click("稍后核对");
+  assert.equal(requests.length, 0);
+  await ui.click("核对操作");
+  await ui.click("已核对");
+  assert.deepEqual(requests, [[detail + "/messages/7/review", {}]]);
+});
+
+test("quota recovery opens the model picker and restores only an empty draft without sending", async t => {
+  const current = { provider: "codex", model: "gateway/current" };
+  const writes: string[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (init?.method === "POST") writes.push(path);
+    if (path === detail) return Response.json(project({ status: "failed" }));
+    return Response.json({ items: [
+      { id: 1, role: "system", status: "done", task_receipt: true, text: "后台报告", created_at: now },
+      { id: 2, role: "assistant", status: "failed", owner_route: { ...current, failure_kind: "quota_exhausted" },
+        text: "当前模型的额度已用完。", retry_text: "核对未完成的要求", created_at: now },
+    ] });
+  }, "#projects/alpha", undefined, async (path, init) => {
+    if (init?.method === "PATCH") writes.push(path);
+    return Response.json({ revision: 1, global_default: current, global_availability: "available",
+      items: [{ ...current, label: "current", efforts: [] }] });
+  });
+  assert.equal(ui.host.querySelector("details.pr-original")?.open, false);
+  await ui.type("我的草稿");
+  assert.doesNotMatch(ui.host.textContent, /切换模型并继续/);
+  await ui.type("");
+  await ui.click("切换模型并继续");
+  assert.equal(ui.host.querySelector(".pr-compose textarea")!.value, "核对未完成的要求");
+  assert.ok(ui.host.querySelector(".pr-model-list"));
+  assert.deepEqual(writes, []);
 });
 
 test("live replies are per-turn, quoting preserves the draft and never sends on click", async t => {
@@ -556,6 +688,9 @@ test("live replies are per-turn, quoting preserves the draft and never sends on 
   assert.doesNotMatch(ui.host.textContent, /核实中/);
   await preview(2);
   assert.match(ui.host.textContent, /核实中/);
+  await ui.publish({ type: "plugin_event", plugin_id: PROJECT_PLUGIN_ID,
+    event: "project_preview", payload: { project_id: "alpha", message_id: 2, preview: "" } });
+  assert.doesNotMatch(ui.host.textContent, /核实中/);
   item = project({ status: "failed" });
   await ui.publish();
   await preview(2);
@@ -653,4 +788,24 @@ test("owner model changes affect the next turn, preserve full IDs and refresh on
   await choose("global");
   assert.deepEqual(writes, [{ expected_revision: 0, route: choice },
     { expected_revision: 1, route: { ...choice, effort: "medium" } }, { expected_revision: 2, route: null }]);
+});
+
+test("project messages cannot grant themselves local tools", async t => {
+  const writes: { text: string; owner_tools?: boolean }[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (path === detail) return Response.json(project({ owner_tools_available: true }));
+    if (path !== messages) throw Error("Unexpected route");
+    if (init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ accepted: true });
+    }
+    return Response.json({ items: [] });
+  });
+  assert.equal(ui.host.querySelector(".pr-local-tools"), null);
+  await ui.type("只核对");
+  await ui.click("发送");
+  assert.equal(writes[0].owner_tools, undefined);
+  await ui.type("执行检查");
+  await ui.click("发送");
+  assert.equal(writes[1].owner_tools, undefined);
 });

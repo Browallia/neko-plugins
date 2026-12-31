@@ -60,8 +60,8 @@ def source_registry(tmp_path_factory):
     return builder.ROOT / "registry.json"
 
 
-async def new_host(root, token=STRONG):
-    host = PluginManager(root, builtins=root / "empty-builtin", token=token)
+async def new_host(root, token=STRONG, *, runtime_executor=None):
+    host = PluginManager(root, builtins=root / "empty-builtin", token=token, runtime_executor=runtime_executor)
     await host.start()
     return host
 

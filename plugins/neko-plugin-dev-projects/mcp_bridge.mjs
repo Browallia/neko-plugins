@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolveLocalNekoEndpoint } from "./local_endpoint.mjs";
 
-// The optional desktop client uses the same schemas as Neko, never a second task API.
+// Keep an explicit allowlist. Desktop calls have no grant for a new Codex session.
 const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
 const routes = {
   create_project: ["POST", ""],

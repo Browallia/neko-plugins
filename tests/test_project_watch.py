@@ -40,7 +40,31 @@ async def test_progress_uses_attention_without_model_and_replays_once(root, monk
             assert not db.execute("SELECT 1 FROM messages WHERE NOT system_record").fetchone()
         with pytest.raises(HTTPException):
             store.update(pid, models.Update(expected_revision=3, blocker="决定", summary="冲突", announce="milestone"))
+        events = []
+        monkeypatch.setattr(module.forge, "settle", lambda receipt, status: events.append((receipt, status)))
         await runtime.update(pid, models.Update(expected_revision=3, action="archive"))
+        receipt = dict(target_id="project:" + pid, event_keys=[])
+        async with asyncio.timeout(3):
+            while not events:
+                await asyncio.sleep(.01)
+        assert events[-1] == (dict(receipt, reset_revision=4), "archived")
+        await runtime.update(pid, models.Update(expected_revision=4, action="unarchive"))
+        async with asyncio.timeout(3):
+            while events[-1][1] != "unarchived":
+                await asyncio.sleep(.01)
+        assert events[-1] == (dict(receipt, reset_revision=5), "unarchived")
+        module.forge.confirm_reset(pid, 5)
+        await runtime.update(pid, models.Update(expected_revision=5, blocker="需要决定"))
+        module.forge.set_watches(pid, [{"last_state": "opened"}])
+        assert module.api.room(pid)["watch_status"]
+        await runtime.update(pid, models.Update(expected_revision=6, action="archive"))
+        module.forge.set_watches(pid, [{"last_state": "opened"}])
+        assert not module.api.room(pid)["monitoring"]["items"]
+        restored = await runtime.update(pid, models.Update(expected_revision=7, action="unarchive"))
+        assert restored["status"] == "waiting"
+        with storage.database() as db:
+            item = db.execute("SELECT * FROM attention_items WHERE item_key=?", ("project:" + pid,)).fetchone()
+            assert item["status"] != "resolved" and item["revision"] == 8 and item["summary"] == "需要决定"
         with storage.database() as db:
             assert db.execute("SELECT status FROM attention_items WHERE item_key=?", ("progress:" + pid,)).fetchone()[0] == "resolved"
     finally:

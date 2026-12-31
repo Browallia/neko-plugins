@@ -17,6 +17,7 @@ from . import (
     owner_routes,
     runtime,
     store,
+    turns,
     workdirs,
 )
 
@@ -40,11 +41,50 @@ router = APIRouter(prefix="/projects", route_class=ProjectRoute)
 
 @router.get("")
 def projects(include_archived: bool = True):
-    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)]}
+    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)],
+            "session_picker": host.supports("codex_session_choices")}
 
 
 @router.post("", status_code=201)
 async def create(body: models.Create):
+    return await runtime.create(body)
+
+
+def choices(**kwargs):
+    import sqlite3
+
+    if not host.supports("codex_session_choices"):
+        raise HTTPException(403, "请更新 Neko 后再选择会话，或粘贴会话链接")
+    try:
+        return host.ctx.runtime.codex_session_choices(**kwargs)
+    except PermissionError as exc:
+        raise HTTPException(403, "请在工作台中选择已授权的本机会话") from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "暂时读不到本机 Codex 目录，请检查服务权限或粘贴会话链接") from exc
+
+
+@router.post("/session-choices")
+def session_choices(body: models.SessionChoice):
+    roots = ()
+    if body.project_id:
+        project = store.read(body.project_id)
+        store.check_codex_project(project)
+        roots = project["workdirs"]
+        if not roots:
+            return {"items": [], "next_offset": None}
+    items = choices(query=body.query, workdirs=roots, offset=body.offset, preview=body.preview)
+    if body.preview:
+        if not items["items"]:
+            raise HTTPException(404, "会话已归档或不可用")
+        return codex_history.read(body.preview)
+    return items
+
+
+@router.post("/from-session", status_code=201)
+async def from_session(body: models.FromSession):
+    if not (await asyncio.to_thread(choices, preview=body.session_id))["items"]:
+        raise HTTPException(404, "会话已归档或不可用")
+    await asyncio.to_thread(codex_history.read, body.session_id)
     return await runtime.create(body)
 
 
@@ -106,10 +146,16 @@ def detail(project_id: str):
 
 def linked_history(pid, sid, before=None):
     sid = codex_history.identifier(sid)
-    if sid not in store.read(pid)["codex_sessions"]:
+    project = store.read(pid)
+    store.check_codex_project(project)
+    if sid not in project["codex_sessions"]:
         raise HTTPException(403, "请先在项目中关联这条 Codex 会话")
     result = codex_history.read(sid, before)
-    if sid not in store.read(pid)["codex_sessions"]:
+    current = store.read(pid)
+    store.check_codex_project(current)
+    if current["status"] != project["status"]:
+        raise HTTPException(409, "项目状态已变更，请刷新后重试")
+    if sid not in current["codex_sessions"]:
         raise HTTPException(403, "这条会话已解除关联")
     return result
 
@@ -134,6 +180,11 @@ def material_page(pid, section, offset):
                 stale=project.get("stale", False))
 
 
+@router.post("/archive")
+async def batch_archive(body: models.BatchArchive):
+    return await runtime.batch_archive(body)
+
+
 @router.get("/{project_id}")
 def room(project_id: str, workdir: str | None = None, codex_session_id: str | None = None,
          before: int | None = None, section: str | None = None, offset: int | None = None):
@@ -150,15 +201,28 @@ def room(project_id: str, workdir: str | None = None, codex_session_id: str | No
         row = store.load(db, project_id)
         queued = db.execute("""SELECT COUNT(*) FROM project_messages
             WHERE project_id=? AND status='queued'""", (project_id,)).fetchone()[0]
+        budget_paused = row["status"] == "paused" and bool(db.execute("""SELECT 1 FROM project_messages
+            WHERE project_id=? AND status='queued' AND owner_route->>'budget_blocked'=1 LIMIT 1""",
+            (project_id,)).fetchone())
         active = runtime.activity(project_id) if row["status"] == "running" else None
+        if active and not active.get("message_id"):
+            active = None
         if active and not db.execute(
             "SELECT 1 FROM project_messages WHERE project_id=? AND id=? AND status='running'",
             (project_id, active["message_id"]),
         ).fetchone():
             active = None
     monitor = forge.projection(row)
-    return dict(store.detail(store.snapshot(row)), monitoring=monitor, watch_status=store.watch_status(monitor),
-                queued=queued, active=active)
+    project = store.detail(store.snapshot(row))
+    checks = turns.checks(project_id, project) if row["status"] != "archived" else []
+    if project["codex_sessions"]:
+        try:
+            host.ctx.runtime.codex_history_home()
+        except PermissionError:
+            project["codex_access_denied"] = True
+    return dict(project, monitoring=monitor, watch_status=store.watch_status(monitor),
+                queued=queued, active=active, checks=checks, budget_paused=budget_paused,
+                session_picker=host.supports("codex_session_choices"))
 
 
 @router.patch("/{project_id}")
@@ -171,10 +235,16 @@ def messages(project_id: str, before: int | None = None, after: int = 0):
     return store.message_page(project_id, before, after)
 
 
+@router.post("/{project_id}/messages/{message_id}/review")
+async def review_operation(project_id: str, message_id: int):
+    await asyncio.to_thread(turns.review, project_id, message_id)
+    return {"reviewed": True}
+
+
 @router.post("/{project_id}/messages/{message_id}/stop")
 async def stop(project_id: str, message_id: int):
     # Cancellation and worker activation run on the same event loop.
-    return runtime.stop_reply(project_id, message_id)
+    return await runtime.stop_reply(project_id, message_id)
 
 
 @router.post("/{project_id}/messages")
@@ -214,7 +284,17 @@ async def watch(pid, body, remove=False, *, continue_work=False):
         return {"ok": False, "status": "pending", "error": "正在确认这次关注，请稍后查看。"}
     waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
     try:
-        if not host.ctx.emit_domain_event(event, data):
+        with turns.transition:
+            with host.database() as db:
+                turns.guard(db, pid)
+                state = store.load(db, pid)
+                if state["status"] == "archived":
+                    raise HTTPException(409, "项目已归档")
+                if state["watch_reset"]:
+                    runtime.request_sync()
+                    raise HTTPException(409, "正在同步归档前的关注。请确认 Git 协作已升级并启用，稍后再试。")
+            sent = host.ctx.emit_domain_event(event, data)
+        if not sent:
             raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")
         try:
             result = await asyncio.wait_for(waiter, timeout=20)
@@ -240,7 +320,7 @@ async def unwatch_external(project_id: str, body: models.ExternalUrls):
 def authorize(caller, name, pid):
     owner = caller not in (None, "main")
     if owner and (
-        name not in {"inspect_project", "update_project", "follow_git"}
+        name not in {"inspect_project", "update_project", "follow_git", "read_codex_session", "link_codex_session"}
         or not isinstance(pid, str)
         or caller != f"{host.ctx.plugin_id}/{pid}"
     ):
@@ -248,25 +328,54 @@ def authorize(caller, name, pid):
     return owner
 
 
+def codex_command(name, pid, args, owner):
+    legacy = name == "read_codex_session_legacy"
+    if legacy and hasattr(host.ctx.runtime, "require_codex_session_access"):
+        raise HTTPException(403, "请使用指定会话查阅或关联工具")
+    linking = name == "link_codex_session" or (legacy and pid is not None)
+    if linking and (not isinstance(pid, str) or not pid):
+        raise HTTPException(422, "请指定要关联的项目")
+    if not linking and not owner and pid is not None:
+        raise HTTPException(422, "主会话查阅时无需指定项目")
+    if legacy:
+        if args.keys() - {"codex_session_id", "expected_revision", "before"}:
+            raise HTTPException(422, "旧版会话工具参数无效")
+        args["session_id"] = args.pop("codex_session_id")
+    body = (models.LinkCodexSession if linking else models.ReadCodexSession)(**args)
+    sid = body.session_id
+
+    def check_access():
+        authorize(host.ctx.runtime.caller_owner(), name, pid)
+        if legacy:
+            host.ctx.runtime.codex_history_home()
+        else:
+            codex_history.require_access(sid, "link" if linking else "read", pid)
+
+    if linking:
+        return store.link_codex_session(pid, sid, body.expected_revision, owner=owner, check_access=check_access)
+    check_access()
+    if owner:
+        project = store.read(pid)
+        store.check_codex_project(project, owner=True)
+    page = codex_history.read(sid, body.before)
+    if owner and store.read(pid)["status"] != project["status"]:
+        raise HTTPException(409, "项目状态已变更，请刷新后重试")
+    check_access()
+    return page
+
+
 async def command(name, args):
     pid = args.pop("project_id", None)
+    if name == "follow_git_task":
+        if args.get("action") != "add" or args.get("continue_work") is not True:
+            raise ValueError
+        name = "follow_git"
     owner = authorize(host.ctx.runtime.caller_owner(), name, pid)
-    if name == "read_codex_session":
-        sid = args.pop("codex_session_id")
-        before = args.pop("before", None)
-        revision = args.pop("expected_revision", None)
-        if args or (pid is None) != (revision is None) or (pid is not None and before is not None):
-            raise HTTPException(422, "只读时仅提供会话 ID 和可选的分页位置，关联时请同时提供项目和版本")
-        result = await asyncio.to_thread(codex_history.read, sid, before)
-        if pid is not None:
-            project = await asyncio.to_thread(store.read, pid)
-            links = project["codex_sessions"]
-            if result["codex_session_id"] not in links:
-                project = await runtime.update(pid, models.Update(
-                    expected_revision=revision, codex_sessions=[*links, result["codex_session_id"]]
-                ))
-            result.update(project_id=pid, revision=project["revision"], linked=True)
-        return result
+    # Older hosts still expose owner tools while reviewing untrusted events.
+    if owner and name in {"update_project", "follow_git"} and not host.ctx.runtime.caller_has_input():
+        raise HTTPException(403, "这条动态没有关联用户交办，只能查看项目。")
+    if name in {"read_codex_session", "link_codex_session", "read_codex_session_legacy"}:
+        return await asyncio.to_thread(codex_command, name, pid, args, owner)
     if name == "follow_project":
         return await asyncio.to_thread(store.follow, pid, **args)
     if name == "create_project" and pid is None:
@@ -287,7 +396,7 @@ async def command(name, args):
         resume = args.pop("continue_work", False)
         if resume and not getattr(host.ctx.runtime, "supports_followup_confirmation", False):
             raise HTTPException(409, "当前版本仅支持关注动态，请更新 Neko 后再安排后续任务。")
-        if resume and (action != "add" or not host.ctx.runtime.caller_has_input()):
+        if resume and action != "add":
             raise HTTPException(403, "请在交办工作时明确后续动作。")
         body = models.WatchExternal(**args) if action == "add" else models.ExternalUrls(**args)
         return await watch(pid, body, remove=action == "remove", continue_work=resume)
