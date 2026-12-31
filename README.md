@@ -26,7 +26,7 @@
 | 插件 | 版本 | 最低 Neko 版本 | 主要用途 |
 | --- | --- | --- | --- |
 | [**自定义主题**](plugins/neko-plugin-custom-theme/README.md) | `1.0.0` | `1.5.0` | 干净的外观底板，自由调配色、字体与界面质感；[跟做「和纸抹茶」](plugins/neko-plugin-custom-theme/docs/washi-matcha.md) |
-| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.6.8` | `1.8.1` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
+| [**研发项目**](plugins/neko-plugin-dev-projects/README.md) | `2.6.9` | `1.8.1` | 告诉 Neko 目标就能创建项目。项目负责人可接手本机 Codex 会话里的工作，在独立会话中协调跨仓任务，汇报进展并整理验收依据。 |
 | [**Git 协作**](plugins/neko-plugin-forge-collab/README.md) | `0.8.1` | `1.7.0` | 跟进 GitHub 和 GitLab 上的议题、合并请求、评审和自动检查。代码合入后，可以只提醒你，也可以按你的要求检查变更。 |
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.4` | `1.5.0` | 同步 iPhone / Apple Watch 的健康记录并生成简报；WebDAV 仅限坚果云，也可使用 Webhook |
 | [**安卓健康同步**](plugins/neko-plugin-android-health/README.md) | `0.1.0` | `1.5.0` | 同步安卓设备的睡眠、心率、血氧、步数与训练记录，生成每日和每周恢复简报；兼容 Health Connect 和小米运动健康导出数据 |

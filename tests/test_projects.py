@@ -911,7 +911,7 @@ def owner(project, monkeypatch):
 
     port = SimpleNamespace(
         routes={"codex": ["default", OWNER_PAIR["model"]], "claude": ["x"], "agy": ["x"],
-                "dsh": ["x"], "unknown-plugin": ["x"]},
+                "dsh": ["x"], "copilot": ["x"], "unknown-plugin": ["x"]},
         default={"provider": "codex", "model": "default"},
         calls=[], tasks=[], events=[],
     )
@@ -936,14 +936,25 @@ def owner(project, monkeypatch):
     return port
 
 
-def test_owner_routes_follow_host_capabilities(project, owner, monkeypatch):
-    routes = {"claude": ["x"]}
+@pytest.mark.parametrize("provider", ["agy", "claude", "copilot", "dsh"])
+def test_owner_routes_follow_host_capabilities(project, owner, monkeypatch, provider):
+    monkeypatch.delattr(RuntimeExecutionPort, "available_owner_routes", raising=False)
+    owner.default = pair = {"provider": provider, "model": "x"}
+    preference = dict(override=None, revision=0)
+    owner_routes = project.runtime.owner_routes
+    assert set(owner_routes.directory()) == {"codex", "unknown-plugin"}
+    assert owner_routes.describe(preference)["global_availability"] == "unavailable"
+    with pytest.raises(HTTPException) as exc:
+        owner_routes.resolve_turn(dict(preference, override=pair))
+    assert exc.value.status_code == 422 and owner.calls == [{}]
+
+    routes = {provider: ["x"]}
     monkeypatch.setattr(RuntimeExecutionPort, "available_owner_routes", lambda self: routes, raising=False)
-    assert project.runtime.owner_routes.directory() == routes
+    assert owner_routes.directory() == routes
+    assert owner_routes.describe(preference)["global_availability"] == "available"
+    assert owner_routes.resolve_turn(dict(preference, override=pair)) == dict(pair, effort="high")
     routes.clear()
-    assert project.runtime.owner_routes.directory() == {}
-    monkeypatch.delattr(RuntimeExecutionPort, "available_owner_routes")
-    assert project.runtime.owner_routes.directory() == owner.routes
+    assert owner_routes.directory() == {}
 
 
 def test_owner_api_and_migration(project, owner):
@@ -968,8 +979,7 @@ def test_owner_api_and_migration(project, owner):
     assert first["revision"] == 0 and first["mode"] == "global"
     assert first["resolved"] == owner.default and owner.calls == [{}]
     assert client.get("/projects/owner-models").json()["items"] == first["items"]
-    expected = {"codex", "unknown-plugin"} if hasattr(RuntimeExecutionPort, "available_owner_routes") else set(owner.routes)
-    assert {r["provider"] for r in first["items"]} == expected
+    assert {r["provider"] for r in first["items"]} == {"codex", "unknown-plugin"}
     other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
     before = store.read(pid)
     for invalid in [{}, {"route": dict(OWNER_PAIR, effort="unsupported")},
@@ -1376,8 +1386,6 @@ def test_owner_catalog_isolates_bad_entries_and_accepts_custom_provider(project,
     pair = {"provider": "custom", "model": "chat"}
     status = project.api.owner_route(owner.pid)
     expected = [("codex", "default"), ("codex", OWNER_PAIR["model"])]
-    if not hasattr(RuntimeExecutionPort, "available_owner_routes"):
-        expected.extend([("claude", "x"), ("agy", "x"), ("dsh", "x")])
     expected.extend([("unknown-plugin", "x"), ("custom", "chat")])
     assert [(item["provider"], item["model"]) for item in status["items"]] == expected
     change = project.models.OwnerRouteChange(expected_revision=0, route=pair)

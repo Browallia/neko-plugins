@@ -4,6 +4,8 @@ from fastapi import HTTPException
 
 from . import host
 
+# The general directory includes runners that older hosts cannot use as project owners.
+_LEGACY_BLOCKED = {"agy", "claude", "copilot", "dsh"}
 UNKNOWN = "模型目录暂不可验证，已保留设置，请稍后重试。"
 OFFLINE = "项目指定模型已下线或不兼容，已保留设置，请重新选择或恢复跟随全局。"
 
@@ -11,8 +13,13 @@ OFFLINE = "项目指定模型已下线或不兼容，已保留设置，请重新
 def directory():
     try:
         port = host.ctx.runtime
-        # Older SDKs only expose the general catalog. The executor remains authoritative.
-        routes = getattr(port, "available_owner_routes", port.available_routes)()
+        owner_routes = getattr(port, "available_owner_routes", None)
+        if callable(owner_routes):
+            routes = owner_routes()
+            blocked = ()
+        else:
+            routes = port.available_routes()
+            blocked = _LEGACY_BLOCKED
     except Exception:
         return None
     if not isinstance(routes, dict):
@@ -24,7 +31,7 @@ def directory():
         ))
         for provider, models in routes.items()
         if isinstance(provider, str) and provider.strip() and len(provider) <= 80
-        and isinstance(models, (list, tuple))
+        and provider not in blocked and isinstance(models, (list, tuple))
     }
 
 
