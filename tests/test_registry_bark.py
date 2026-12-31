@@ -29,6 +29,7 @@ from neko_plugin_sdk import DeliveryResult, NotificationMessage
 ANDROID_HEALTH = "neko-plugin-android-health"
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
 FORGE_COLLAB = "neko-plugin-forge-collab"
+WEBHOOK_NOTIFY = "neko-plugin-webhook-notify"
 CONTRACT_VERSIONS = {
     ANDROID_HEALTH: ("2.0", "1.5.0"),
     APPLE: ("2.0", "1.5.0"),
@@ -38,6 +39,7 @@ CONTRACT_VERSIONS = {
     CUSTOM_PROVIDERS: ("2.0", "1.5.0"),
     CUSTOM_THEME: ("2.0", "1.5.0"),
     FORGE_COLLAB: ("2.0", "1.7.0"),
+    WEBHOOK_NOTIFY: ("2.0", "1.5.0"),
 }
 PLUGIN_IDS = set(CONTRACT_VERSIONS)
 
@@ -300,6 +302,8 @@ def test_host_installation_for_settings_plugins(root, kind):
                 item["id"] for item in await host.registry(str(REPO / "registry.json"))
             } == PLUGIN_IDS
             await enable(host, BARK, kind)
+            webhook = await enable(host, WEBHOOK_NOTIFY, kind)
+            assert host.channel(webhook, "webhook_multi_notify") is webhook
             providers = await enable(host, CUSTOM_PROVIDERS, kind)
             assert providers.get_status_panel()["summary"] == "已接入 0 个模型服务"
             assert host.get(CUSTOM_PROVIDERS).origin["kind"] == kind

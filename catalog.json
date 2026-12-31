@@ -664,6 +664,99 @@
         }
       },
       "downloads": null
+    },
+    {
+      "id": "neko-plugin-webhook-notify",
+      "name": "多通道 Webhook 推送",
+      "summary": "将提醒发送到飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 或通用 Webhook，按通道查看结果。",
+      "category_label": "通知与隧道",
+      "category": "alerts-tunnel",
+      "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/docs/index.md",
+      "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/README.md",
+      "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-webhook-notify",
+      "author": "Neko PA contributors",
+      "official": true,
+      "version": "0.1.0",
+      "min_pa_version": "1.5.0",
+      "sha256": "0a5b7bd082c037e62eb930378abe0ae5dfb2ee2f84269b0c884a900c688bb4b2",
+      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-webhook-notify-0.1.0.tar.gz",
+      "permissions_summary": [
+        "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
+        "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
+        "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
+        "secrets:own — 读写插件专属凭证库。",
+        "events:subscribe:subtask.completed — 订阅匹配 subtask.completed 的宿主事件。",
+        "events:subscribe:subtask.failed — 订阅匹配 subtask.failed 的宿主事件。",
+        "events:subscribe:subtask.stalled — 订阅匹配 subtask.stalled 的宿主事件。",
+        "events:subscribe:approval.required — 订阅匹配 approval.required 的宿主事件。",
+        "events:subscribe:decision.required — 订阅匹配 decision.required 的宿主事件。",
+        "events:subscribe:todo.due — 订阅匹配 todo.due 的宿主事件。",
+        "events:subscribe:echo.due — 订阅匹配 echo.due 的宿主事件。",
+        "events:subscribe:dreaming.report_ready — 订阅匹配 dreaming.report_ready 的宿主事件。"
+      ],
+      "i18n": {
+        "zh-CN": {
+          "name": "多通道 Webhook 推送",
+          "summary": "将提醒发送到飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 或通用 Webhook，按通道查看结果。",
+          "category_label": "通知与隧道",
+          "category": "alerts-tunnel",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/docs/index.md",
+          "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/README.md",
+          "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-webhook-notify",
+          "author": "Neko PA contributors",
+          "official": true,
+          "version": "0.1.0",
+          "min_pa_version": "1.5.0",
+          "sha256": "0a5b7bd082c037e62eb930378abe0ae5dfb2ee2f84269b0c884a900c688bb4b2",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-webhook-notify-0.1.0.tar.gz",
+          "permissions_summary": [
+            "network:loopback — 通过宿主管控 HTTP 接口访问本机回环 HTTP / HTTPS 服务。",
+            "network:private — 通过宿主管控 HTTP 接口访问私网 HTTPS 服务。",
+            "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。",
+            "secrets:own — 读写插件专属凭证库。",
+            "events:subscribe:subtask.completed — 订阅匹配 subtask.completed 的宿主事件。",
+            "events:subscribe:subtask.failed — 订阅匹配 subtask.failed 的宿主事件。",
+            "events:subscribe:subtask.stalled — 订阅匹配 subtask.stalled 的宿主事件。",
+            "events:subscribe:approval.required — 订阅匹配 approval.required 的宿主事件。",
+            "events:subscribe:decision.required — 订阅匹配 decision.required 的宿主事件。",
+            "events:subscribe:todo.due — 订阅匹配 todo.due 的宿主事件。",
+            "events:subscribe:echo.due — 订阅匹配 echo.due 的宿主事件。",
+            "events:subscribe:dreaming.report_ready — 订阅匹配 dreaming.report_ready 的宿主事件。"
+          ],
+          "downloads": null
+        },
+        "en": {
+          "name": "Multi-Channel Webhook Notify",
+          "summary": "Send alerts via Feishu, WeCom, DingTalk, ServerChan, PushDeer, ntfy, Gotify or a custom webhook and check each destination’s status.",
+          "category_label": "Alerts & Tunnel",
+          "category": "alerts-tunnel",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/docs/index.md",
+          "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-webhook-notify/README.md",
+          "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-webhook-notify",
+          "author": "Neko PA contributors",
+          "official": true,
+          "version": "0.1.0",
+          "min_pa_version": "1.5.0",
+          "sha256": "0a5b7bd082c037e62eb930378abe0ae5dfb2ee2f84269b0c884a900c688bb4b2",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-webhook-notify-0.1.0.tar.gz",
+          "permissions_summary": [
+            "network:loopback — Allows HTTP and HTTPS requests to loopback services through the managed HTTP interface.",
+            "network:private — Allows HTTPS requests to private-network services through the managed HTTP interface.",
+            "network:outbound:* — Allows HTTPS requests to any public host through the managed HTTP interface.",
+            "secrets:own — Reads and writes the plugin's own credential vault.",
+            "events:subscribe:subtask.completed — Subscribes to host events matching subtask.completed.",
+            "events:subscribe:subtask.failed — Subscribes to host events matching subtask.failed.",
+            "events:subscribe:subtask.stalled — Subscribes to host events matching subtask.stalled.",
+            "events:subscribe:approval.required — Subscribes to host events matching approval.required.",
+            "events:subscribe:decision.required — Subscribes to host events matching decision.required.",
+            "events:subscribe:todo.due — Subscribes to host events matching todo.due.",
+            "events:subscribe:echo.due — Subscribes to host events matching echo.due.",
+            "events:subscribe:dreaming.report_ready — Subscribes to host events matching dreaming.report_ready."
+          ],
+          "downloads": null
+        }
+      },
+      "downloads": null
     }
   ]
 }

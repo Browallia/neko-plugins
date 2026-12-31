@@ -31,6 +31,7 @@
 | [**苹果健康与健身记录**](plugins/neko-plugin-apple-health/README.md) | `0.7.4` | `1.5.0` | 同步 iPhone / Apple Watch 的健康记录并生成简报；WebDAV 仅限坚果云，也可使用 Webhook |
 | [**安卓健康同步**](plugins/neko-plugin-android-health/README.md) | `0.1.0` | `1.5.0` | 同步安卓设备的睡眠、心率、血氧、步数与训练记录，生成每日和每周恢复简报；兼容 Health Connect 和小米运动健康导出数据 |
 | [**Bark iOS 推送**](plugins/neko-plugin-bark/README.md) | `0.2.2` | `1.5.0` | 通过 Bark 把待办、复盘、子任务状态与安全审批提醒直接推送到 iPhone / iPad |
+| [**多通道 Webhook 推送**（Multi-Channel Webhook Notify）](plugins/neko-plugin-webhook-notify/README.md) | `0.1.0` | `1.5.0` | 将提醒发送到飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 或通用 Webhook，按通道查看结果。[配置指南](plugins/neko-plugin-webhook-notify/docs/index.md) |
 | [**接入自定义 AI 模型**](plugins/neko-plugin-custom-providers/README.md) | `0.2.3` | `1.5.0` | 接入兼容 API、本地模型网关或独立 Codex 账号；辅助模型路由须单独开启 |
 | [**家庭主机远程连接**](plugins/neko-plugin-tunnel/README.md) | `0.3.1` | `1.6.0` | 支持 Tailscale 私网和 Cloudflare 公网连接，提供端到端探活与事件通知，默认不自启，公网启动须手动确认 |
 

@@ -236,6 +236,38 @@
         "tools",
         "ui_slots"
       ]
+    },
+    {
+      "id": "neko-plugin-webhook-notify",
+      "name": "多通道 Webhook 推送",
+      "description": "将提醒发送到飞书、企业微信、钉钉、Server酱、PushDeer、ntfy、Gotify 或通用 Webhook，按通道查看结果。",
+      "author": "Neko PA contributors",
+      "license": "MIT",
+      "latest_version": "0.1.0",
+      "min_pa_version": "1.5.0",
+      "runtime_type": "python_inproc",
+      "download_url": "dist/neko-plugin-webhook-notify-0.1.0.tar.gz",
+      "sha256": "0a5b7bd082c037e62eb930378abe0ae5dfb2ee2f84269b0c884a900c688bb4b2",
+      "permissions": [
+        "network:loopback",
+        "network:private",
+        "network:outbound:*",
+        "secrets:own",
+        "events:subscribe:subtask.completed",
+        "events:subscribe:subtask.failed",
+        "events:subscribe:subtask.stalled",
+        "events:subscribe:approval.required",
+        "events:subscribe:decision.required",
+        "events:subscribe:todo.due",
+        "events:subscribe:echo.due",
+        "events:subscribe:dreaming.report_ready"
+      ],
+      "capabilities": [
+        "channel",
+        "hooks",
+        "tools",
+        "ui_slots"
+      ]
     }
   ]
 }
