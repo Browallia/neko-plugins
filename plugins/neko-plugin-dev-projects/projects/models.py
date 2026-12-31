@@ -18,11 +18,6 @@ class Body(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class OperationReview(Body):
-    execution_id: RequestId
-    operation_id: RequestId
-
-
 class ArchiveItem(Body):
     project_id: Name
     expected_revision: int = Field(ge=1)
@@ -46,14 +41,21 @@ class Create(Body):
     workdirs: list[Text] = Field(default_factory=list, max_length=16)
 
 
-class CancelTask(Body):
-    request_id: RequestId
-    expected_attempt: int = Field(ge=1)
-
-
 class Send(Body):
     request_id: RequestId
     text: Text
+
+
+class SessionChoice(Body):
+    request_id: RequestId
+    query: str = Field(default="", max_length=160)
+    project_id: Name | None = None
+    offset: int = Field(default=0, ge=0, le=1000000)
+    preview: RequestId | None = None
+
+
+class FromSession(Create):
+    session_id: RequestId
 
 
 class Track(Body):

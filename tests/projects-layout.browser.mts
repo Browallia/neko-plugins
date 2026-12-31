@@ -213,13 +213,12 @@ test("packaged workbench in the host shell: light desktop, dark phone and narrow
   await page.setViewportSize({ width: 360, height: 680 });
   await page.locator(".workspace").evaluate(node => node.removeAttribute("style"));
   await page.getByRole("button", { name: "返回项目列表" }).click();
-  project.waiting_for_check = true;
-  project.checks = [{ operation_id: "write", execution_id: "turn", label: "更改 Git 关注",
+  project.checks = [{ message_id: 7, label: "更改 Git 关注",
     location: "Git 关注列表", message: "核对 " + "a".repeat(150), created_at: project.updated_at }];
   await page.setViewportSize({ width: 320, height: 620 });
   await page.getByText(project.title, { exact: true }).click();
   await button("核对操作").click();
-  await button("已核对并继续").waitFor();
+  await button("已核对").waitFor();
   assert.deepEqual(await overflow(), []);
   await button("稍后核对").click();
   await button("核对操作").waitFor();

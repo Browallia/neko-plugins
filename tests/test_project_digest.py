@@ -29,7 +29,7 @@ def test_pilot_digest_ignores_unknown_scope(root, plugin_id):
     asyncio.run(scenario())
 
 
-def test_project_digest_facts_and_attention_dedup(legacy_owner, root, monkeypatch):
+def test_project_digest_facts_and_attention_dedup(root, monkeypatch):
     monkeypatch.setattr(dreaming.aux_llm, "routes", lambda: [])
 
     async def scenario():

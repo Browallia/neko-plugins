@@ -10,7 +10,7 @@ from backend.core import storage
 
 
 @pytest.mark.anyio
-async def test_progress_uses_attention_without_model_and_replays_once(legacy_owner, root, monkeypatch):
+async def test_progress_uses_attention_without_model_and_replays_once(root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -44,9 +44,16 @@ async def test_progress_uses_attention_without_model_and_replays_once(legacy_own
         monkeypatch.setattr(module.forge, "settle", lambda receipt, status: events.append((receipt, status)))
         await runtime.update(pid, models.Update(expected_revision=3, action="archive"))
         receipt = dict(target_id="project:" + pid, event_keys=[])
-        assert events == [(receipt, "archived")]
+        async with asyncio.timeout(3):
+            while not events:
+                await asyncio.sleep(.01)
+        assert events[-1] == (dict(receipt, reset_revision=4), "archived")
         await runtime.update(pid, models.Update(expected_revision=4, action="unarchive"))
-        assert events[-1] == (receipt, "unarchived")
+        async with asyncio.timeout(3):
+            while events[-1][1] != "unarchived":
+                await asyncio.sleep(.01)
+        assert events[-1] == (dict(receipt, reset_revision=5), "unarchived")
+        module.forge.confirm_reset(pid, 5)
         await runtime.update(pid, models.Update(expected_revision=5, blocker="需要决定"))
         module.forge.set_watches(pid, [{"last_state": "opened"}])
         assert module.api.room(pid)["watch_status"]
@@ -65,7 +72,7 @@ async def test_progress_uses_attention_without_model_and_replays_once(legacy_own
 
 
 @pytest.mark.anyio
-async def test_paused_project_accepts_before_execution_and_deduplicates_regrouped_events(legacy_owner, root, monkeypatch):
+async def test_paused_project_accepts_before_execution_and_deduplicates_regrouped_events(root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -102,7 +109,7 @@ async def test_paused_project_accepts_before_execution_and_deduplicates_regroupe
 
 
 @pytest.mark.anyio
-async def test_unwatch_during_pause_revokes_only_matching_changes(legacy_owner, root, monkeypatch):
+async def test_unwatch_during_pause_revokes_only_matching_changes(root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -129,7 +136,7 @@ async def test_unwatch_during_pause_revokes_only_matching_changes(legacy_owner, 
 
 
 @pytest.mark.anyio
-async def test_native_main_only_can_authorize_project_follow(legacy_owner, root, monkeypatch):
+async def test_native_main_only_can_authorize_project_follow(root, monkeypatch):
     import httpx
     from fastapi import FastAPI
 
@@ -174,7 +181,7 @@ async def test_native_main_only_can_authorize_project_follow(legacy_owner, root,
 
 
 @pytest.mark.anyio
-async def test_room_history_and_progress_do_not_revise_project(legacy_owner, root, monkeypatch):
+async def test_room_history_and_progress_do_not_revise_project(root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)
@@ -200,7 +207,7 @@ async def test_room_history_and_progress_do_not_revise_project(legacy_owner, roo
 
 
 @pytest.mark.anyio
-async def test_announcement_is_transient_and_does_not_replace_the_current_summary(legacy_owner, root, monkeypatch):
+async def test_announcement_is_transient_and_does_not_replace_the_current_summary(root, monkeypatch):
     host = await new_host(root)
     try:
         plugin = await enable(host, DEV_PROJECTS)

@@ -1,7 +1,7 @@
 """Each loaded plugin has a private module namespace and database."""
 
 import sqlite3
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 
 from neko_plugin_sdk import PluginContext
 
@@ -9,27 +9,33 @@ ctx: PluginContext
 DATABASE = "projects-v2.sqlite3"
 
 
+def supports(name):
+    return bool(getattr(ctx.runtime, name, False))
+
+
+def resumable(provider):
+    check = getattr(ctx.runtime, "supports_owner_resume", None)
+    return check(provider) if check else provider == "codex"
+
+
+def resume_failed(result):
+    # Only the original SDK lacks the typed failure.
+    if supports("supports_owner_resume"):
+        return (result.meta or {}).get("session_unavailable")
+    return "无法安全续接" in result.error
+
+
 @contextmanager
 def database(write=False):
     path = ctx.data_dir / DATABASE
     if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
         raise ValueError("数据库路径禁止符号链接")
-    operation = getattr(ctx.runtime, "live_operation", lambda: None)() if write else None
-    guard = operation.commit() if operation else nullcontext()
-    with guard, closing(sqlite3.connect(path, timeout=15)) as db, db:
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         if write:
             db.execute("BEGIN IMMEDIATE")
         yield db
-
-
-def record_write(db, pid):
-    # The host admits one write at a time and blocks the next on a lost result.
-    # Record only the ID, in the very transaction that changed this document.
-    op = getattr(ctx.runtime, "live_operation", lambda: None)()
-    if op:
-        db.execute("UPDATE projects SET last_owner_write=? WHERE id=?", (op.operation_id, pid))
 
 
 def initialize(context):
@@ -86,14 +92,21 @@ def initialize(context):
             );
             CREATE INDEX IF NOT EXISTS desktop_history ON desktop_turns(thread_id);
         """)
-        if "last_owner_write" not in {row["name"] for row in db.execute("PRAGMA table_info(projects)")}:
-            db.execute("ALTER TABLE projects ADD COLUMN last_owner_write TEXT")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+        if "watch_reset" not in columns:
+            db.execute("ALTER TABLE projects ADD COLUMN watch_reset INTEGER")
+        if "turn_epoch" not in columns:
+            db.execute("ALTER TABLE projects ADD COLUMN turn_epoch INTEGER NOT NULL DEFAULT 0")
+        db.execute("""CREATE TABLE IF NOT EXISTS project_committed_receipts(
+            project_id TEXT NOT NULL REFERENCES projects(id), subtask_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+            PRIMARY KEY(project_id, subtask_id, attempt))""")
+        for column in ("task_snapshot", "receipt_key"):
+            if column not in {row["name"] for row in db.execute("PRAGMA table_info(project_messages)")}:
+                db.execute(f"ALTER TABLE project_messages ADD COLUMN {column} TEXT")
         if "effort" not in {row["name"] for row in db.execute("PRAGMA table_info(project_owner_routes)")}:
             db.execute("ALTER TABLE project_owner_routes ADD COLUMN effort TEXT")
         if "materials_hash" not in {row["name"] for row in db.execute("PRAGMA table_info(project_threads)")}:
             db.execute("ALTER TABLE project_threads ADD COLUMN materials_hash TEXT")
         if "owner_route" not in {row["name"] for row in db.execute("PRAGMA table_info(project_messages)")}:
             db.execute("ALTER TABLE project_messages ADD COLUMN owner_route TEXT")
-        if "execution_id" not in {row["name"] for row in db.execute("PRAGMA table_info(project_messages)")}:
-            db.execute("ALTER TABLE project_messages ADD COLUMN execution_id TEXT")
         db.execute("UPDATE desktop_turns SET status='failed' WHERE status='inProgress'")

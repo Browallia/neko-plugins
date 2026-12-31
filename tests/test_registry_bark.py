@@ -216,7 +216,7 @@ def test_projects_manifest_contract():
     package = REPO / "plugins" / DEV_PROJECTS
     manifest = load_manifest(package)
     assert manifest["min_pa_version"] == "1.8.1"
-    assert manifest["version"] == "2.6.4" and manifest["schema_version"] == "2.0"
+    assert manifest["version"] == "2.6.8" and manifest["schema_version"] == "2.0"
     assert "briefing" not in manifest and "briefing" not in manifest["capabilities"]
     assert set(manifest["digest"]["scopes"]) == {"daily", "weekly", "dreaming"}
     assert manifest["digest"]["scopes"]["dreaming"]["sensitivity"] == "normal"
@@ -245,6 +245,7 @@ def test_projects_manifest_contract():
     assert hooks["forge_collab.batch_ready"]["handler"] == "on_forge_batch"
     assert hooks["forge_collab.watches_updated"]["handler"] == "on_forge_watches_updated"
     assert set(hooks["forge_collab.watches_updated"]["receipt_for"]) == {
+        "dev_projects.delivery_settled",
         "dev_projects.watch_requested", "dev_projects.unwatch_requested", "dev_projects.branch_watch_requested",
     }
     assert manifest["runtime"]["timeout_sec"] == 60

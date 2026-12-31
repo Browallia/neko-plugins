@@ -63,11 +63,9 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
   const live = active && !paused && project.status === "running";
   const title = live && (step?.id === active.message_id ? step.title : active.title);
   const parts = [
-    paused && "负责人已暂停",
+    paused && (project.budget_paused ? "额度不足，消息已保留。额度恢复后请恢复项目。" : "负责人已暂停"),
     project.status === "failed" && "本轮处理失败，请查看项目会话",
     live && "负责人正在处理",
-    project.waiting_for_check && (project.checks?.length
-      ? "上次操作的结果不确定，核对后可继续" : "正在等待上次操作结束，消息已保留"),
     !!project.queued && project.queued + " 条消息排队中",
     running && running + " 个任务执行中",
     queued && queued + " 个任务排队中",
@@ -88,7 +86,7 @@ function Activity({ project, subscribe }: { project: Project; subscribe: Project
 
 export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, back }: RoomProps) {
   const [actions, setActions] = useState(false);
-  const [reviewId, setReviewId] = useState<string>();
+  const [reviewId, setReviewId] = useState<number>();
   const [sources, setSources] = useState<string>();
   const [directories, setDirectories] = useState(false);
   const [recent, setRecent] = useState<ProjectMessage[]>([]);
@@ -124,13 +122,13 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
     }
   }
 
-  const check = project?.checks?.find(item => item.operation_id === reviewId);
+  const check = project?.checks?.find(item => item.message_id === reviewId);
   async function review() {
     if (!check || busy || readError || archived) return;
     setBusy(true);
     setError("");
     try {
-      await client.review(id, check.execution_id, check.operation_id);
+      await client.review(id, check.message_id);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -182,7 +180,7 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
       </div>}
       {project && !readError && <Activity project={project} subscribe={subscribeEvents} />}
       {!readError && !archived && !!project?.checks?.length &&
-        <button disabled={busy} onClick={() => setReviewId(project.checks?.[0]?.operation_id)}>核对操作</button>}
+        <button disabled={busy} onClick={() => setReviewId(project.checks?.[0]?.message_id)}>核对操作</button>}
       {readError && <Notice text={project ? `进展可能已过时。${readError}` : readError} retry={refresh} />}
       {error && <Notice text={error} />}
       {!project && !readError && <p role="status">正在读取项目…</p>}
@@ -196,9 +194,9 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
           {check.created_at && <Timestamp value={check.created_at} />}
           {check.message && <p>相关消息「{check.message}」</p>}
           <p>请先查看{check.location}，确认实际变化。
-            核对后不会重试这次操作，也不会把它记为成功。{paused ? "项目会保持暂停。" : "负责人将继续处理排队的消息。"}</p>
+            确认后只会移除这条提示，不会重新执行任务。</p>
           <button onClick={() => setReviewId(undefined)}>稍后核对</button>
-          <button disabled={busy || !!readError} onClick={review}>{paused ? "已核对" : "已核对并继续"}</button>
+          <button disabled={busy || !!readError} onClick={review}>已核对</button>
         </div>
       </ModalDialog>}
       {actions && <ModalDialog sheet className="pr-sheet pr-action-sheet" aria-label="项目操作" onDismiss={() => setActions(false)}>
@@ -242,7 +240,7 @@ export function ProjectRoom({ client, id, subscribeEvents, bridge, returnHash, b
         <button aria-pressed={chat} onClick={() => setChat(true)}><MessageCircle aria-hidden />项目会话</button>
       </div>
       <div className="pr-panes">
-        <ProjectWork client={client} refresh={refresh} recent={recent} project={project} bridge={bridge} busy={busy || !!readError} update={update} />
+        <ProjectWork recent={recent} project={project} bridge={bridge} busy={busy || !!readError} update={update} />
         <ProjectChat onRecent={setRecent} project={project} bridge={bridge} client={client} version={version} refresh={refresh}
           subscribe={subscribeEvents} selected={chat} linkSession={setSources} />
       </div>

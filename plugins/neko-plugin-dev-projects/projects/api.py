@@ -13,11 +13,11 @@ from . import (
     desktop,
     forge,
     host,
-    live,
     models,
     owner_routes,
     runtime,
     store,
+    turns,
     workdirs,
 )
 
@@ -41,11 +41,50 @@ router = APIRouter(prefix="/projects", route_class=ProjectRoute)
 
 @router.get("")
 def projects(include_archived: bool = True):
-    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)]}
+    return {"items": [store.list_item(p) for p in store.projects(include_archived, with_watches=True)],
+            "session_picker": host.supports("codex_session_choices")}
 
 
 @router.post("", status_code=201)
 async def create(body: models.Create):
+    return await runtime.create(body)
+
+
+def choices(**kwargs):
+    import sqlite3
+
+    if not host.supports("codex_session_choices"):
+        raise HTTPException(403, "请更新 Neko 后再选择会话，或粘贴会话链接")
+    try:
+        return host.ctx.runtime.codex_session_choices(**kwargs)
+    except PermissionError as exc:
+        raise HTTPException(403, "请在工作台中选择已授权的本机会话") from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "暂时读不到本机 Codex 目录，请检查服务权限或粘贴会话链接") from exc
+
+
+@router.post("/session-choices")
+def session_choices(body: models.SessionChoice):
+    roots = ()
+    if body.project_id:
+        project = store.read(body.project_id)
+        store.check_codex_project(project)
+        roots = project["workdirs"]
+        if not roots:
+            return {"items": [], "next_offset": None}
+    items = choices(query=body.query, workdirs=roots, offset=body.offset, preview=body.preview)
+    if body.preview:
+        if not items["items"]:
+            raise HTTPException(404, "会话已归档或不可用")
+        return codex_history.read(body.preview)
+    return items
+
+
+@router.post("/from-session", status_code=201)
+async def from_session(body: models.FromSession):
+    if not (await asyncio.to_thread(choices, preview=body.session_id))["items"]:
+        raise HTTPException(404, "会话已归档或不可用")
+    await asyncio.to_thread(codex_history.read, body.session_id)
     return await runtime.create(body)
 
 
@@ -162,6 +201,9 @@ def room(project_id: str, workdir: str | None = None, codex_session_id: str | No
         row = store.load(db, project_id)
         queued = db.execute("""SELECT COUNT(*) FROM project_messages
             WHERE project_id=? AND status='queued'""", (project_id,)).fetchone()[0]
+        budget_paused = row["status"] == "paused" and bool(db.execute("""SELECT 1 FROM project_messages
+            WHERE project_id=? AND status='queued' AND owner_route->>'budget_blocked'=1 LIMIT 1""",
+            (project_id,)).fetchone())
         active = runtime.activity(project_id) if row["status"] == "running" else None
         if active and not active.get("message_id"):
             active = None
@@ -170,17 +212,17 @@ def room(project_id: str, workdir: str | None = None, codex_session_id: str | No
             (project_id, active["message_id"]),
         ).fetchone():
             active = None
-    waiting_for_check, checks = live.checks(project_id) if row["status"] != "archived" else (False, [])
     monitor = forge.projection(row)
-    project = store.snapshot(row)
+    project = store.detail(store.snapshot(row))
+    checks = turns.checks(project_id, project) if row["status"] != "archived" else []
     if project["codex_sessions"]:
         try:
             host.ctx.runtime.codex_history_home()
         except PermissionError:
             project["codex_access_denied"] = True
-    return dict(store.detail(project), monitoring=monitor, watch_status=store.watch_status(monitor),
-                queued=queued, active=active, waiting_for_check=waiting_for_check, checks=checks,
-                live_input=bool(getattr(host.ctx.runtime, "supports_live_input", False)))
+    return dict(project, monitoring=monitor, watch_status=store.watch_status(monitor),
+                queued=queued, active=active, checks=checks, budget_paused=budget_paused,
+                session_picker=host.supports("codex_session_choices"))
 
 
 @router.patch("/{project_id}")
@@ -193,26 +235,16 @@ def messages(project_id: str, before: int | None = None, after: int = 0):
     return store.message_page(project_id, before, after)
 
 
-@router.post("/{project_id}/operations/review")
-async def review_operation(project_id: str, body: models.OperationReview):
-    await asyncio.to_thread(live.review, project_id, body)
-    runtime.start(project_id)
+@router.post("/{project_id}/messages/{message_id}/review")
+async def review_operation(project_id: str, message_id: int):
+    await asyncio.to_thread(turns.review, project_id, message_id)
     return {"reviewed": True}
-
-
-@router.post("/{project_id}/tasks/{task_id}/cancel")
-def cancel_task(project_id: str, task_id: int, body: models.CancelTask):
-    from .live import session
-
-    if not (port := session(project_id)) or store.read(project_id)["status"] == "archived":
-        raise HTTPException(409, "当前项目不能停止任务")
-    return port.cancel_task(body.request_id, task_id, body.expected_attempt)
 
 
 @router.post("/{project_id}/messages/{message_id}/stop")
 async def stop(project_id: str, message_id: int):
     # Cancellation and worker activation run on the same event loop.
-    return runtime.stop_reply(project_id, message_id)
+    return await runtime.stop_reply(project_id, message_id)
 
 
 @router.post("/{project_id}/messages")
@@ -238,10 +270,7 @@ async def watch(pid, body, remove=False, *, continue_work=False):
     project = await asyncio.to_thread(store.read, pid)
     if project["status"] == "archived":
         raise HTTPException(409, "项目已归档")
-    op = getattr(host.ctx.runtime, "live_operation", lambda: None)()
-    request_id = host.ctx.runtime.followup_request_id() if continue_work else (
-        op.operation_id.replace("-", "") if op else uuid4().hex
-    )
+    request_id = host.ctx.runtime.followup_request_id() if continue_work else uuid4().hex
     if not request_id:
         raise HTTPException(403, "请在确认关注时指定后续工作。")
     data = dict(target_id="project:" + pid, urls=body.urls, request_id=request_id)
@@ -255,10 +284,15 @@ async def watch(pid, body, remove=False, *, continue_work=False):
         return {"ok": False, "status": "pending", "error": "正在确认这次关注，请稍后查看。"}
     waiter = _watch_receipts[key] = asyncio.get_running_loop().create_future()
     try:
-        if op:
-            with op.commit():
-                sent = host.ctx.emit_domain_event(event, data)
-        else:
+        with turns.transition:
+            with host.database() as db:
+                turns.guard(db, pid)
+                state = store.load(db, pid)
+                if state["status"] == "archived":
+                    raise HTTPException(409, "项目已归档")
+                if state["watch_reset"]:
+                    runtime.request_sync()
+                    raise HTTPException(409, "正在同步归档前的关注。请确认 Git 协作已升级并启用，稍后再试。")
             sent = host.ctx.emit_domain_event(event, data)
         if not sent:
             raise HTTPException(503, "Git 协作插件未接收请求，请检查插件状态")

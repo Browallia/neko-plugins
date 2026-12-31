@@ -303,10 +303,8 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       ? "> " + (quoted.quoted_role === "user" ? "我" : "项目负责人") + "（引用）\n> " +
         quoted.quoted_text.replace(/\n/g, "\n> ") + "\n\n" + draft.trim()
       : draft.trim();
-    // Quoted messages contain text outside the editor and cannot prove direct intent.
     const editor = input.current;
-    const userInput = !quoted && candidate && editor && e?.nativeEvent.isTrusted
-      ? { event: e.nativeEvent, editor } : undefined;
+    const userInput = !quoted && editor && e?.nativeEvent.isTrusted ? { event: e.nativeEvent, editor } : undefined;
     void send.submit(text, async requestId => {
       await client.send(id, text, requestId, userInput);
       if (!log.current) return;
@@ -334,7 +332,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
       {messages?.length === 0 && <p className="pr-empty">{locked ? "暂无消息" : "可以在这里给项目负责人补充要求。"}</p>}
       {messages?.map(message => <ChatMessage key={message.id} message={message}
         quote={locked || send.busy ? undefined : quote}
-        retry={locked || send.busy || draft || !draftReady || quoted || current || project.waiting_for_check
+        retry={locked || send.busy || draft || !draftReady || quoted || current
           ? undefined : (text, changeModel) => {
             edit(text);
             if (changeModel) setRecovery(n => n + 1);
@@ -366,7 +364,7 @@ export function ProjectChat({ client, project, bridge, version, refresh, selecte
           {quoted && <div className="pr-quoted"><QuoteBlock value={quoted} />
             <button disabled={send.busy} onClick={() => setQuoted(undefined)}>取消引用</button></div>}
           <div className="pr-compose">
-            <ChatInput input={input} aria-label="项目消息" placeholder={current && project.live_input ? "补充或更正要求，负责人会立即接收…" : "给项目负责人发消息…"}
+            <ChatInput input={input} aria-label="项目消息" placeholder={current ? "补充或更正要求，负责人会立即接收…" : "给项目负责人发消息…"}
               draft={draft} submit={submit} onKeyDown={e => {
                 if (e.key === "Enter" && !e.shiftKey && !e.defaultPrevented) {
                   e.preventDefault();

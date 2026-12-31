@@ -336,8 +336,8 @@ async def test_gitlab_etag_and_ai_org_presence_https_header_auth_and_401_cache_c
 
 
 @pytest.mark.anyio
-async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(legacy_owner, root, tmp_path: Path):
-    """End-to-end: forge-collab -> EventBus -> dev-projects lead turn -> settlement -> auto-ack & auto-watch."""
+async def test_cross_plugin_domain_event_roundtrip_does_not_expand_watches(root, tmp_path: Path):
+    """End-to-end: forge-collab -> EventBus -> dev-projects lead turn -> settlement -> acknowledge without adding new watches."""
     from neko_plugin_sdk import RunnerResult
 
     repo = tmp_path / "demo-repo"
@@ -393,16 +393,16 @@ async def test_cross_plugin_domain_event_roundtrip_and_auto_watch(legacy_owner, 
         res = await forge_plugin.sensor.poll_once()
         assert res["ok"] and res["new_events"] == 1
 
-        for _ in range(50):
-            watched = {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)}
-            if forge_plugin.store.counts()["pending"] == 0 and fresh_issue.key in watched:
-                break
-            await asyncio.sleep(0.05)
+        # Wait for delivery as well as settlement. Before the event reaches
+        # the project, the pending count alone can also be zero.
+        async with asyncio.timeout(15):
+            while not seen_prompts or forge_plugin.store.counts()["pending"]:
+                await asyncio.sleep(0.05)
 
         assert len(seen_prompts) == 1
         assert "Please review the patch" in seen_prompts[0]
         assert forge_plugin.store.counts()["pending"] == 0
-        assert fresh_issue.key in {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)}
+        assert {w["ref_key"] for w in forge_plugin.store.list_watches(target_id=target)} == {issue.key}
     finally:
         await host.close()
 
@@ -1177,7 +1177,7 @@ async def test_304_without_cached_payload_retries_without_etag():
 
 
 @pytest.mark.anyio
-async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(legacy_owner, root, tmp_path):
+async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(root, tmp_path):
     """Real EventBus A->B->A guard must not drop attempt=2 delivery_settled receipt."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1245,8 +1245,53 @@ async def test_real_event_bus_causal_chain_allows_attempt2_delivery_settled(lega
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("miss_archive", [False, True])
+async def test_project_restore_when_git_offline(root, miss_archive):
+    host = await new_host(root)
+    try:
+        dev = await enable(host, DEV_PROJECTS)
+        git = await enable(host, FORGE)
+        projects = sys.modules[dev.__class__.__module__]
+        pid = projects.store.create(projects.models.Create(goal="核对归档"), "user")["id"]
+        projects.store.finish(projects.store.claim(pid)[1], "done", "已核对")
+        target = "project:" + pid
+        ref = WorkRef("gitlab", "gitlab.example.com", "acme/api", "mr", 508)
+        git.store.upsert_watch(ref, target)
+        git.store.upsert_branch_watch(target, ref.forge, ref.host, ref.repo, "feature/example")
+        if miss_archive:
+            await host.enable(FORGE, False)
+        await projects.runtime.update(pid, projects.models.Update(expected_revision=1, action="archive"))
+        if not miss_archive:
+            async with asyncio.timeout(5):
+                while projects.forge.pending_resets():
+                    await asyncio.sleep(.02)
+            assert git.store.has_meta("archived:" + target)
+            await host.enable(FORGE, False)
+        await projects.runtime.update(pid, projects.models.Update(expected_revision=2, action="unarchive"))
+        projects.forge.confirm_reset(pid, 2)  # Stale ACK cannot acknowledge restoration.
+        assert projects.forge.pending_resets()[0]["watch_reset"] == 3
+        if miss_archive:
+            await host.reload(DEV_PROJECTS)
+            projects = sys.modules[host.get(DEV_PROJECTS).instance.__class__.__module__]
+        await host.enable(FORGE, True, host.get(FORGE).fingerprint, confirm=True)
+        git = host.get(FORGE).instance
+        async with asyncio.timeout(8):
+            while projects.forge.pending_resets():
+                await asyncio.sleep(.02)
+        assert not git.store.has_meta("archived:" + target)
+        assert not git.store.find_watch(ref.key) and not git.store.list_branch_watches()
+        assert not projects.forge.watches(pid)
+        git.store.upsert_watch(ref, target)
+        for revision in (3, 2):
+            git.store.reset_project_watches(target, revision, archived=revision == 2)
+        assert git.store.find_watch(ref.key) and not git.store.has_meta("archived:" + target)
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("installation", ["local", "registry"])
-async def test_scoped_git_changes_resume_only_project(legacy_owner, root, monkeypatch, installation):
+async def test_scoped_git_changes_resume_only_project(root, monkeypatch, installation):
     from uuid import uuid4
 
     from backend.core import storage
@@ -1276,6 +1321,7 @@ async def test_scoped_git_changes_resume_only_project(legacy_owner, root, monkey
         git.sensor.min_wakeup_interval_sec = 0
         turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         turn.instruction = "关注本项目的合并请求"
+        turn.direct_input = True
         assert "watch" not in turn.schemas
         assert "project_id" not in turn.schemas["follow_git"]["function"]["parameters"]["properties"]
         exposed = [x["function"]["name"] for x in host.schemas() if x["function"]["name"].endswith("follow_git")]
@@ -1302,7 +1348,7 @@ async def test_scoped_git_changes_resume_only_project(legacy_owner, root, monkey
             expected_revision=archived["revision"], action="unarchive"
         ))
         async with asyncio.timeout(4):
-            while git.store.has_meta("archived:" + target):
+            while git.store.has_meta("archived:" + target) or projects.forge.pending_resets():
                 await asyncio.sleep(.02)
         assert git.store.find_watch(ref.key, include_ignored=True)["ignored"]
         assert not git.store.list_branch_watches()
@@ -1371,7 +1417,7 @@ async def test_scoped_git_changes_resume_only_project(legacy_owner, root, monkey
 
 
 @pytest.mark.anyio
-async def test_personal_git_and_project_follow_use_main_continuations(legacy_owner, root, monkeypatch):
+async def test_personal_git_and_project_follow_use_main_continuations(root, monkeypatch):
     from backend.agent.tools import execute_tool
     from backend.core import storage
     from backend.plugins import manager
@@ -1602,7 +1648,7 @@ async def test_github_external_ci_and_skipped_checks():
 
 
 @pytest.mark.anyio
-async def test_project_two_pr_updates_and_repeat_poll(legacy_owner, root):
+async def test_project_two_pr_updates_and_repeat_poll(root):
     from uuid import uuid4
 
     from backend.runtime.lead import LeadTurn
@@ -1632,6 +1678,7 @@ async def test_project_two_pr_updates_and_repeat_poll(legacy_owner, root):
             source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha="abc")
         turn = LeadTurn(dev.ctx.runtime._owners, f"{DEV_PROJECTS}/{pid}", uuid4(), asyncio.Event(), root)
         turn.instruction = "关注本项目的合并请求"
+        turn.direct_input = True
         args = {"action": "add", "urls": [r.web_url for r in refs]}
         assert (await turn.invoke("follow_git", args, "add"))["ok"]
         assert (await turn.invoke("follow_git", args, "repeat"))["ok"]
@@ -1792,6 +1839,258 @@ class FakeAnalyze:
         if isinstance(result, Exception):
             raise result
         return result
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", [
+    "own_comment", "own_review_restart", "own_inline_configured", "own_edit", "own_after_observed_edit",
+    "head_changed", "draft_changed", "legacy_checkpoint", "login_changed", "closed", "merged", "object_mention", "deleted_fork",
+    "foreign_reply", "foreign_discussion_edit", "foreign_inline_edit_at_boundary", "invalid_edit_timestamp",
+    "mixed_activity", "foreign_at_boundary", "unrelated_update", "partial_activity", "activity_denied",
+    "partial_discussion_edits", "partial_inline_edits", "partial_reviews", "bot_activity",
+])
+async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch, case):
+    ref = WorkRef("github", "github.com", "org/app", "mr", 42)
+    head = "a" * 40
+    old = "2026-01-01T00:00:00Z"
+    previous = "2026-01-01T00:00:01Z"
+    intervening = "2026-01-01T00:00:02Z"
+    updated = "2026-01-01T00:00:04Z"
+    state = {"notification": "", "head": head, "login": "My-Account", "draft": case == "draft_changed"}
+    partial_endpoint = {
+        "partial_discussion_edits": "issues/42/comments",
+        "partial_inline_edits": "pulls/42/comments",
+        "partial_reviews": "pulls/42/reviews",
+    }.get(case)
+
+    def activity(i, user, when, *, review=False, sha=head):
+        row = {"id": i, "user": {"login": user}, "submitted_at" if review else "created_at": when}
+        if review:
+            row.update(commit_id=sha, state="APPROVED")
+        return row
+
+    discussion = [activity(1, "reviewer", old), activity(2, "reviewer", previous)]
+    inline = [activity(1, "reviewer", old)]
+    reviews = []
+    if case == "own_edit":
+        discussion.append(activity(8, "My-Account", old))
+    if case == "own_after_observed_edit":
+        discussion[0]["updated_at"] = previous
+
+    def handler(url, kwargs):
+        if url.endswith("/user"):
+            return FakeResponse(200, {"login": state["login"]})
+        if url.endswith("/notifications"):
+            if not state["notification"]:
+                return FakeResponse(200, [])
+            subject_url = "https://api.github.com/repos/org/app/pulls/42"
+            object_only = case == "object_mention" and state["notification"] == updated
+            return FakeResponse(200, [{"id": 42, "updated_at": state["notification"],
+                "reason": "mention" if case in ("object_mention", "foreign_discussion_edit") else "review_requested",
+                "repository": {"full_name": ref.repo}, "subject": {"url": subject_url, "type": "PullRequest",
+                    "latest_comment_url": subject_url if object_only else subject_url + "/comments/1"}}])
+        if url.endswith("/pulls/42"):
+            terminal = state["notification"] == updated and case in ("closed", "merged")
+            return FakeResponse(200, {"state": "closed" if terminal else "open", "draft": state["draft"],
+                "merged_at": updated if terminal and case == "merged" else None,
+                "head": {"sha": state["head"].upper() if case == "deleted_fork" else state["head"],
+                         "repo": None if case == "deleted_fork" else {"full_name": ref.repo}}})
+        if partial_endpoint and url.endswith(partial_endpoint):
+            page = kwargs["params"]["page"]
+            review = case == "partial_reviews"
+            if page < 3:
+                rows = [activity(i, "reviewer", old, review=review) for i in range(page * 100 - 99, page * 100 + 1)]
+                if page == 2 and state["notification"] == updated:
+                    rows[0]["submitted_at" if review else "updated_at"] = intervening
+                return FakeResponse(200, rows, {"Link": f'<https://example.invalid/?page={page + 1}>; rel="next", '
+                                                       '<https://example.invalid/?page=3>; rel="last"'})
+            rows = [activity(201, "reviewer", old, review=review)]
+            if case == "partial_discussion_edits":
+                rows += [dict(row, id=202 + i) for i, row in enumerate(discussion[1:])]
+            return FakeResponse(200, rows)
+        if url.endswith("/issues/42/comments"):
+            if state["notification"] == updated and case == "partial_activity":
+                if kwargs["params"]["page"] == 1:
+                    return FakeResponse(200, discussion[:1], {"Link": '<https://example.invalid/?page=4>; rel="last"'})
+                return FakeResponse(200, discussion[-1:])
+            return FakeResponse(200, discussion)
+        if url.endswith("/pulls/42/comments"):
+            return FakeResponse(403) if state["notification"] == updated and case == "activity_denied" else FakeResponse(200, inline)
+        if url.endswith("/pulls/42/reviews"):
+            return FakeResponse(200, reviews)
+        return FakeResponse(200, {})  # Checks and commit status are independent of activity.
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        http = FakeHttpPort(handler)
+        configured = " @MY-Account " if case == "own_inline_configured" else ""
+        monkeypatch.setattr(git.ctx, "config", dict(git.ctx.config, github_enabled=True, github_username=configured))
+        monkeypatch.setattr(git.ctx, "http", http)
+        await git.on_load()
+        analyzer = FakeAnalyze()
+        match = Mock(return_value={})
+
+        async def no_match(*args, **kwargs):
+            return match(*args, **kwargs)
+
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyzer, raising=False)
+        monkeypatch.setattr(git, "_request", no_match)
+
+        assert (await git.sensor.poll_once())["ok"]  # Quiet cold start.
+        state["notification"] = previous
+        assert (await git.sensor.poll_once())["ok"]
+        assert len(analyzer.calls) == 1
+        facts = analyzer.calls[0][-1]
+        current = facts["events"][0]["current"]
+        assert current["latest_activity_author"] == "reviewer" and not current["latest_activity_is_self"]
+        assert current["head_sha"] == head and "head_changed" not in current
+        if case == "deleted_fork":
+            assert "head_repo" not in current and "review_context" not in facts
+        if case == "legacy_checkpoint":
+            checkpoints = json.loads(git.store.get_meta("inbox_pr_heads"))
+            checkpoints[ref.key].pop("draft")
+            git.store.set_meta("inbox_pr_heads", json.dumps(checkpoints))
+
+        if case == "login_changed":
+            state["login"] = "Other-Account"
+        if case in ("own_review_restart", "login_changed"):
+            await git.on_load()
+        state["notification"] = updated
+        if case == "head_changed":
+            state["head"] = "b" * 40
+        if case == "draft_changed":
+            state["draft"] = False
+        if case == "own_inline_configured":
+            inline.append(activity(2, "my-account", updated))
+        elif case == "own_review_restart":
+            reviews.append(activity(2, "my-account", updated, review=True))
+            reviews.append({"id": 3, "user": {"login": "reviewer"}, "state": "PENDING", "submitted_at": updated})
+        elif case == "own_edit":
+            discussion[-1]["updated_at"] = updated
+        else:
+            discussion.append(activity(3, "teammate" if case == "foreign_reply" else state["login"].lower(),
+                                       "2026-01-01T00:00:03Z" if case == "unrelated_update" else updated))
+        if case == "foreign_discussion_edit":
+            discussion[0].update(updated_at=intervening, body="@my-account please check")
+        if case == "foreign_inline_edit_at_boundary":
+            inline[0].update(updated_at=previous, body="@my-account please check")
+        if case == "invalid_edit_timestamp":
+            discussion[0]["updated_at"] = "invalid"
+        if case == "bot_activity":
+            inline.append(activity(2, "dependabot[bot]", intervening))
+        if case in ("mixed_activity", "foreign_at_boundary"):
+            inline.append(activity(2, "teammate", previous if case == "foreign_at_boundary" else intervening))
+        if case in ("head_changed", "foreign_reply"):
+            reviews.append(activity(3, "My-Account", "2026-01-01T00:00:03Z", review=True, sha=state["head"].upper()))
+
+        assert (await git.sensor.poll_once())["ok"]
+        assert (await git.sensor.poll_once())["ok"]
+        skip = case.startswith("own_") or case == "deleted_fork"
+        assert len(analyzer.calls) == match.call_count == (1 if skip else 2)
+        assert set(json.loads(git.store.get_meta("inbox_seen"))) == {
+            f"inbox:github:github.com:42@{previous}", f"inbox:github:github.com:42@{updated}",
+        }
+        assert len(git.store.unassigned_events()) == 2  # Silence doesn't remove manual inbox history.
+        if not skip:
+            current = analyzer.calls[-1][-1]["events"][0]["current"]
+            if case == "login_changed":
+                assert "head_changed" not in current
+            else:
+                assert current["head_changed"] is (case == "head_changed")
+            assert current["head_sha"] == state["head"]
+            if case in ("closed", "merged"):
+                assert current["state"] == case
+            if case not in ("activity_denied", "invalid_edit_timestamp"):
+                assert current["latest_activity_author"] == ("teammate" if case == "foreign_reply" else state["login"].lower())
+            if case == "object_mention":
+                assert git.store.unassigned_events()[-1]["payload"]["object_only"]
+            if case == "partial_reviews":
+                assert "self_reviewed_head" not in current
+            else:
+                assert current["self_reviewed_head"] is (case in ("head_changed", "foreign_reply"))
+        assert sum(url.endswith("/user") for url, _ in http.calls) == (
+            0 if configured else 2 if case in ("own_review_restart", "login_changed") else 1
+        )
+        if partial_endpoint:
+            assert [kwargs["params"]["page"] for url, kwargs in http.calls if url.endswith(partial_endpoint)] == [1, 3, 1, 3]
+    finally:
+        await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [403, 429, "timeout"])
+async def test_github_inbox_identity_failure_backs_off_and_recovers(root, monkeypatch, failure):
+    ref = WorkRef("github", "github.com", "org/app", "mr", 42)
+    head = "a" * 40
+    before, during, recovered, own = (f"2026-01-01T00:00:0{i}Z" for i in range(1, 5))
+    notification = before
+    comments = [{"id": 1, "user": {"login": "reviewer"}, "created_at": before}]
+    unavailable = False
+    now = 100
+
+    async def no_match(*args, **kwargs):
+        return {}
+
+    def handler(url, _):
+        if url.endswith("/user"):
+            if unavailable:
+                if failure == "timeout":
+                    raise TimeoutError
+                return FakeResponse(failure)
+            return FakeResponse(200, {"login": "alice"})
+        if url.endswith("/notifications"):
+            return FakeResponse(200, [{"id": 42, "updated_at": notification, "reason": "review_requested",
+                "repository": {"full_name": ref.repo}, "subject": {"url": ref.web_url, "type": "PullRequest"}}])
+        if url.endswith("/pulls/42"):
+            return FakeResponse(200, {"head": {"sha": head, "repo": {"full_name": ref.repo}}})
+        if url.endswith("/issues/42/comments"):
+            return FakeResponse(200, comments)
+        return FakeResponse(200, [] if url.endswith(("/comments", "/reviews")) else {})
+
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        http = FakeHttpPort(handler)
+        monkeypatch.setattr(git.ctx, "config", dict(git.ctx.config, github_enabled=True))
+        monkeypatch.setattr(git.ctx, "http", http)
+        receiver = FakeAnalyze()
+        monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
+        monkeypatch.setattr(git, "_request", no_match)
+        await git.on_load()
+        sensor_module = sys.modules[type(git.sensor).__module__]
+        monkeypatch.setattr(sensor_module, "monotonic", lambda: now)
+        git.store.set_meta("inbox_baseline:github:github.com", "")
+        assert (await git.sensor.poll_once())["ok"]
+        initial_checkpoint = git.store.get_meta("inbox_pr_heads")
+
+        unavailable = True
+        await git.on_load()  # A new sensor must identify the account again.
+        notification = during
+        comments.append({"id": 2, "user": {"login": "alice"}, "created_at": during})
+        assert (await git.sensor.poll_once())["ok"]
+        assert (await git.sensor.poll_once())["ok"]
+        assert sum(url.endswith("/user") for url, _ in http.calls) == 2
+        assert len(receiver.calls) == 2 and git.store.get_meta("inbox_pr_heads") == initial_checkpoint
+        current = receiver.calls[-1][-1]["events"][0]["current"]
+        assert current["latest_activity_author"] == "alice" and "latest_activity_is_self" not in current
+
+        unavailable = False
+        now += 60
+        notification = recovered
+        comments.append({"id": 3, "user": {"login": "reviewer"}, "created_at": recovered})
+        assert (await git.sensor.poll_once())["ok"]
+        checkpoint = json.loads(git.store.get_meta("inbox_pr_heads"))[ref.key]
+        assert checkpoint["login"] == "alice" and checkpoint["notified_at"] == recovered.replace("Z", "+00:00")
+        assert len(receiver.calls) == 3
+
+        notification = own
+        comments.append({"id": 4, "user": {"login": "alice"}, "created_at": own})
+        assert (await git.sensor.poll_once())["ok"]
+        assert sum(url.endswith("/user") for url, _ in http.calls) == 3
+        assert len(receiver.calls) == 3 and len(git.store.unassigned_events()) == 4
+    finally:
+        await host.close()
 
 
 async def choose(git, key, option, rev=1, mode="option", text=""):
@@ -2204,8 +2503,7 @@ async def test_inbox_real_bus_read_only_and_dedup(root, monkeypatch, option):
         else:
             assert not task["_lead"].instruction
             assert [item["ok"] for item in task["writes"]] == [False, False]
-            if hasattr(dev.ctx.runtime, "live_input_version"):
-                assert not task["_lead"].schemas
+            assert "dispatch_subtask" not in task["_lead"].schemas
             assert projects.store.read(task["_lead"].subject)["summary"] != "越权写入"
             assert len(projects.store.projects()) == 1
             if option == "assign_project_0":

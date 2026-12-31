@@ -629,10 +629,10 @@ test("Codex links are explicit, show text only and disappear on removal", async 
   assert.doesNotMatch(ui.host.textContent, /参考材料/);
 });
 
-test("an uncertain write requires an explicit review of the exact operation", async t => {
+test("review acknowledges only the selected interrupted message", async t => {
   const requests: unknown[] = [];
-  const item = project({ status: "running", waiting_for_check: true, checks: [
-    { operation_id: "write-1", execution_id: "run-1", label: "更新项目资料", location: "项目资料", message: "记录检查结果" }
+  const item = project({ status: "running", checks: [
+    { message_id: 7, label: "更新项目资料", location: "项目资料", message: "记录检查结果" }
   ] });
   const ui = await mount(t, async (path, init) => {
     if (path === detail) return Response.json(item);
@@ -644,8 +644,8 @@ test("an uncertain write requires an explicit review of the exact operation", as
   await ui.click("稍后核对");
   assert.equal(requests.length, 0);
   await ui.click("核对操作");
-  await ui.click("已核对并继续");
-  assert.deepEqual(requests, [[detail + "/operations/review", {execution_id: "run-1", operation_id: "write-1"}]]);
+  await ui.click("已核对");
+  assert.deepEqual(requests, [[detail + "/messages/7/review", {}]]);
 });
 
 test("quota recovery opens the model picker and restores only an empty draft without sending", async t => {
@@ -788,4 +788,24 @@ test("owner model changes affect the next turn, preserve full IDs and refresh on
   await choose("global");
   assert.deepEqual(writes, [{ expected_revision: 0, route: choice },
     { expected_revision: 1, route: { ...choice, effort: "medium" } }, { expected_revision: 2, route: null }]);
+});
+
+test("project messages cannot grant themselves local tools", async t => {
+  const writes: { text: string; owner_tools?: boolean }[] = [];
+  const ui = await mount(t, async (path, init) => {
+    if (path === detail) return Response.json(project({ owner_tools_available: true }));
+    if (path !== messages) throw Error("Unexpected route");
+    if (init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ accepted: true });
+    }
+    return Response.json({ items: [] });
+  });
+  assert.equal(ui.host.querySelector(".pr-local-tools"), null);
+  await ui.type("只核对");
+  await ui.click("发送");
+  assert.equal(writes[0].owner_tools, undefined);
+  await ui.type("执行检查");
+  await ui.click("发送");
+  assert.equal(writes[1].owner_tools, undefined);
 });

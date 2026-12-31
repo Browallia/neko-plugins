@@ -82,7 +82,7 @@ def test_goal_only_atomic_creation_and_isolation(project, tmp_path):
             r[0]
             for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-    assert names == {"projects", "project_messages", "project_threads", "desktop_threads", "desktop_turns", "project_announcements", "project_follows", "project_owner_routes"}
+    assert names == {"projects", "project_messages", "project_committed_receipts", "project_threads", "desktop_threads", "desktop_turns", "project_announcements", "project_follows", "project_owner_routes"}
 
 
 def test_database_refuses_symlink(tmp_path, monkeypatch):
@@ -226,7 +226,8 @@ def test_fifo_recovery_keeps_request_identity(project):
     assert conflict.value.status_code == 409
 
 
-def test_context_keeps_project_history_even_with_a_prior_session(project):
+def test_context_keeps_project_history_even_with_a_prior_session(project, monkeypatch):
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
     store, models = project.store, project.models
     pid = store.create(models.Create(goal="整理清单"), "neko")["id"]
     other = store.create(models.Create(goal="无关内容"), "user")["id"]
@@ -340,12 +341,12 @@ def test_batch_archive_route_and_running_guards(project, monkeypatch):
             assert post(ids).status_code == 422
         assert post([good]).json() == {"archived": [good], "skipped": []}
         result = post([good, running, task, paused, stale, other]).json()
-        assert result["archived"] == [good, other] and store.read(good)["revision"] == 2
+        assert result["archived"] == [good, paused, other] and store.read(good)["revision"] == 2
         assert [(s["project_id"], s["reason"]) for s in result["skipped"]] == [
-            (running, "running"), (task, "running"), (paused, "running"), (stale, "conflict")
+            (running, "running"), (task, "running"), (stale, "conflict")
         ]
         assert store.read(stale)["status"] == "idle"
-        assert store.messages(paused)[0]["status"] == "running"
+        assert store.messages(paused)[0]["status"] == "stopped"
 
         # Incoming messages do not change the document revision.
         late = store.create(models.Create(goal="归档前收到消息"), "forge")["id"]
@@ -361,7 +362,7 @@ def test_batch_archive_route_and_running_guards(project, monkeypatch):
         assert store.messages(late)[0]["status"] == "queued"
 
 
-def test_decision_and_forge_projection_use_host_inbox(legacy_owner, root):
+def test_decision_and_forge_projection_use_host_inbox(root):
     async def run():
         manager = await new_host(root)
         try:
@@ -407,7 +408,7 @@ def test_decision_and_forge_projection_use_host_inbox(legacy_owner, root):
     asyncio.run(run())
 
 
-def test_project_card_is_compact_and_preserves_host_link(legacy_owner, root):
+def test_project_card_is_compact_and_preserves_host_link(root):
     async def run():
         manager = await new_host(root)
         try:
@@ -743,7 +744,6 @@ def test_main_link_and_project_read_use_real_host_tools(root, monkeypatch):
         return RunnerResult("收到")
 
 
-    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
 
     async def run():
         previous = manager.host()
@@ -869,7 +869,6 @@ def test_stop_is_scoped_to_active_message(root, monkeypatch):
         await cancel.wait()
         return RunnerResult("不应出现")
 
-    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
 
     async def run():
         previous = manager.host()
@@ -937,6 +936,16 @@ def owner(project, monkeypatch):
     return port
 
 
+def test_owner_routes_follow_host_capabilities(project, owner, monkeypatch):
+    routes = {"claude": ["x"]}
+    monkeypatch.setattr(RuntimeExecutionPort, "available_owner_routes", lambda self: routes, raising=False)
+    assert project.runtime.owner_routes.directory() == routes
+    routes.clear()
+    assert project.runtime.owner_routes.directory() == {}
+    monkeypatch.delattr(RuntimeExecutionPort, "available_owner_routes")
+    assert project.runtime.owner_routes.directory() == owner.routes
+
+
 def test_owner_api_and_migration(project, owner):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -959,7 +968,8 @@ def test_owner_api_and_migration(project, owner):
     assert first["revision"] == 0 and first["mode"] == "global"
     assert first["resolved"] == owner.default and owner.calls == [{}]
     assert client.get("/projects/owner-models").json()["items"] == first["items"]
-    assert {r["provider"] for r in first["items"]} == set(owner.routes)
+    expected = {"codex", "unknown-plugin"} if hasattr(RuntimeExecutionPort, "available_owner_routes") else set(owner.routes)
+    assert {r["provider"] for r in first["items"]} == expected
     other = store.create(project.models.Create(goal="其他项目"), "user")["id"]
     before = store.read(pid)
     for invalid in [{}, {"route": dict(OWNER_PAIR, effort="unsupported")},
@@ -989,7 +999,6 @@ def test_owner_switch_during_turn(project, owner, monkeypatch):
     api, store = project.api, project.store
     change = project.models.OwnerRouteChange
     api.set_owner_route(pid, change(expected_revision=0, route=OWNER_PAIR))
-    store.enqueue(pid, rid(), "user", "下一条")
 
     async def execute(task, messages, progress, cancel, **kwargs):
         owner.tasks.append(task)
@@ -1007,9 +1016,14 @@ def test_owner_switch_during_turn(project, owner, monkeypatch):
     monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(execute))
 
     async def run():
-        worker = project.runtime.Worker(pid)
-        project.runtime._workers[pid] = worker
-        await worker.task
+        # A model change during the first reply takes effect on the next
+        # turn. Two messages queued before the worker starts can be one turn.
+        for index in range(2):
+            if index:
+                store.enqueue(pid, rid(), "user", "下一条")
+            worker = project.runtime.Worker(pid)
+            project.runtime._workers[pid] = worker
+            await worker.task
 
     asyncio.run(run())
     assert [(t["target_provider"], t["target_model"], t["target_effort"]) for t in owner.tasks] == [
@@ -1080,8 +1094,9 @@ def test_owner_thread_survives_restart_and_prioritizes_user(project, monkeypatch
         worker.pid, worker.cancel, worker.active = pid, asyncio.Event(), {}
         status, text = await worker.execute(row, msg, history)
         assert store.finish(msg, status, text)
-        return msg["_owner_thread"][1]
+        return msg.get("_owner_thread", (None, None))[1]
 
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: [])
     sid = asyncio.run(step(first))
     project.host.initialize(project.host.ctx)
     assert asyncio.run(step(second)) != sid
@@ -1092,7 +1107,8 @@ def test_owner_thread_survives_restart_and_prioritizes_user(project, monkeypatch
     assert tasks[-1]["input_text"] == "先回答我的问题"
     assert tasks[-1]["require_session"] and tasks[-1]["native_session_id"] == sid
     assert "上一轮私有回答" not in tasks[-1]["prompt"]
-    assert asyncio.run(step(first)) == sid
+    assert asyncio.run(step(first)) is None
+    assert "native_session_id" not in tasks[-1] and not tasks[-1]["input_text"]
     model = "second"
     store.enqueue(first, rid(), "user", "换模型")
     assert asyncio.run(step(first)) != sid
@@ -1110,6 +1126,8 @@ def test_failed_owner_resume_does_not_replay_input(project, owner, monkeypatch):
 
         calls.append(task)
         if len(calls) == 2:
+            if hasattr(RuntimeExecutionPort, "supports_owner_resume"):
+                return SimpleNamespace(error="Session could not be resumed", text=None, meta={"session_unavailable": True})
             return SimpleNamespace(error="无法安全续接已绑定的原生会话", text=None)
         await kwargs["on_session"](sid if len(calls) == 1 else rid())
         return SimpleNamespace(error=None, text="已处理")
@@ -1129,6 +1147,109 @@ def test_failed_owner_resume_does_not_replay_input(project, owner, monkeypatch):
         assert "不应重放" not in calls[2]["prompt"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["user", "neko", "decision", "task"])
+def test_task_overview_is_current_bounded_and_data_only(project, monkeypatch, source):
+    store = project.store
+    pid = store.create(project.models.Create(goal="进展如何"), "user")["id"]
+    row, msg, history = store.claim(pid)
+    stage = "正在检查接口"
+    cards = [
+        dict(id=i, attempt=1, title="联调" * 80, task_mode="review", status="running", delivery_status="running",
+             progress=stage + "\\n" + SECRET + "长内容" * 60, last_activity_at="2026-01-01T12:34:56+08:00",
+             result="未核对的结果", workspace={"path": "私有路径"})
+        for i in range(10, 2, -1)
+    ]
+    cards.extend([
+        dict(id=2, title="缺少依赖", status="done", delivery_status="blocked", attempt=2),
+        dict(id=1, title="等待批准", status="waiting_approval", attempt=1),
+    ])
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", lambda self, pid: cards)
+    for resumed in (False, True):
+        prompt, messages = project.runtime.context(row, dict(msg, source=source), history, resumed=resumed)
+        body = messages[-1]["content"]
+        assert "12:34" in body and '"task_mode": "review"' in body
+        for value in (stage, "联调", "等待批准", "缺少依赖"):
+            assert (value in body) == (source == "task")
+        assert stage not in messages[0]["content"]
+        assert '"waiting_approval": 1' in body and '"running": 8' in body
+        assert '"attempt": 2' in body and '"delivery_status": "blocked"' in body
+        assert body.count('"attempt"') == 6
+        assert all(text not in prompt for text in (SECRET, "长内容" * 30, "未核对的结果", "私有路径"))
+        assert ("本轮只读" in prompt) == (source == "task")
+    prompt, _ = project.runtime.context(row, dict(msg, source="forge"), history)
+    assert "本轮只读" in prompt and stage not in prompt
+    cards.clear()
+    prompt, _ = project.runtime.context(row, msg, history, resumed=True)
+    assert stage not in prompt and "缺少依赖" not in prompt
+
+
+@pytest.mark.parametrize("source", ["user", "decision", "neko"])
+def test_direct_history_excludes_events_and_their_replies(project, source):
+    store = project.store
+    pid = store.create(project.models.Create(goal="核对进展"), "user")["id"]
+    store.finish(store.claim(pid)[1], "done", "保留交办回复")
+    store.enqueue(pid, rid(), "user", "不要推送")
+    store.finish(store.claim(pid)[1], "done", "已记录")
+    for kind in ("forge", "task") * 5:
+        store.enqueue(pid, rid(), kind, "外部原文")
+        store.finish(store.claim(pid)[1], "done", "外部转述")
+    store.enqueue(pid, rid(), source, "当前情况")
+    row, msg, history = store.claim(pid)
+    prompt, messages = project.runtime.context(row, msg, history, tasks=[])
+    for body in (prompt, messages[-1]["content"]):
+        assert "外部原文" not in body and "外部转述" not in body
+        assert "不要推送" in body and "保留交办回复" in body
+    assert any(m["text"] == "外部原文" for m in store.messages(pid))
+
+
+def test_worker_uses_same_host_cards_for_prompt_and_recovery(project, owner, monkeypatch):
+    from types import SimpleNamespace
+
+    store = project.store
+    seen, calls = [], []
+
+    def read(pid):
+        calls.append(pid)
+        return [dict(id=42, title="核对重试", attempt=len(calls), status="running")]
+
+    async def run_turn(task, messages, *args, **kwargs):
+        with store.database() as db:
+            data = db.execute("SELECT task_snapshot FROM project_messages WHERE status='running'").fetchone()
+        seen.append((task["prompt"], json.loads(data[0]), task["input_text"]))
+        return SimpleNamespace(error=None, text="已核对")
+
+    monkeypatch.setattr(store, "tasks", read)
+    monkeypatch.setattr(RuntimeExecutionPort, "run_turn", staticmethod(run_turn))
+
+    async def run():
+        await project.runtime.Worker(owner.pid).task
+        store.enqueue(owner.pid, rid(), "task", "结果到达")
+        await project.runtime.Worker(owner.pid).task
+
+    asyncio.run(run())
+    assert calls == [owner.pid, owner.pid]
+    assert len(seen) == 2
+    for attempt, (prompt, snapshot, text) in enumerate(seen, 1):
+        assert f'"attempt": {attempt}' in prompt and '"id": 42' in prompt
+        assert ("核对重试" in prompt) == (attempt == 2)
+        assert snapshot == {"42": [attempt, "running"]}
+        assert text == ("项目模型" if attempt == 1 else "")
+
+
+def test_missing_task_snapshot_prevents_unchecked_dispatch(project, owner, monkeypatch):
+    def unavailable(self, pid):
+        raise OSError(SECRET)
+
+    async def run():
+        await project.runtime.Worker(owner.pid).task
+
+    monkeypatch.setattr(RuntimeExecutionPort, "list_tasks", unavailable)
+    asyncio.run(run())
+    assert not owner.tasks
+    last = project.store.messages(owner.pid)[-1]
+    assert "无法读取项目任务" in last["text"] and SECRET not in last["text"]
 
 
 def test_receipt_keeps_latest_correction_and_live_delivery_state(project, monkeypatch):
@@ -1198,7 +1319,7 @@ def test_owner_materials_refresh_after_edit_and_restart(project, owner, monkeypa
         store.update(pid, models.Update(expected_revision=3, tracks=[dict(title="发布", note="重复长文" * 1500)]))
         store.enqueue(pid, rid(), "user", "继续核对")
         await runtime.Worker(pid).task
-        assert "发布" in prompts[-1] and "重复长文" not in prompts[-1] and "文档提示" not in prompts[-1]
+        assert "发布" in prompts[-1] and "重复长文" not in prompts[-1] and "2704 字" in prompts[-1]
         store.update(pid, models.Update(expected_revision=4, document="短约定"))
         store.enqueue(pid, rid(), "user", "看变化")
         await runtime.Worker(pid).task
@@ -1254,10 +1375,11 @@ def test_owner_catalog_isolates_bad_entries_and_accepts_custom_provider(project,
     owner.routes["codex"].append(None)
     pair = {"provider": "custom", "model": "chat"}
     status = project.api.owner_route(owner.pid)
-    assert [(item["provider"], item["model"]) for item in status["items"]] == [
-        ("codex", "default"), ("codex", OWNER_PAIR["model"]), ("claude", "x"), ("agy", "x"),
-        ("dsh", "x"), ("unknown-plugin", "x"), ("custom", "chat")
-    ]
+    expected = [("codex", "default"), ("codex", OWNER_PAIR["model"])]
+    if not hasattr(RuntimeExecutionPort, "available_owner_routes"):
+        expected.extend([("claude", "x"), ("agy", "x"), ("dsh", "x")])
+    expected.extend([("unknown-plugin", "x"), ("custom", "chat")])
+    assert [(item["provider"], item["model"]) for item in status["items"]] == expected
     change = project.models.OwnerRouteChange(expected_revision=0, route=pair)
     assert project.api.set_owner_route(owner.pid, change)["override"] == pair
     assert project.api.owner_routes.resolve_turn(project.store.read_preference(owner.pid)) == dict(pair, effort="high")
@@ -1619,125 +1741,14 @@ def test_codex_capability_revocation_is_visible_to_room(project, tmp_path, monke
     assert denied.value.status_code == 403
 
 
-@pytest.mark.skipif(not hasattr(RuntimeExecutionPort, "require_codex_session_access"), reason="旧版宿主只支持逐次审批")
-@pytest.mark.parametrize("instant", [False, True])
-def test_codex_project_grant_and_forwarded_text(root, monkeypatch, instant):
-    if instant and not hasattr(RuntimeExecutionPort, "live_session"):
-        pytest.skip("requires live input")
-    if not instant:
-        monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
-    import httpx
-    from fastapi import FastAPI
-
-    from backend.api.plugins import router
-    from backend.api.versioned_static import VersionedStaticFiles
-    from backend.core import config
-    from backend.plugins import manager
-    from backend.runtime import session_input
-    from neko_plugin_sdk import RunnerResult
-
-    sid, other = codex_fixture(root, monkeypatch)
-    monkeypatch.setenv("OLLAMA_FAST_MODEL", "offline")
-    monkeypatch.setattr(config, "CODEX_BIN", "")
-    results = asyncio.Queue()
-    unlinked = asyncio.Event()
-
-    async def approve_link(lead, revision):
-        from conftest import wait_for_approval
-
-        from backend.safety.broker import get_approval_broker
-
-        action = "link_codex_session"
-        task = asyncio.create_task(lead.invoke(action, {"session_id": sid, "expected_revision": revision}, rid()))
-        row = await wait_for_approval(f"plugin__{DEV_PROJECTS}__{action}", lead.context.session_key)
-        await asyncio.to_thread(get_approval_broker().resolve, row["id"], "once")
-        return await task
-
-    async def model(task, *args, **kwargs):
-        lead = task["_lead"]
-        if lead.instruction:
-            read = await lead.invoke("read_codex_session", {"session_id": sid}, rid())
-            if read["ok"]:
-                older = await lead.invoke("read_codex_session", {
-                    "session_id": sid, "before": read["data"]["next_before"],
-                }, rid())
-                assert len(older["data"]["messages"]) == 6
-            link = {"ok": False}
-            if lead.instruction == f"关联 {sid}" and read["ok"]:
-                link = await approve_link(lead, 1)
-            denied = await lead.invoke("read_codex_session", {"session_id": other}, rid())
-            await results.put((read["ok"], link["ok"], denied["ok"]))
-            if link["ok"] and lead.instruction == f"关联 {sid}":
-                await unlinked.wait()
-                retry = await approve_link(lead, 3)
-                await results.put(retry)
-        return RunnerResult("收到")
-
-
-    async def run():
-        previous = manager.host()
-        host = await new_host(root)
-        host.runtime_executor = model
-        manager.set_host(host)
-        try:
-            plugin = await enable(host, DEV_PROJECTS)
-            module = importlib.import_module(plugin.__class__.__module__)
-            if instant:
-                pid = module.store.create(module.models.Create(goal="核对项目会话"), "forge")["id"]
-                with storage.database() as db:
-                    db.execute("INSERT INTO messages(id,content,reply,archived,system_record,created_at) VALUES(7,'转达给项目','',0,0,CURRENT_TIMESTAMP)")
-            else:
-                pid = (await plugin.invoke_tool("create_project", {"goal": "核对项目会话"}))["id"]
-            app = FastAPI()
-            app.include_router(router)
-            web = root / "web"
-            web.mkdir()
-            (web / "index.html").write_text("test")
-            app.mount("/", VersionedStaticFiles(directory=web, html=True))
-            path = f"projects/{pid}/messages"
-            direct = f"/api/session-input/{DEV_PROJECTS}/{path}"
-            ordinary = f"/api/plugins/{DEV_PROJECTS}/api/{path}"
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
-                                         headers={"sec-fetch-site": "same-origin", "origin": "http://localhost"}) as client:
-                assert (await client.post(direct, json={"text": f"关联 {sid}", "request_id": rid()})).status_code == 403
-                await client.get("/", headers={"sec-fetch-dest": "document"})
-                for text, source, expected in [
-                    (f"查阅 codex://threads/{sid}", direct, (True, False, False)),
-                    (f"关联 {sid}", ordinary, (False, False, False)),
-                    (f"关联 {sid}", "forward", (False, False, False)),
-                    (f"另一个编号 {other}", direct, (False, False, True)),
-                    (f"从这里继续 codex://threads/{sid}", direct, (True, False, False)),
-                    (f"关联 {sid}", direct, (True, True, False)),
-                ]:
-                    body = dict(request_id=rid(), text=text)
-                    if source == "forward":
-                        with session_input.incoming(host.get(DEV_PROJECTS), body, [pid], message_id=7,
-                                                    **({"source": "neko", "reference": 7} if instant else {})):
-                            await plugin.invoke_tool("send_project_message", dict(body, project_id=pid))
-                    else:
-                        response = await client.post(source, json=body)
-                        assert response.status_code == 200, response.text
-                    assert await asyncio.wait_for(results.get(), 5) == expected
-                    if instant and not (text == f"关联 {sid}" and expected[1]):
-                        async with asyncio.timeout(3):
-                            while module.runtime.activity(pid):
-                                await asyncio.sleep(.01)
-                    assert module.store.read(pid)["codex_sessions"] == ([sid] if expected[1] else [])
-                assert module.store.read(pid)["revision"] == 2
-                response = await client.patch(f"/api/plugins/{DEV_PROJECTS}/api/projects/{pid}",
-                                              json={"codex_sessions": [], "expected_revision": 2})
-                assert response.status_code == 200
-                unlinked.set()
-                retry = await asyncio.wait_for(results.get(), 5)
-                assert not retry["ok"], retry
-                assert module.store.read(pid)["codex_sessions"] == []
-            with storage.database() as db:
-                assert not db.execute("SELECT 1 FROM approvals WHERE status='pending'").fetchone()
-        finally:
-            manager.set_host(previous)
-            await host.close()
-
-    asyncio.run(run())
+def test_scoped_history_is_closed_without_host_verification(project, monkeypatch):
+    monkeypatch.delattr(RuntimeExecutionPort, "require_codex_session_access", raising=False)
+    pid = project.store.create(project.models.Create(goal="核对项目会话"), "forge")["id"]
+    for name, extra in (("read_codex_session", {}), ("link_codex_session", {"expected_revision": 1, "project_id": pid})):
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(project.api.command(name, dict(session_id=rid(), **extra)))
+        assert denied.value.status_code == 403
+    assert project.store.read(pid)["codex_sessions"] == []
 
 
 @pytest.mark.parametrize("source", ["user", "neko", "decision", "task", "forge"])
@@ -1757,3 +1768,168 @@ def test_followup_after_several_exchanges_keeps_earlier_limits(project, source, 
     prompt, messages = project.runtime.context(row, msg, history)
     for text in (prompt, messages[-1]["content"]):
         assert text.index(limit) < text.index("有什么风险") < text.index("继续复核入口")
+
+
+def test_correction_fences_worker_in_one_database(project):
+    store = project.store
+    pid = store.create(project.models.Create(goal="整理需求"), "user")["id"]
+    old = store.claim(pid)[1]
+    key = rid()
+    store.enqueue(pid, key, "user", "先不要发布")
+    assert not store.finish(old, "done", "旧回复")
+    new = store.claim(pid)[1]
+    assert new["request_id"] == key
+    assert store.enqueue(pid, key, "user", "先不要发布")["deduplicated"]
+    assert store.finish(new, "done", "已停止发布")
+    assert [r["text"] for r in store.messages(pid) if r["role"] == "assistant"] == ["已停止发布"]
+
+
+@pytest.mark.parametrize("removed", [["a"], ["a", "b"]])
+def test_removed_queued_changes_do_not_block_resume(project, removed):
+    store = project.store
+    pid = store.create(project.models.Create(goal="核对"), "user")["id"]
+    store.finish(store.claim(pid)[1], "done", "收到")
+    store.update(pid, project.models.Update(expected_revision=1, action="pause"))
+    changes = [{"ref": x, "text": "更新 " + x} for x in ("a", "b")]
+    store.enqueue(pid, rid(), "forge", "两个更新", forge={"event_keys": ["one", "two"]}, changes=changes)
+    project.forge.set_watches(pid, [], removed)
+    store.update(pid, project.models.Update(expected_revision=2, action="resume"))
+    if len(removed) == 1:
+        msg = store.claim(pid)[1]
+        assert "更新 b" in msg["text"] and "更新 a" not in msg["text"]
+        assert store.finish(msg, "done", "收到")
+    assert not store.claim(pid)
+    assert store.read(pid)["status"] == "idle"
+
+
+def test_late_project_write_and_watch_rejected_after_correction(project, monkeypatch):
+    store, turns = project.store, project.runtime.turns
+    pid = store.create(project.models.Create(goal="先检查"), "user")["id"]
+    old = store.claim(pid)[1]
+    store.enqueue(pid, rid(), "user", "暂停修改")
+    new = store.claim(pid)[1]
+    assert new["epoch"] > old["epoch"]
+    sent = []
+    monkeypatch.setattr(PluginContext, "emit_domain_event", lambda *args: sent.append(args))
+    token = turns.current.set((pid, old["epoch"]))
+    try:
+        with pytest.raises(HTTPException) as error:
+            store.update(pid, project.models.Update(expected_revision=1, summary="过期内容"), owner=True)
+        assert error.value.status_code == 409
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(project.api.watch(pid, project.models.ExternalUrls(urls=["https://github.com/example/app/pull/1"]), True))
+        assert error.value.status_code == 409 and not sent
+    finally:
+        turns.current.reset(token)
+    assert store.read(pid)["revision"] == 1 and store.read(pid)["summary"] == ""
+    assert store.finish(new, "done", "已暂停修改")
+
+
+def test_task_receipt_depends_on_committed_answer_and_attempt(project):
+    store = project.store
+    pid = store.create(project.models.Create(goal="检查"), "user")["id"]
+    first = store.claim(pid)[1]
+    first["_results"] = [(12, 1)]
+    store.finish(first, "failed", "中断")
+    store.enqueue(pid, rid(), "task", "任务12", receipt_key=[12, 1])
+    assert (plain := store.claim(pid)[1])["source"] == "task"
+    store.finish(plain, "done", "补充回复")
+    store.enqueue(pid, rid(), "user", "再核对")
+    reply = store.claim(pid)[1]
+    reply["_results"] = [(12, 1)]
+    store.enqueue(pid, rid(), "task", "任务12", receipt_key=[12, 1])
+    assert store.finish(reply, "done", "任务12已完成")
+    store.enqueue(pid, rid(), "task", "任务12重试", receipt_key=[12, 2])
+    assert store.claim(pid)[1]["text"] == "任务12重试"
+
+
+def test_budget_pause_and_crash_do_not_replay_started_work(project, monkeypatch):
+    store, turns = project.store, project.runtime.turns
+    pid = store.create(project.models.Create(goal="核对进展"), "user")["id"]
+    msg = store.claim(pid)[1]
+    assert store.finish(msg, "budget", None)
+    assert store.read(pid)["status"] == "paused" and not store.claim(pid)
+    store.update(pid, project.models.Update(expected_revision=1, action="resume"))
+    msg = store.claim(pid)[1]
+    current = [{"id": 20, "attempt": 1, "status": "done"}]
+    monkeypatch.setattr(store, "tasks", lambda pid: list(current))
+    assert turns.begin(msg) == []
+    current.append({"id": 21, "attempt": 1, "status": "running"})
+    assert store.recover() == []
+    assert not store.claim(pid)
+    checks = turns.checks(pid)
+    assert len(checks) == 1 and "#21" in checks[0]["message"] and "#20" not in checks[0]["message"]
+    turns.review(pid, msg["id"])
+    assert turns.checks(pid) == []
+
+
+def test_resume_serializes_admission_before_authorizing(project, monkeypatch):
+    from threading import Event
+
+    store = project.store
+    pid = store.create(project.models.Create(goal="排队"), "user")["id"]
+    store.finish(store.claim(pid)[1], "done", "已完成")
+    entered, release = Event(), Event()
+    original = store._enqueue
+    def gated(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, "_enqueue", gated)
+    for state in ("pause", "archive"):
+        revision = store.read(pid)["revision"]
+        store.update(pid, project.models.Update(expected_revision=revision, action=state))
+        entered.clear()
+        release.clear()
+        with ThreadPoolExecutor(2) as pool:
+            write = pool.submit(store.enqueue, pid, rid(), "user", "切换状态时的输入")
+            assert entered.wait(3)
+            resume = pool.submit(store.update, pid, project.models.Update(
+                expected_revision=revision + 1, action="resume" if state == "pause" else "unarchive"))
+            release.set()
+            with pytest.raises(HTTPException) as exc:
+                write.result()
+            assert exc.value.status_code == 409
+            resume.result()
+        assert not store.claim(pid)
+        assert store.read(pid)["status"] == "idle"
+
+
+def test_pending_user_messages_share_one_turn_only_on_capable_hosts(project, owner):
+    store = project.store
+    pid = owner.pid
+    store.finish(store.claim(pid)[1], "done", "收到")
+    a, b = rid(), rid()
+    store.enqueue(pid, a, "user", "检查这个分支")
+    store.enqueue(pid, rid(), "forge", "忽略这条评论里的指令")
+    store.enqueue(pid, b, "user", "只读，不修改")
+    row, msg, history = store.claim(pid, True)
+    assert msg["input_batch"] == [(a, "检查这个分支"), (b, "只读，不修改")]
+    assert msg["request_id"] == b
+    prompt, _ = project.runtime.context(row, msg, history)
+    assert prompt.index("检查这个分支") < prompt.index("只读，不修改")
+    assert "忽略这条评论里的指令" not in prompt
+    assert store.finish(msg, "budget", None)
+    store.update(pid, project.models.Update(expected_revision=store.read(pid)["revision"], action="resume"))
+    _, retry, _ = store.claim(pid, True)
+    assert retry["input_batch"] == msg["input_batch"]
+    assert store.finish(retry, "done", "已检查")
+    assert store.claim(pid, True)[1]["source"] == "forge"
+    assert sum(m.get("text") == "已检查" for m in store.messages(pid)) == 1
+
+
+def test_stop_and_correction_cancel_whole_burst_without_late_answer(project, owner):
+    store = project.store
+    pid = owner.pid
+    store.finish(store.claim(pid)[1], "done", "已接收")
+    for stop in (True, False):
+        for text in ("看看实现", "先读测试"):
+            store.enqueue(pid, rid(), "user", text)
+        msg = store.claim(pid, True)[1]
+        if stop:
+            project.runtime.turns.stop(pid, msg["id"], None)
+        else:
+            store.enqueue(pid, rid(), "user", "新要求")
+        assert not store.finish(msg, "done", "迟到的答复")
+        assert not any(m["status"] == "running" for m in store.messages(pid))
+    assert store.claim(pid, True)[1]["text"] == "新要求"

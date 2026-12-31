@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 from neko_plugin_sdk import PluginHttpError
@@ -27,6 +28,7 @@ from .types import (
     SourceKey,
     WorkRef,
     owner_key,
+    parse_timestamp,
     safe_text,
     valid_branch,
 )
@@ -42,6 +44,7 @@ INBOX_EXCERPT_LIMIT = 1200
 DEFAULT_BOTS = (
     "dependabot[bot], renovate[bot], codecov[bot], vercel[bot], github-actions[bot], netlify[bot]"
 )
+_GITHUB_IDENTITY_RETRY_SEC = 60
 _MENTIONS = {"mentioned", "directly_addressed", "mention"}
 _DIRECT = _MENTIONS | {"review_requested"}
 _ATTENTION = {"unmergeable", "build_failed"}
@@ -158,15 +161,6 @@ def _mentions_user(body: str, username: str) -> bool:
         username
         and re.search(rf"(?i)(?<![a-z0-9_])@{re.escape(username)}(?![a-z0-9_-]|\.[a-z0-9_])", body)
     )
-
-
-def _parse_iso(value: str) -> datetime | None:
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-    except ValueError:
-        return None
-
 
 def _infer(snap: ItemSnapshot, me: str) -> str:
     if snap.ref.kind == "mr":
@@ -294,6 +288,7 @@ class ForgeSensor:
         self.usernames = {
             k: (usernames or {}).get(k, self_username).strip().lower() for k in self.sources
         }
+        self._identity_retry_at: dict[SourceKey, float] = {}
         bots = ignored_bots.split(",") if isinstance(ignored_bots, str) else ignored_bots
         self.ignored_bots = {bot.strip().lower() for bot in bots if bot.strip()}
         self.ignore_paths = [p.strip() for p in auto_review_ignore_paths.split(",") if p.strip()]
@@ -341,11 +336,17 @@ class ForgeSensor:
         key = (source.forge, source.host)
         if user := self.usernames.get(key):
             return user
-        try:
-            user = (await source.probe_identity()).strip().lower()
-        except Exception as exc:
-            logger.warning("Forge identity: %s", safe_text(str(exc))[:140])
+        github = source.forge == "github"
+        if github and monotonic() < self._identity_retry_at.get(key, 0):
             return ""
+        try:
+            async with asyncio.timeout(3 if github else None):
+                user = (await source.probe_identity()).strip().lower()
+        except Exception as exc:
+            logger.warning("Forge identity: %s", safe_text(str(exc) or type(exc).__name__)[:140])
+            user = ""
+        if github and not user:
+            self._identity_retry_at[key] = monotonic() + _GITHUB_IDENTITY_RETRY_SEC
         self.usernames[key] = user
         return user
 
@@ -431,14 +432,14 @@ class ForgeSensor:
 
     async def _children(self, source, snap, watch, me) -> list[ItemSnapshot]:
         ref = snap.ref
-        created = _parse_iso(watch["item_created_at"] or snap.created_at)
+        created = parse_timestamp(watch["item_created_at"] or snap.created_at)
         assignees = snap.assignees or json.loads(watch["assignees_json"])
         allowed = {a.lower() for a in assignees} | {me}
         children = []
         for mr in await source.fetch_related_mrs(ref):
             if (mr.ref.forge, mr.ref.host, mr.ref.repo) != (ref.forge, ref.host, ref.repo):
                 continue
-            mr_created = _parse_iso(mr.created_at)
+            mr_created = parse_timestamp(mr.created_at)
             if created and mr_created and mr_created < created:
                 continue
             issues = {int(n) for n in re.findall(r"#(\d+)", mr.title)}
@@ -548,7 +549,7 @@ class ForgeSensor:
                 watch = watches.get(entry.ref.key)
                 if not watch or entry.action not in _DIRECT:
                     continue
-                created, bound = _parse_iso(entry.created_at), _parse_iso(watch["created_at"])
+                created, bound = parse_timestamp(entry.created_at), parse_timestamp(watch["created_at"])
                 if created and bound and created < bound:
                     continue
             fresh.append(entry)

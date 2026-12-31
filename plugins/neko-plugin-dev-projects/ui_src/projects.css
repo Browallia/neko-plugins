@@ -457,3 +457,12 @@ dialog.modal-dialog.pr-sheet.pr-action-sheet[open] { height: fit-content; min-he
 }
 .pr-model-list span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pr-model-list small { overflow: hidden; text-overflow: ellipsis; }
+
+
+.pr-native { display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.pr-native .pr-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pr-native button[aria-pressed="true"] { color: var(--accent-primary); border-color: currentColor; }
+.pr-native small { display: block; overflow-wrap: anywhere; margin: 4px 0 8px; }
+.pr-native .pr-source { padding-bottom: 0; }
+.pr-sample { max-height: 30vh; overflow-y: auto; white-space: pre-wrap; padding: 0 12px;
+  background: color-mix(in srgb, var(--accent-primary) 5%, transparent); border-radius: 10px; margin-top: 10px; }

@@ -1,14 +1,12 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { ChevronRight, Circle, CircleCheck, FileText, ListChecks, Pencil, Target, Workflow } from "lucide-react";
 import { Markdown } from "@neko/host-ui";
-import { projectRequestId, type ProjectsClient, type Project, type ProjectChange, type ProjectMessage } from "./projects-client";
+import type { Project, ProjectChange, ProjectMessage } from "./projects-client";
 import { progress, taskLabels, Timestamp } from "./project-shared";
 import { Tracks, monitoringInfo } from "./project-git";
 import type { HostBridge } from "./workbench-bridge";
 
 type WorkProps = {
-  client?: ProjectsClient;
-  refresh?: () => void;
   project: Project;
   bridge?: HostBridge;
   recent?: ProjectMessage[];
@@ -57,7 +55,7 @@ function OverviewMore({ project, recent, checked }: {
   </div>;
 }
 
-export function ProjectWork({ client, refresh, project, bridge, busy, update, recent = [] }: WorkProps) {
+export function ProjectWork({ project, bridge, busy, update, recent = [] }: WorkProps) {
   const { checked, automatic } = monitoringInfo(project.monitoring);
   const inactive = project.status === "paused" || project.status === "archived";
   const decision = !inactive && !!project.blocker;
@@ -78,8 +76,6 @@ export function ProjectWork({ client, refresh, project, bridge, busy, update, re
     </div>
     {(project.stale || !!project.tasks.length) && <section className="pr-section">
       <h3><Workflow aria-hidden />任务 {!project.stale && <small>{project.tasks.length}</small>}</h3>
-      {project.live_input && client && !inactive && !project.stale &&
-        <TaskControls key={project.id} client={client} project={project} refresh={refresh} />}
       {project.tasks.length
         ? <ProjectTasks tasks={project.tasks} render={bridge?.renderSubtasks} />
         : <p className="pr-muted">{project.stale ? "暂时无法读取任务，请刷新项目。" : "还没有安排任务。"}</p>}
@@ -98,36 +94,6 @@ export function ProjectWork({ client, refresh, project, bridge, busy, update, re
     </section>}
     <ProjectDocument project={project} busy={busy} update={update} />
   </section>;
-}
-
-function TaskControls({ client, project, refresh }: { client: ProjectsClient; project: Project; refresh?: () => void }) {
-  const [confirm, setConfirm] = useState<{ key: string; request: string }>();
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  return <>{project.tasks.map(item => {
-    const task = item as { id: number; attempt: number; status: string };
-    if (!task || !Number.isSafeInteger(task.id) || !Number.isSafeInteger(task.attempt) ||
-        !["queued", "running", "waiting_approval", "paused_budget"].includes(task.status)) return null;
-    const key = task.id + "/" + task.attempt;
-    return <div className="pr-line" key={key}>
-      {confirm?.key === key ? <>
-        <span>停止任务 #{task.id} 当前这次执行？已经完成的操作会保留。</span>
-        <button disabled={busy} onClick={async () => {
-          setBusy(true);
-          try {
-            const result = await client.cancelTask(project.id, task.id, task.attempt, confirm.request);
-            setNotice(result.ok ? "已提交停止请求。" : result.error || "任务已变化，请核对进度。");
-            setConfirm(undefined);
-          } catch { setNotice("尚未确认是否已停止，请核对进度。"); }
-          finally { setBusy(false); refresh?.(); }
-        }}>确认停止</button>
-        <button disabled={busy} onClick={() => setConfirm(undefined)}>返回</button>
-      </> : <button disabled={busy} onClick={() => {
-        setNotice("");
-        setConfirm({ key, request: projectRequestId() });
-      }}>停止任务 #{task.id}</button>}
-    </div>;
-  })}{notice && <p role="status">{notice}</p>}</>;
 }
 
 function taskText(value: unknown) {

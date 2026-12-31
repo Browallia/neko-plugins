@@ -10,7 +10,9 @@ OFFLINE = "项目指定模型已下线或不兼容，已保留设置，请重新
 
 def directory():
     try:
-        routes = host.ctx.runtime.available_routes()
+        port = host.ctx.runtime
+        # Older SDKs only expose the general catalog. The executor remains authoritative.
+        routes = getattr(port, "available_owner_routes", port.available_routes)()
     except Exception:
         return None
     if not isinstance(routes, dict):

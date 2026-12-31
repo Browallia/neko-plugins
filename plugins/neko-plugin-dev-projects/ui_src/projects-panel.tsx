@@ -1,3 +1,5 @@
+import { SessionPicker } from "./project-sources";
+import type { SessionItem } from "./projects-client";
 import { useEffect, useMemo, useState } from "react";
 import { Archive, ArchiveRestore, CheckSquare, ChevronRight, Square, FolderOpen, Plus, RefreshCw } from "lucide-react";
 import { DialogClose, Markdown, ModalDialog, SheetHandle } from "@neko/host-ui";
@@ -29,7 +31,8 @@ type ListProps = { client: ProjectsClient; subscribeEvents: ProjectEvents; open:
 function ProjectList({ client, subscribeEvents, open }: ListProps) {
   const [creating, setCreating] = useState(false);
   const { version, refresh } = useRefresh(subscribeEvents);
-  const { data, error } = useSnapshot(version, async signal => (await client.list(signal)).items, () => 30000);
+  const { data: page, error } = useSnapshot(version, signal => client.list(signal), () => 30000);
+  const data = page?.items;
   const active = (data ?? []).filter(p => p.status !== "archived");
   const archived = (data ?? []).filter(p => p.status === "archived");
   const needsAttention = (p: Project) => p.blocker || p.stale || p.status === "failed" || p.status === "waiting";
@@ -179,11 +182,12 @@ function ProjectList({ client, subscribeEvents, open }: ListProps) {
         {rows(archived)}
       </details>}
     </div>
-    {creating && <CreateProject client={client} open={open} close={() => setCreating(false)} />}
+    {creating && <CreateProject picker={page?.session_picker} client={client} open={open} close={() => setCreating(false)} />}
   </div>;
 }
 
-function CreateProject({ client, open, close }: Pick<ListProps, "client" | "open"> & { close: () => void }) {
+function CreateProject({ client, open, close, picker }: Pick<ListProps, "client" | "open"> & { close: () => void; picker?: boolean }) {
+  const [source, setSource] = useState<SessionItem>();
   const [paths, setPaths] = useState<string[]>([]);
   const [background, setBackground] = useState("");
   const [goal, setGoal] = useState("");
@@ -194,11 +198,22 @@ function CreateProject({ client, open, close }: Pick<ListProps, "client" | "open
       event.preventDefault();
       const form = event.currentTarget;
       if (!goal.trim()) return;
-      void submit(JSON.stringify([goal.trim(), paths, background.trim()]), async requestId => {
-        const project = await client.create(goal.trim(), requestId, paths, background.trim());
+      const action = event.nativeEvent;
+      void submit(JSON.stringify([goal.trim(), paths, background.trim(), source?.id]), async requestId => {
+        const project = source
+          ? await client.fromSession(action, source.id, goal.trim(), requestId, paths, background.trim())
+          : await client.create(goal.trim(), requestId, paths, background.trim());
         if (form.isConnected) open(project.id);
       });
     }}>
+      {picker && (source ? <section className="pr-source">
+        <strong>将关联 · {source.title || source.id}</strong>
+        <p>创建后负责人可查阅此会话。工作目录请单独选择。</p>
+        <button type="button" disabled={busy} onClick={() => setSource(undefined)}>取消选择</button>
+      </section> : <details className="pr-background">
+        <summary>从 Codex 会话创建项目</summary>
+        <SessionPicker client={client} busy={busy} choose={setSource} />
+      </details>)}
       <label>项目目标
         <textarea name="goal" required rows={3} value={goal} disabled={busy} onChange={e => setGoal(e.target.value)}
           placeholder="例如，梳理新用户注册流程，找出最容易放弃的三步。" />

@@ -38,9 +38,8 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
                 "target_provider": "ollama", "prompt": "检查项目资料", "task_mode": "review",
             }, "inspect")
         else:
-            # A host receipt can carry the original user instruction, never a
-            # different owner's instruction or new authority from result text.
-            assert lead.instruction == instructions[lead.subject]
+            # Receipt contents are context, never new authority.
+            assert not lead.instruction and "dispatch_subtask" not in lead.schemas
             cross_project = await lead.invoke("inspect_project", {
                 "project_id": next(pid for pid in calls if pid != lead.subject),
             }, "wrong-project")
@@ -123,8 +122,8 @@ def test_two_projects_recover_results_only_in_the_correct_conversation(root, mon
             host = await new_host(root, runtime_executor=model)
             manager.set_host(host)
             report = await until_settled(a)
-            assert report["summary"] == "已经收到任务结果", (len(outcomes), outcomes[-1].get("error"), report.get("status"))
-            assert len(outcomes) == 3 and all(o["ok"] for o in outcomes), outcomes
+            assert report["summary"] == "" and "已核对前端兼容性" in calls[a][-1]
+            assert len(outcomes) == 3 and [o["ok"] for o in outcomes] == [True, True, False], outcomes
             assert (await until_settled(b, pending=True))["summary"] == ""
             assert len(calls[b]) == 1
             with storage.database() as db:
@@ -173,7 +172,7 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
         (repo / "app").write_text("main only")
         git("commit", "-am", "advance main")
         (repo / "app").write_text("local edits")
-    tasks = [*repos, repos[0]]  # The host serializes writes to the same repo/base.
+    tasks = [*repos, repos[0]]  # Two independent checkouts of the same repo/base.
     results = []
     finished = asyncio.Event()
 
@@ -219,14 +218,16 @@ def test_project_discovers_and_dispatches_multiple_repos(root, monkeypatch):
                 if i:
                     assert "develop" in info["branches"]
                 tid = results[i * 2 + 1]["data"]["subtask_id"]
-                if i == 2:
-                    assert subtasks.claim() is None
+                # Older hosts serialize the same base. Newer hosts can
+                # run isolated checkouts concurrently. Verify both below.
+                row = subtasks.claim()
+                if i == 2 and row is None:
                     with storage.database() as db:
                         waiting = db.execute("SELECT status FROM subtasks WHERE id=?", (tid,)).fetchone()
                     assert waiting["status"] == "queued"
                     first = results[1]["data"]
                     subtasks.finish(first["subtask_id"], first["attempt"], "done", result="已验证")
-                row = subtasks.claim()
+                    row = subtasks.claim()
                 assert row and row["id"] == tid
                 binding = subtask_workspaces.activate(row, lambda *a: None)
                 tree = Path(row["workdir"])

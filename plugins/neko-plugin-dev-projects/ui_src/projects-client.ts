@@ -40,9 +40,9 @@ export type Project = {
   tracks: { title: string; note: string; refs: string[]; task_ids: number[] }[];
   criteria: { text: string; evidence: string; verified: boolean }[];
   tasks: unknown[];
-  live_input?: boolean;
-  waiting_for_check?: boolean;
-  checks?: { operation_id: string; execution_id: string; label: string; location: string; message: string; created_at?: string }[];
+  session_picker?: boolean;
+  budget_paused?: boolean;
+  checks?: { message_id: number; label: string; location: string; message: string; created_at?: string }[];
   updated_at: string;
   archived_at?: string;
   workdirs?: string[];
@@ -107,6 +107,10 @@ export function parseProjectHash(hash: string, root = "#projects") {
   }
 }
 
+export type SessionItem = { id: string; title: string; workdir: string; updated_at: number };
+type SessionPage = { items: SessionItem[]; next_offset: number | null };
+type SessionPreview = { messages: { role: string; text: string; truncated?: boolean }[] };
+
 export function createProjectsClient(api: ProjectApi) {
   async function request<T>(path: string, options?: PluginRequest): Promise<T> {
     const response = await api(`plugins/${PROJECT_PLUGIN_ID}/api/projects` + path, options);
@@ -120,13 +124,19 @@ export function createProjectsClient(api: ProjectApi) {
     if (response.status === 204) return undefined as T;
     return response.json();
   }
-  function write<T>(path: string, body: object, method = "POST", userInput?: PluginRequest["userInput"]) {
-    return request<T>(path, { method, ...(userInput && { userInput }), headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  function write<T>(path: string, body: object, method = "POST", interaction: Pick<PluginRequest, "userInput" | "userAction"> = {}) {
+    return request<T>(path, { method, ...interaction, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   }
   return {
-    list: (signal: AbortSignal) => request<{ items: Project[] }>("", { signal }),
+    list: (signal: AbortSignal) => request<{ items: Project[]; session_picker?: boolean }>("", { signal }),
     create: (goal: string, request_id: string, workdirs: string[] = [], document = "") =>
       write<Project>("", { goal, request_id, ...(document ? { document } : {}), ...(workdirs.length ? { workdirs } : {}) }),
+    choices: (userAction: Event, query: string, project_id?: string, offset = 0) =>
+      write<SessionPage>("/session-choices", { query, project_id, offset, request_id: projectRequestId() }, "POST", { userAction }),
+    preview: (userAction: Event, preview: string) =>
+      write<SessionPreview>("/session-choices", { preview, request_id: projectRequestId() }, "POST", { userAction }),
+    fromSession: (userAction: Event, session_id: string, goal: string, request_id: string, workdirs: string[], document: string) =>
+      write<Project>("/from-session", { session_id, goal, request_id, workdirs, document }, "POST", { userAction }),
     history: (id: string, session: string, signal: AbortSignal, before?: number) =>
       request<{ messages: { role: string; text: string; truncated: boolean }[]; next_before?: number }>(
         pathFor(id) + "?codex_session_id=" + encodeURIComponent(session) + (before ? "&before=" + before : ""), { signal }),
@@ -141,10 +151,8 @@ export function createProjectsClient(api: ProjectApi) {
       if (!Number.isSafeInteger(expected_revision) || expected_revision < 1) throw Error("无法读取项目版本，请刷新。");
       return write<Project>(pathFor(id), { expected_revision, ...change }, "PATCH");
     },
-    cancelTask: (id: string, taskId: number, expected_attempt: number, request_id: string) =>
-      write<{ ok: boolean; error?: string }>(pathFor(id) + "/tasks/" + taskId + "/cancel", { request_id, expected_attempt }),
-    review: (id: string, execution_id: string, operation_id: string) =>
-      write<{ reviewed: boolean }>(pathFor(id) + "/operations/review", { execution_id, operation_id }),
+    review: (id: string, messageId: number) =>
+      write<{ reviewed: boolean }>(pathFor(id) + "/messages/" + messageId + "/review", {}),
     stop: (id: string, messageId: number) =>
       write<{ stopping: boolean }>(pathFor(id) + "/messages/" + messageId + "/stop", {}),
     messages(id: string, signal: AbortSignal, before?: number, after?: number) {
@@ -152,7 +160,7 @@ export function createProjectsClient(api: ProjectApi) {
       return request<{ items: ProjectMessage[]; has_more?: boolean }>(pathFor(id) + "/messages" + query, { signal });
     },
     send: (id: string, text: string, request_id: string, userInput?: PluginRequest["userInput"]) =>
-      write<unknown>(pathFor(id) + "/messages", { request_id, text }, "POST", userInput),
+      write<unknown>(pathFor(id) + "/messages", { request_id, text }, "POST", userInput ? { userInput } : {}),
   };
 }
 export type ProjectsClient = ReturnType<typeof createProjectsClient>;

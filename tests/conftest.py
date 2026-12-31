@@ -113,10 +113,3 @@ def mock_outbound(monkeypatch, http, handler, *, dns=None):
 
         # The synchronous bridge runs on a separate worker loop.
         monkeypatch.setattr(type(asyncio.get_running_loop()), "getaddrinfo", lookup)
-
-@pytest.fixture
-def legacy_owner(monkeypatch):
-    """Simulate a host without live_session for clients using bind_session_input."""
-    from neko_plugin_sdk import RuntimeExecutionPort
-
-    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False, raising=False)
