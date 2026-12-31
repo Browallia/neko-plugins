@@ -172,11 +172,17 @@ def priority(event):
     return 0
 
 
-def grouped(events):
-    """One entry per object, ranked by the most relevant update, then recency."""
+def by_ref(events):
+    """Group by full object identity, preserving first occurrence and row order."""
     groups = {}
     for row in events:
-        groups.setdefault(item_key(row["ref_key"]), []).append(row)
+        groups.setdefault(row["ref_key"], []).append(row)
+    return groups
+
+
+def grouped(events):
+    """One entry per object, ranked by the most relevant update, then recency."""
+    groups = {item_key(ref): rows for ref, rows in by_ref(events).items()}
 
     def rank(key):
         best = preview(groups[key])
@@ -202,11 +208,15 @@ def snapshot_facts(snap):
 
 
 def analysis(events):
-    """Keep each notification and its source together, even for the same issue."""
+    """Build a bounded analysis payload for exactly one Git object."""
+    ref = describe(events[0])
+    if any(row["ref_key"] != events[0]["ref_key"] for row in events):
+        raise ValueError("Git inbox analysis requires one ref_key")
+    key = ref["key"]
+    context_refs = [key] if ref["kind"] == "mr" and len(key) <= 512 else []
     facts = []
-    context_refs = []
     # Leave room for the host's JSON envelope and redaction within 64 KiB.
-    budget = 60 * 1024
+    budget = 60 * 1024 - len(json.dumps(context_refs, ensure_ascii=False).encode())
     for event in events:
         ref, payload = describe(event), event["payload"]
         quote = excerpt(payload, INBOX_EXCERPT_LIMIT + 1)
@@ -218,24 +228,19 @@ def analysis(events):
             excerpt_truncated=bool(payload.get("excerpt_truncated") or len(quote) > INBOX_EXCERPT_LIMIT),
             url=notification_url(ref, payload), current=event.get("current", {"state": "unknown"}),
         )
-        key = fact["ref_key"] if fact["kind"] == "mr" and len(fact["ref_key"]) <= 512 else None
-        new_ref = key and key not in context_refs
-        budget -= len(json.dumps(fact, ensure_ascii=False).encode()) + (len(key.encode()) + 8 if new_ref else 0) + 2
+        budget -= len(json.dumps(fact, ensure_ascii=False).encode()) + 2
         if facts and budget < 0:
             break
         facts.append(fact)
-        if new_ref:
-            context_refs.append(key)
     count = len(facts)
-    objects = len({row["ref_key"] for row in facts})
     context = {}
-    if objects == 1 and context_refs:
+    if context_refs:
         current = facts[0]["current"]
         if current.get("head_sha") and current.get("head_repo"):
-            context["review_context"] = {"reference": context_refs[0], "head_sha": current["head_sha"],
-                                         "head_repo": current["head_repo"], "author": current["author"]}
+            context["review_context"] = {"reference": key, "head_sha": current["head_sha"],
+                                         "head_repo": current["head_repo"], "author": current.get("author", "")}
     return dict(
-        title=f"Git 新动态 · {objects} 项",
+        title="Git 新动态 · 1 项",
         summary=f"收到 {count} 条未关联会话的 Git 通知。标题和正文摘录来自外部，原文链接随附。",
         facts=dict(count=count, events=facts, context_refs=context_refs, **context),
     )

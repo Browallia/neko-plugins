@@ -32,6 +32,7 @@ from .forge.sensor import (
     _tag,
     event_action,
     format_leader_batch,
+    stale_direct_notification,
 )
 from .forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _clean_host
 from .forge.store import ForgeStore
@@ -306,8 +307,18 @@ class ForgeCollabPlugin(PluginBase):
             watch = await asyncio.to_thread(self.store.find_watch, events[0]["ref_key"])
             if not watch or watch["target_id"] != target_id:
                 return False
+            ref = WorkRef.parse(watch["ref_key"])
             merge_only = watch["intent"] == "dependency"
-            matched = [e for e in events if not merge_only or e["kind"] == "mr_merged"]
+            matched = [
+                e for e in events
+                if (not merge_only or e["kind"] == "mr_merged")
+                and not (e["ref_key"] == ref.key and e["kind"] == "inbox_item"
+                         and stale_direct_notification(ref.kind, e["payload"].get("action", ""), watch["last_state"],
+                                                       object_only=e["payload"].get("object_only", False)))
+            ]
+            # A request queued before the terminal poll must not upgrade its state edge to analysis.
+            if stale := set(event_keys) - {e["event_key"] for e in matched}:
+                await asyncio.to_thread(self.store.mark_done, sorted(stale), target_id=target_id)
             mode = watch["follow_mode"]
             analyze_batch = False
             if mode in ("analyze", "continuous"):
@@ -323,7 +334,6 @@ class ForgeCollabPlugin(PluginBase):
                     await asyncio.to_thread(self.store.mark_done, ignored, target_id=target_id)
                 matched = kept
             if matched:
-                ref = WorkRef.parse(watch["ref_key"])
                 link = f"[{_tag(ref)}]({ref.web_url})"
                 prefix = link if len(link) <= 300 else _tag(ref)
                 summary = (prefix + " · " + " / ".join(safe_text(e["summary"]) for e in matched))[:500]
@@ -604,11 +614,22 @@ class ForgeCollabPlugin(PluginBase):
 
         return dict(zip(keys, await asyncio.gather(*(current(k) for k in keys)), strict=True))
 
-    async def _filter_object_mentions(self, fresh):
-        keys = {e["ref_key"] for e in fresh if e["payload"].get("object_only")}
-        snapshots = await self._inbox_snapshots(keys)
-        stale = {e["event_key"] for e in fresh if e["payload"].get("object_only")
-                 and snapshots[e["ref_key"]]["state"] in ("merged", "closed")}
+    @staticmethod
+    def _needs_terminal_check(event):
+        payload = event["payload"]
+        return payload.get("object_only") or payload.get("action") == "review_requested"
+
+    async def _filter_terminal_notifications(self, fresh):
+        snapshots = await self._inbox_snapshots({e["ref_key"] for e in fresh if self._needs_terminal_check(e)})
+        stale = set()
+        for event in fresh:
+            if not self._needs_terminal_check(event):
+                continue
+            payload = event["payload"]
+            ref = WorkRef.parse(event["ref_key"])
+            if stale_direct_notification(ref.kind, payload.get("action", ""), snapshots[ref.key]["state"],
+                                         object_only=payload.get("object_only", False)):
+                stale.add(event["event_key"])
         if stale:
             await asyncio.to_thread(self.store.dismiss_unassigned, sorted(stale))
             fresh = [e for e in fresh if e["event_key"] not in stale]
@@ -687,7 +708,7 @@ class ForgeCollabPlugin(PluginBase):
         # Keep one match request and at most twelve status lookups per poll.
         # Later objects stay unseen until a subsequent poll can match them.
         keys = list(dict.fromkeys(e["ref_key"] for e in fresh))[:inbox.ANALYSIS_BATCH_SIZE]
-        fresh, snapshots = await self._filter_object_mentions([e for e in fresh if e["ref_key"] in keys])
+        fresh, snapshots = await self._filter_terminal_notifications([e for e in fresh if e["ref_key"] in keys])
         fresh = await self._filter_github_self_activity(fresh, snapshots, seen)
         if not fresh:
             return []
@@ -719,15 +740,18 @@ class ForgeCollabPlugin(PluginBase):
         return True
 
     def _analyze_unassigned(self, analyze, fresh, seen):
-        while fresh:
-            data = inbox.analysis(fresh[:inbox.ANALYSIS_BATCH_SIZE])
-            batch = [e["event_key"] for e in fresh[:data["facts"]["count"]]]
-            identity = hashlib.sha256(json.dumps(sorted(batch)).encode()).hexdigest()
-            pending = dict(key=f"inbox:{identity}", members=batch, data=data)
-            self.store.set_meta("inbox_analyzing", json.dumps(pending))
-            if not self._submit_analysis(analyze, pending, seen):
-                return
-            fresh = fresh[len(batch):]
+        for rows in inbox.by_ref(fresh).values():
+            offset = 0
+            while offset < len(rows):
+                data = inbox.analysis(rows[offset:offset + inbox.ANALYSIS_BATCH_SIZE])
+                end = offset + data["facts"]["count"]
+                batch = [e["event_key"] for e in rows[offset:end]]
+                identity = hashlib.sha256(json.dumps(sorted(batch)).encode()).hexdigest()
+                pending = dict(key=f"inbox:{identity}", members=batch, data=data)
+                self.store.set_meta("inbox_analyzing", json.dumps(pending))
+                if not self._submit_analysis(analyze, pending, seen):
+                    return
+                offset = end
 
     async def _publish_unassigned(self, events, *, manual=False):
         """Analyze new direct notifications without consuming the manual inbox."""
@@ -758,15 +782,15 @@ class ForgeCollabPlugin(PluginBase):
                 else:
                     await asyncio.to_thread(self.store.set_meta, "inbox_seen", json.dumps(sorted(seen)))
                 return
-            # Older hosts still need to distinguish body mentions from terminal updates.
-            object_refs = list(dict.fromkeys(e["ref_key"] for e in fresh if e["payload"].get("object_only")))
+            # Older hosts also suppress stale review requests and object-only mentions.
+            object_refs = list(dict.fromkeys(e["ref_key"] for e in fresh if self._needs_terminal_check(e)))
             deferred = set(object_refs[inbox.ANALYSIS_BATCH_SIZE:])
             if deferred:
                 deferred_keys = {e["event_key"] for e in fresh
-                                 if e["payload"].get("object_only") and e["ref_key"] in deferred}
+                                 if self._needs_terminal_check(e) and e["ref_key"] in deferred}
                 keys = [key for key in keys if key not in deferred_keys]
                 fresh = [e for e in fresh if e["event_key"] not in deferred_keys]
-            fresh, _ = await self._filter_object_mentions(fresh)
+            fresh, _ = await self._filter_terminal_notifications(fresh)
         if fresh:
             title, summary = inbox.digest(fresh)
             if not await asyncio.to_thread(

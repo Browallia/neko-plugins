@@ -1986,12 +1986,14 @@ async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch,
 
         assert (await git.sensor.poll_once())["ok"]
         assert (await git.sensor.poll_once())["ok"]
-        skip = case.startswith("own_") or case == "deleted_fork"
+        terminal = case in ("merged", "closed")
+        skip = case.startswith("own_") or case == "deleted_fork" or terminal
         assert len(analyzer.calls) == match.call_count == (1 if skip else 2)
-        assert set(json.loads(git.store.get_meta("inbox_seen"))) == {
-            f"inbox:github:github.com:42@{previous}", f"inbox:github:github.com:42@{updated}",
-        }
-        assert len(git.store.unassigned_events()) == 2  # Silence doesn't remove manual inbox history.
+        expected = {f"inbox:github:github.com:42@{previous}"}
+        if not terminal:
+            expected.add(f"inbox:github:github.com:42@{updated}")
+        assert set(json.loads(git.store.get_meta("inbox_seen"))) == expected
+        assert len(git.store.unassigned_events()) == (1 if terminal else 2)
         if not skip:
             current = analyzer.calls[-1][-1]["events"][0]["current"]
             if case == "login_changed":
@@ -1999,8 +2001,6 @@ async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch,
             else:
                 assert current["head_changed"] is (case == "head_changed")
             assert current["head_sha"] == state["head"]
-            if case in ("closed", "merged"):
-                assert current["state"] == case
             if case not in ("activity_denied", "invalid_edit_timestamp"):
                 assert current["latest_activity_author"] == ("teammate" if case == "foreign_reply" else state["login"].lower())
             if case == "object_mention":
@@ -2111,7 +2111,12 @@ async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root
         src = FakeSource()
         git.sensor.source = src
         ref = WorkRef("gitlab", src.host, "org/app", "mr", 33)
+        second_ref = replace(ref, iid=34)
+        third_ref = replace(ref, repo="org/other")
         stamp = "2026-12-29T00:00:00Z"
+        for i, item in enumerate((ref, second_ref, third_ref), 1):
+            src.items[item.key] = ItemSnapshot(item, f"MR {i}", "opened", stamp,
+                                               head_sha=str(i) * 40, head_repo=f"fork-{i}/app", author=f"opener-{i}")
         old = InboxEntry("old", "mentioned", ref, "bob", "旧消息", "历史", stamp)
         src.inbox = [old]
         await git.sensor.poll_once()
@@ -2125,28 +2130,37 @@ async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root
             mention, mention, replace(old, inbox_id="2", action="assigned", author="Alice"),
             replace(old, inbox_id="3", action="build_failed"),
             replace(old, inbox_id="4", action="unmergeable"),
+            replace(mention, inbox_id="6", action="assigned", ref=second_ref, body="新指派"),
+            replace(mention, inbox_id="7", action="review_requested", ref=third_ref, body="另一个仓库"),
             replace(mention, inbox_id="5", action="review_requested", body="请核查", url=ref.web_url),
-            replace(mention, inbox_id="6", action="assigned", ref=replace(ref, iid=34), body="新指派"),
         ]
         await git.sensor.poll_once(manual=True)
         await git.sensor.poll_once()
-        (key, revision, title, summary, facts), = receiver.calls
-        assert key and revision == 1 and "2 项" in title and "3 条" in summary
-        assert facts["count"] == 3
-        first, second, third = facts["events"]
-        assert [e["action"] for e in facts["events"]] == ["mentioned", "review_requested", "assigned"]
+        assert len(receiver.calls) == len({call[0] for call in receiver.calls}) == 3
+        for i, (item, (_, revision, title, summary, facts)) in enumerate(
+            zip((ref, second_ref, third_ref), receiver.calls, strict=True), 1
+        ):
+            count = 2 if i == 1 else 1
+            assert revision == 1 and "1 项" in title and f"{count} 条" in summary
+            assert facts["count"] == count
+            assert {e["ref_key"] for e in facts["events"]} == {item.key}
+            assert facts["context_refs"] == [item.key]
+            assert facts["review_context"] == dict(reference=item.key, head_sha=str(i) * 40,
+                                                   head_repo=f"fork-{i}/app", author=f"opener-{i}")
+        first, second = receiver.calls[0][-1]["events"]
+        assert [first["action"], second["action"]] == ["mentioned", "review_requested"]
         assert first["ref_key"] == ref.key and first["url"] == ref.web_url + "#note_123"
         assert first["author"] == "@bob" and first["created_at"] == stamp and first["branch"] == "fix/tests"
         assert first["title"] == "范围" and "只改测试" in first["excerpt"] and first["excerpt_truncated"]
         assert second["excerpt"] == "请核查" and not second["excerpt_truncated"]
-        assert third["iid"] == 34
+        assert receiver.calls[1][-1]["events"][0]["action"] == "assigned"
         assert not any(s in json.dumps(receiver.calls, ensure_ascii=False) for s in ("bad.invalid", "private", "历史"))
-        assert not git._inbox_cards() and git.store.counts()["unassigned"] == 6
+        assert not git._inbox_cards() and git.store.counts()["unassigned"] == 7
         assert all(e["status"] == "pending" and not e["attempts"] for e in git.store.unassigned_events())
         with storage.database() as db:
             assert not db.execute("SELECT 1 FROM attention_items WHERE plugin_id=?", (FORGE,)).fetchall()
         assert (await git.open_inbox()).ok and git._inbox_cards()
-        assert len(receiver.calls) == 1
+        assert len(receiver.calls) == 3
     finally:
         await host.close()
 
@@ -2194,14 +2208,21 @@ async def test_inbox_analysis_retries_only_unaccepted_part_of_burst(root, monkey
         receiver = FakeAnalyze(True, False, True)
         monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
         ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 1)
-        git.store.enqueue_events([notice(ref, f"e{i}") for i in range(ANALYSIS_BATCH_SIZE + 1)])
+        second, third = replace(ref, iid=2), replace(ref, iid=3)
+        git.sensor.source = FakeSource()
+        git.store.enqueue_events([notice(ref, f"e{i}") for i in range(ANALYSIS_BATCH_SIZE)]
+                                 + [notice(second, "second"), notice(third, "third")])
         await git.sensor._dispatch_pending()
         assert len(json.loads(git.store.get_meta("inbox_seen"))) == ANALYSIS_BATCH_SIZE
+        await git.on_load()
+        git.sensor.source = FakeSource()
         await git.sensor._dispatch_pending()
         await git.sensor._dispatch_pending()
-        accepted, failed, retried = receiver.calls
+        accepted, failed, retried, deferred = receiver.calls
         assert accepted[-1]["count"] == ANALYSIS_BATCH_SIZE
         assert failed == retried and retried[-1]["count"] == 1
+        assert retried[-1]["context_refs"] == [second.key]
+        assert deferred[-1]["context_refs"] == [third.key]
     finally:
         await host.close()
 
@@ -2220,9 +2241,11 @@ async def test_inbox_analysis_fits_host_budget_and_persists_once(root, monkeypat
         if not callable(getattr(git.ctx.attention, "analyze", None)):
             pytest.skip("宿主仅支持旧版提醒")
         ref = WorkRef("gitlab", FakeSource.host, "org/app", "mr", 1)
-        events = [notice(replace(ref, iid=i + 1), f"e{i}") for i in range(ANALYSIS_BATCH_SIZE)]
+        git.sensor.source = FakeSource()
+        events = [notice(ref, f"e{i}") for i in range(ANALYSIS_BATCH_SIZE)]
         for event in events:
-            event.payload.update(title="文" * 160, source_branch="名" * 150, excerpt="🐈" * 1200)
+            event.payload.update(title="文" * 160, source_branch="名" * 150, excerpt="🐈" * 1200,
+                                 url=ref.web_url + f"#note_{event.event_key[1:]}")
         git.store.enqueue_events(events)
         await git.sensor._dispatch_pending()
         # Simulate losing the local checkpoint after host acceptance.
@@ -2233,7 +2256,8 @@ async def test_inbox_analysis_fits_host_budget_and_persists_once(root, monkeypat
         assert len(rows) == 2 and all(row["level"] == "analysis" for row in rows)
         assert all(len(row["payload_json"].encode()) <= 65536 for row in rows)
         facts = [json.loads(row["payload_json"])["facts"] for row in rows]
-        assert [e["iid"] for batch in facts for e in batch["events"]] == list(range(1, len(events) + 1))
+        assert all(batch["context_refs"] == [ref.key] for batch in facts)
+        assert [e["url"] for batch in facts for e in batch["events"]] == [e.payload["url"] for e in events]
     finally:
         await host.close()
 
@@ -3098,12 +3122,15 @@ async def test_unassigned_object_mentions_only_suppress_terminal_items(root, mon
             ("issues", "open", True, "New issue"), ("pulls", "open", True, "New pull request"),
             ("pulls", "merged", True, "Merged pull request"), ("issues", "closed", True, "Closed issue"),
             ("issues", "closed", False, "New comment on closed issue"),
+            ("pulls", "merged", False, "Stale review on merged PR"),
+            ("pulls", "closed", False, "Stale review on closed PR"),
         ], 1):
             url = f"https://api.github.com/repos/org/app/{segment}/{i}"
             objects[url] = {"title": title, "state": "closed" if state == "merged" else state,
                             "merged_at": "2026-01-01T00:00:00Z" if state == "merged" else None,
                             "body": "Please take a look, @alice."}
-            notifications.append({"id": i, "reason": "mention", "repository": {"full_name": "org/app"},
+            notifications.append({"id": i, "reason": "review_requested" if i >= 6 else "mention",
+                                  "repository": {"full_name": "org/app"},
                                   "subject": {"type": "Issue" if segment == "issues" else "PullRequest",
                                               "title": title, "url": url,
                                               "latest_comment_url": url if object_only else url + "/comments/1"}})
@@ -3123,8 +3150,8 @@ async def test_unassigned_object_mentions_only_suppress_terminal_items(root, mon
         assert [WorkRef.parse(e["ref_key"]).iid for e in git.store.unassigned_events()] == [1, 2, 5]
         if analysis:
             assert matched == [1, 2, 5] and not notify.called
-            (call,) = analyze.calls
-            events = call[-1]["events"]
+            assert all(call[-1]["count"] == 1 for call in analyze.calls)
+            events = [call[-1]["events"][0] for call in analyze.calls]
             assert [e["iid"] for e in events] == matched
             assert all(e["action"] == "mention" and "@alice" in e["current"]["body"] for e in events)
         else:
@@ -3133,7 +3160,8 @@ async def test_unassigned_object_mentions_only_suppress_terminal_items(root, mon
             summary = notify.call_args.kwargs["summary"]
             assert all(title in summary for title in ("New issue", "New pull request", "New comment on closed issue"))
             assert "Merged pull request" not in summary and "Closed issue" not in summary
-        assert sum(url in objects for url, _ in http.calls) == (5 if analysis else 4)
+            assert "Stale review" not in summary
+        assert sum(url in objects for url, _ in http.calls) == (7 if analysis else 6)
     finally:
         await host.close()
 
@@ -3181,6 +3209,53 @@ async def test_opaque_inbox_mention_depends_on_poll_completeness(tmp_path, forge
         src.fetch_reviews_since = fail
     assert (await sensor.poll_once())["new_events"] == len(expected)
     assert [e["kind"] for e in store.pending_events()] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state, kind, title", [
+    ("merged", "mr_merged", "合并请求已合入"),
+    ("closed", "item_closed", "已关闭"),
+    ("opened", "inbox_item", None),
+])
+async def test_follow_review_request_uses_current_pr_state(root, monkeypatch, state, kind, title):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        src = FakeSource()
+        git.sensor.source = src
+        analyze, notify = FakeAnalyze(), Mock(side_effect=[False, True])
+        monkeypatch.setattr(git.ctx.attention, "analyze", analyze, raising=False)
+        monkeypatch.setattr(git.ctx.attention, "upsert", notify)
+        ref = WorkRef("gitlab", src.host, "org/app", "mr", 7)
+        target = "notify:7"
+        src.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", author="bob")
+        await git.sensor.bind(target, ref, follow_mode="analyze")
+        await git.sensor.poll_once()
+        # A genuine open request can still lack author/body (e.g. GitHub notifications).
+        src.inbox = [InboxEntry("1", "review_requested", ref, "", "PR", "", "2")]
+        src.items[ref.key] = replace(src.items[ref.key], state=state, updated_at="2")
+        if state != "opened":
+            # Simulate a stale request already queued by an older poll/version.
+            git.store.enqueue_events([replace(notice(ref, "queued"), target_id=target)])
+            async def unreadable_notes(*args, **kwargs):
+                raise PluginHttpError("No notes access")
+            src.fetch_notes_since = unreadable_notes
+
+        assert (await git.sensor.poll_once())["new_events"] == 1
+        if state == "opened":
+            assert not notify.called
+            (call,) = analyze.calls
+            assert call[-1]["context_refs"] == [ref.key]
+        else:
+            assert not analyze.calls
+            assert [event["kind"] for event in git.store.pending_events()] == [kind]
+            await git.sensor._dispatch_pending(immediate=target)
+            first, retry = notify.call_args_list
+            assert first == retry
+            assert retry.kwargs["title"] == title and "请求" not in retry.kwargs["summary"]
+        assert not git.store.pending_events()
+    finally:
+        await host.close()
 
 
 @pytest.mark.anyio

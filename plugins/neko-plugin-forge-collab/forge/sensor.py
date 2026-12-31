@@ -115,6 +115,12 @@ ACTION_DEFAULTS = {
 }
 
 
+def stale_direct_notification(kind: str, action: str, state: str, *, object_only: bool = False) -> bool:
+    return state in ("merged", "closed") and (
+        (kind == "mr" and action == "review_requested") or (object_only and action in _MENTIONS)
+    )
+
+
 def event_action(event: dict[str, Any]) -> str | None:
     match event["kind"]:
         case "mr_merged":
@@ -596,11 +602,13 @@ class ForgeSensor:
                     continue
                 if entry.action not in _DIRECT | _ATTENTION:
                     continue
-                # A thread can retain its mention reason after unrelated activity.
-                if entry.action in _MENTIONS and (
-                    (entry.object_only and watch["last_state"] in ("merged", "closed"))
-                    or (not entry.author and not entry.body and entry.ref.key in complete_watches)
-                ):
+                # A thread can retain its review/mention reason after it closes.
+                if stale_direct_notification(entry.ref.kind, entry.action, watch["last_state"],
+                                             object_only=entry.object_only):
+                    continue
+                # Unlike mentions, genuine review requests can be opaque even on an open PR.
+                if (entry.action in _MENTIONS and not entry.author and not entry.body
+                        and entry.ref.key in complete_watches):
                     continue
                 if watch["intent"] == "mention_only":
                     if entry.action not in _MENTIONS:
