@@ -205,12 +205,90 @@ def _comment_rows(rows, ref, budget, token, *, body_limit, all_pages):
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _BUILD_FILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "*.lock", "*.min.js", "*.min.css",
                 "*.map", "*.zip", "*.gz", "*.tar", "*.tgz", "*.jar", "*.7z", "*.wasm", "*.pdf", "*.png", "*.jpg")
+_BOUNDARY_WORDS = frozenset("""
+    acl api approval approvals auth authentication authorization authn authz credential credentials
+    iam manifest manifests migration migrations oauth oauth2 permission permissions persistence
+    policy policies protocol protocols rbac safety schema schemas sdk secret secrets security
+    storage version versions
+""".split())
+_BUILD_CONFIG = frozenset("""
+    cmakelists.txt dockerfile go.mod makefile meson.build package.json plugin.json
+    pom.xml pyproject.toml setup.cfg setup.py cargo.toml gemfile build.gradle
+    build.gradle.kts settings.gradle settings.gradle.kts
+""".split())
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _base_sha(value, token):
+    # Never make a truncated hash, branch or user-supplied context into a pin.
+    if isinstance(value, str) and _SHA.fullmatch(value) and _evidence_text(value, token) == value:
+        return value
+    return ""
 
 
 def _skip_patch(path):
     parts = path.lower().split("/")
     return (any(part in {"dist", "build", "node_modules", "target", "__pycache__"} for part in parts[:-1])
             or any(fnmatch.fnmatchcase(parts[-1], pattern) for pattern in _BUILD_FILES))
+
+
+def _diff_tier(path: str) -> int:
+    parts = path.lower().split("/")
+    name = parts[-1]
+    if _skip_patch(path) or name.endswith((".md", ".rst")):
+        return 3
+    if (any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in parts[:-1])
+            or re.search(r"^(?:test_|conftest\.)|[._-](?:test|spec)\.", name)):
+        return 2
+    # Split identifiers rather than matching substrings ('author' is not 'auth').
+    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", path).lower())
+    if (name in _BUILD_CONFIG or name.startswith(("dockerfile.", "requirements", "tsconfig.",
+                                                  "vite.config.", "webpack.config.", "rollup.config."))
+            or _BOUNDARY_WORDS.intersection(words)):
+        return 0
+    return 1
+
+
+def _review_patches(candidates, key, previous_key, patch_key, token, *, expanded):
+    tiers = {str(tier): dict(eligible=0, included=0, partial=0, omitted=0) for tier in range(4)}
+    eligible = []
+    index_only = 0
+    for row in candidates or []:
+        path = row.get(key) or row.get(previous_key) or ""
+        previous = row.get(previous_key)
+        if not isinstance(path, str) or not path:
+            continue
+        if _skip_patch(path):
+            index_only += 1
+        elif isinstance(row.get(patch_key), str) and row[patch_key]:
+            tier = _diff_tier(path)
+            if isinstance(previous, str) and previous and previous != path:
+                tier = min(tier, _diff_tier(previous))
+            eligible.append((tier, path, row[patch_key]))
+            tiers[str(tier)]["eligible"] += 1
+
+    patches = []
+    budget = 180 * 1024 if expanded else 12000
+    # Stable within a tier; consider all fetched pages before spending patch budget.
+    for tier, raw_path, raw_patch in sorted(eligible, key=lambda entry: entry[0]):
+        counts = tiers[str(tier)]
+        path = _bounded_text(raw_path, 360, token)
+        remaining = budget - _evidence_size({"path": path, "patch": ""}) - 2
+        if remaining < 64:
+            break
+        full_patch = _evidence_text(raw_patch, token)
+        patch = _fit_text(full_patch, min(remaining, 32000 if expanded else 4200))
+        item = {"path": path, "patch": patch}
+        budget -= _evidence_size(item) + 2
+        patches.append(item)
+        counts["included"] += 1
+        counts["partial"] += patch != full_patch
+    for counts in tiers.values():
+        counts["omitted"] = counts["eligible"] - counts["included"]
+    return patches, tiers, index_only
 
 
 def _last_page(headers):
@@ -237,7 +315,7 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
     # Older hosts drop an entire response above 32 KiB; keep their excerpts compact.
     expanded = context is not None
     async with asyncio.timeout(5):
-        snap = await source.fetch_item(ref, **({"checks": False} if github else {}))
+        snap = await source.fetch_item(ref, **({"checks": False} if github else {"project_metadata": True}))
     sha = snap.head_sha
     commit_root = f"repos/{ref.repo}/commits/{sha}"
 
@@ -310,22 +388,9 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
 
     files, (increment, scope), ci, *comments = await asyncio.gather(
         file_pages(), delta(), checks(), *(latest(path) for path in comment_paths.values()))
-    key = "filename" if github else "new_path"
-    patch_key = "patch" if github else "diff"
     candidates = increment if increment is not None else files
-    patches = []
-    budget = 180 * 1024 if expanded else 12000
-    for row in sorted(candidates or [], key=lambda r: str(r.get(key, "")).lower().endswith((".md", ".rst"))):
-        if _skip_patch(str(row.get(key, ""))) or not row.get(patch_key):
-            continue
-        path = text(row.get(key), 360)
-        remaining = budget - _evidence_size({"path": path, "patch": ""}) - 2
-        if remaining < 64:
-            break
-        patch = text(row[patch_key], min(remaining, 32000 if expanded else 4200))
-        item = {"path": path, "patch": patch}
-        budget -= _evidence_size(item) + 2
-        patches.append(item)
+    file_keys = ("filename", "previous_filename", "patch") if github else ("new_path", "old_path", "diff")
+    patches, tiers, index_only = _review_patches(candidates, *file_keys, source._token, expanded=expanded)
     index = []
     legacy_index_budget = 5000
     for row in files or []:
@@ -348,6 +413,7 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
             "ref": text(ref.key, 512), "url": text(ref.web_url, 720), "title": text(snap.title, 300),
             "head_repo": text(snap.head_repo, 200), "author": text(snap.author, 128), "state": text(snap.state, 32),
             "head": text(snap.head_branch, 160), "base": text(snap.base_branch, 160),
+            "base_sha": snap.base_sha, "default_branch": text(snap.default_branch, 160), "private": snap.private,
             "head_sha": text(sha, 64), "diff_stat": snap.diff_stat(), "body": text(snap.body, 1400),
             "merged_at": text(snap.merged_at, 64), "updated_at": text(snap.updated_at, 64),
         },
@@ -358,7 +424,10 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
         "coverage": {"diff_scope": scope, "from": text((context or {}).get("prev_sha"), 64) if scope == "compare" else None,
                      "indexed": len(index), "index_complete": len(index) == snap.changed_files if files is not None else False,
                      "patched": len(patches), "comments": comment_coverage,
-                     "note": "Bounded excerpts. Generated files are index-only; absent or partial patches are not proof of no change."},
+                     "diff_tiers": tiers, "generated_index_only": index_only,
+                     "note": "Fetched patches prioritized by tier: 0 boundary, 1 source, 2 tests, 3 docs. "
+                             "Tier counts cover eligible fetched patches; generated files are index-only. "
+                             "Absent or partial patches are not proof of no change."},
     }
 
 
@@ -487,10 +556,21 @@ class GitLabSource:
             )
         return entries
 
-    async def fetch_item(self, ref: WorkRef) -> ItemSnapshot:
+    async def fetch_item(self, ref: WorkRef, *, project_metadata: bool = False) -> ItemSnapshot:
         encoded = _project_path(ref.repo)
         seg = "merge_requests" if ref.kind == "mr" else "issues"
-        data, _ = await self._get(f"projects/{encoded}/{seg}/{ref.iid}")
+        path = f"projects/{encoded}/{seg}/{ref.iid}"
+        project = {}
+        if project_metadata and ref.kind == "mr":
+            # Enrich reviews only; don't add a project request on every polling tick.
+            # Use the configured target project path, never the source project or MR text.
+            (data, _), (project_data, _) = await asyncio.gather(
+                self._get(path), _optional(self, f"projects/{encoded}"),
+            )
+            project = _object(project_data)
+        else:
+            data, _ = await self._get(path)
+        visibility = project.get("visibility")
         pipe = data.get("head_pipeline") or data.get("pipeline") or {}
         merge_status = str(data.get("merge_status") or "")
         detailed = str(data.get("detailed_merge_status") or "")
@@ -522,6 +602,10 @@ class GitLabSource:
             project_id=data.get("project_id") if isinstance(data.get("project_id"), int) else None,
             head_branch=str(data.get("source_branch") or ""),
             base_branch=str(data.get("target_branch") or ""),
+            # GitLab calls the merge base base_sha and the target commit start_sha.
+            base_sha=_base_sha(_object(data.get("diff_refs")).get("start_sha"), self._token),
+            default_branch=project["default_branch"] if isinstance(project.get("default_branch"), str) else "",
+            private=visibility != "public" if isinstance(visibility, str) and visibility else None,
             # GitLab can return e.g. "1000+"; do not report it as an exact count.
             additions=data.get("additions"),
             deletions=data.get("deletions"),
@@ -762,6 +846,9 @@ class GitHubSource:
         if state == "open":
             state = "opened"
         head = data.get("head") or {}
+        base = _object(data.get("base"))
+        base_repo = _object(base.get("repo"))
+        private = base_repo.get("private")
         mergeable_state = str(data.get("mergeable_state") or "")
         unmergeable = data.get("mergeable") is False or mergeable_state == "dirty"
         sha = _evidence_text(head.get("sha") or "", self._token)
@@ -789,7 +876,10 @@ class GitHubSource:
             head_sha=sha,
             head_branch=str(head.get("ref") or ""),
             head_repo=str((head.get("repo") or {}).get("full_name") or "") if self.base_url == "https://api.github.com" else "",
-            base_branch=str((data.get("base") or {}).get("ref") or ""),
+            base_branch=str(base.get("ref") or ""),
+            base_sha=_base_sha(base.get("sha"), self._token),
+            default_branch=base_repo["default_branch"] if isinstance(base_repo.get("default_branch"), str) else "",
+            private=private if isinstance(private, bool) else None,
             additions=data.get("additions"),
             deletions=data.get("deletions"),
             changed_files=data.get("changed_files"),

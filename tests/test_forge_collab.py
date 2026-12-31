@@ -25,7 +25,13 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from forge.inbox import item_key  # noqa: E402
 from forge.sensor import DEFAULT_BOTS, ForgeSensor  # noqa: E402
-from forge.sources import AiOrgPresence, GitHubSource, GitLabSource, _evidence_size  # noqa: E402
+from forge.sources import (  # noqa: E402
+    AiOrgPresence,
+    GitHubSource,
+    GitLabSource,
+    _diff_tier,
+    _evidence_size,
+)
 from forge.store import ForgeStore  # noqa: E402
 from forge.types import (  # noqa: E402
     ForgeEvent,
@@ -2957,13 +2963,15 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
             head = {"head": {"sha": "abc"}, "state": "open"}  # must not request checks
         else:
             source_type, endpoint, path = GitLabSource, "https://gitlab.example.com", "/api/v4/projects/org%2Fapp/merge_requests/7"
-            files_path, file_name, patch_field, expected_calls = path + "/diffs", "new_path", "diff", 3
+            files_path, file_name, patch_field, expected_calls = path + "/diffs", "new_path", "diff", 4
             head = {"sha": "abc"}
 
         def handler(url, kwargs):
             assert url.startswith(endpoint + "/") and kwargs["follow_redirects"] is False
             if url == endpoint + path:
                 return FakeResponse(200, {"title": "PR", **head})
+            if forge == "gitlab" and url == endpoint + "/api/v4/projects/org%2Fapp":
+                return FakeResponse(403)
             assert kwargs["params"] == {"page": 1, "per_page": 20}
             if url == endpoint + files_path:
                 return FakeResponse(200, [{file_name: f"file-{i}", patch_field: token + "\n" + "<文>" * 6000}
@@ -2978,6 +2986,7 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
         ref = WorkRef(forge, source.host, "org/app", "mr", 7)
         result = await git.fetch_event_context(ref.key)
         assert result["metadata"]["ref"] == ref.key and result["metadata"]["head_sha"] == "abc"
+        assert result["metadata"]["private"] is None and result["metadata"]["base_sha"] == ""
         assert result["files"][0]["path"] == "file-0" and len(result["files"]) == 20
         assert len(result["diff"]) < len(result["files"])
         assert len(result["diff"][0]["patch"].encode()) <= 4200
@@ -2995,6 +3004,135 @@ async def test_review_context_only_configured_gets_and_bounded_data(root, forge)
         assert all("fetch_event_context" not in tool["name"] for tool in host.get(FORGE).manifest["tools"])
     finally:
         await host.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+@pytest.mark.parametrize("visibility,expected", [("public", False), ("private", True), ("internal", True),
+                                                 ("missing", None), ("malformed", None)])
+async def test_review_baseline_uses_target_forge_metadata(forge, visibility, expected):
+    base, merge_base, head = "a" * 40, "b" * 40, "c" * 40
+    github = forge == "github"
+    endpoint = "https://api.github.com" if github else "https://gitlab.example.com"
+    item = "/repos/org/app/pulls/7" if github else "/api/v4/projects/org%2Fapp/merge_requests/7"
+    project = "/api/v4/projects/org%2Fapp"
+    token = "opaque-configured-access-token"
+    target_repo = {"default_branch": "main"}
+    if visibility != "missing":
+        target_repo.update(private="false" if visibility == "malformed" else visibility != "public",
+                           visibility=True if visibility == "malformed" else visibility)
+    payload = {
+        "base": {"sha": base, "ref": "release", "repo": target_repo},
+        "head": {"sha": head, "repo": {"private": not expected, "default_branch": "fork-branch"}},
+    } if github else {
+        "sha": head, "target_branch": "release", "source_project_id": 123,
+        "diff_refs": {"base_sha": merge_base, "start_sha": base, "head_sha": head},
+    }
+
+    def handler(url, kwargs):
+        assert url.startswith(endpoint + "/") and not kwargs["follow_redirects"]
+        if url == endpoint + item:
+            return FakeResponse(200, payload)
+        if not github and url == endpoint + project:
+            return FakeResponse(200, target_repo)
+        assert url in {endpoint + item + suffix for suffix in ("/files", "/diffs", "/reviews", "/notes", "/comments")} | {
+            f"{endpoint}/repos/org/app/issues/7/comments",
+            f"{endpoint}/repos/org/app/commits/{head}/status",
+            f"{endpoint}/repos/org/app/commits/{head}/check-runs",
+        }  # No content/branch APIs, fork project, or requests for governance docs.
+        return FakeResponse(200, [])
+
+    http = FakeHttpPort(handler)
+    source = (GitHubSource if github else GitLabSource)(endpoint, token, http=http)
+    ref = WorkRef(forge, source.host, "org/app", "mr", 7)
+    metadata = (await source.fetch_review_context(ref, {"base_sha": head, "base_ref": "fork-branch"}))["metadata"]
+    assert (metadata["base_sha"], metadata["head_sha"], metadata["base"], metadata["default_branch"]) == (
+        base, head, "release", "main")
+    assert metadata["private"] is expected
+    assert token not in json.dumps(metadata)
+    if not github:
+        assert sum(url == endpoint + project for url, _ in http.calls) == 1
+        await source.fetch_item(ref)  # Routine polling does not need project metadata.
+        assert http.calls[-1][0] == endpoint + item
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+@pytest.mark.parametrize("bad_base", [None, {}, "main", "../head", "a" * 39, "d" * 40])
+async def test_review_baseline_never_falls_back_to_head_or_redacted_sha(forge, bad_base):
+    token = "d" * 40
+    head = "a" * 40
+    if forge == "github":
+        payload = {"head": {"sha": head}, "base": {"ref": "main", "sha": bad_base, "repo": None}}
+        source = GitHubSource(token=token, http=FakeHttpPort(lambda url, _: FakeResponse(200, payload if url.endswith("/7") else [])))
+    else:
+        payload = {"sha": head, "target_branch": "main", "diff_refs": {"start_sha": bad_base, "base_sha": "b" * 40}}
+        source = GitLabSource("https://gitlab.example.com", token, http=FakeHttpPort(
+            lambda url, _: FakeResponse(200, payload if url.endswith("/7") else [])))
+    ref = WorkRef(forge, source.host, "org/app", "mr", 7)
+    result = await source.fetch_review_context(ref, {"base_sha": head})
+    assert result["metadata"]["base_sha"] == ""
+    assert result["metadata"]["base"] == "main" and result["metadata"]["default_branch"] == ""
+    assert result["metadata"]["private"] is None
+    assert token not in json.dumps(result)
+
+
+@pytest.mark.parametrize("path,tier", [
+    ("src/safety/guard.py", 0), ("lib/AuthorizationGate.ts", 0), ("approval_rules.py", 0),
+    ("db/migrations/001.sql", 0), ("storage/db.py", 0), ("sdk/client.go", 0), ("protocol.ts", 0),
+    ("nested/plugin.json", 0), ("pyproject.toml", 0), ("version.py", 0), ("Cargo.toml", 0),
+    ("lib/author.ts", 1), ("src/main.rs", 1), ("tests/test_storage.py", 2), ("file.test.ts", 2),
+    ("file_test.go", 2), ("test_app.py", 2), ("README.md", 3), ("docs/guide.rst", 3),
+    ("pnpm-lock.yaml", 3), ("dist/out.js", 3),
+])
+def test_diff_priority_tiers(path, tier):
+    assert _diff_tier(path) == tier
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge", ["github", "gitlab"])
+@pytest.mark.parametrize("expanded", [False, True])
+async def test_review_diff_prioritizes_before_truncating(forge, expanded):
+    github = forge == "github"
+    key, old, patch = ("filename", "previous_filename", "patch") if github else ("new_path", "old_path", "diff")
+    dirs = ["docs/usage.md", "tests/app_test.go", "src/core.go", "safety/guard.py"]
+    generated = ["yarn.lock", "dist/output.js"]
+    rows = [{key: path, patch: "+" * (50000 if expanded else 5000)} for path in dirs[:3]]
+    if expanded:
+        rows.extend({key: f"docs/file-{i}.md", patch: "+unchanged priority"} for i in range(97))
+    rename = "src/moved.py"
+    rows += [{key: dirs[3], patch: "+guard"}, {key: rename, old: "auth/check.py", patch: "+moved"}]
+    rows.extend({key: path, patch: "not attached"} for path in generated)
+
+    def handler(url, kwargs):
+        if url.endswith("/7"):
+            return FakeResponse(200, {"changed_files": len(rows), "changes_count": str(len(rows))})
+        if url.endswith(("/files", "/diffs")):
+            page, size = kwargs["params"]["page"], kwargs["params"]["per_page"]
+            return FakeResponse(200, rows[(page - 1) * size:page * size])
+        return FakeResponse(200, [])
+
+    http = FakeHttpPort(handler)
+    source = GitHubSource(http=http) if github else GitLabSource("https://gitlab.example.com", "", http=http)
+    ref = WorkRef(forge, source.host, "org/app", "mr", 7)
+    result = await source.fetch_review_context(ref, {} if expanded else None)
+    paths = [item["path"] for item in result["diff"]]
+    assert paths[:4] == [dirs[3], rename, dirs[2], dirs[1]]
+    assert paths[4] == dirs[0]
+    assert {item["path"] for item in result["files"]}.issuperset(generated)
+    assert not (set(paths) & set(generated))
+    tiers = result["coverage"]["diff_tiers"]
+    assert tiers["0"] == {"eligible": 2, "included": 2, "partial": 0, "omitted": 0}
+    assert tiers["1"] == tiers["2"] == {"eligible": 1, "included": 1, "partial": 1, "omitted": 0}
+    assert tiers["3"]["partial"] == 1
+    assert result["coverage"]["generated_index_only"] == 2
+    # Tier 3 is entirely left out if the higher priority patches consume the budget.
+    rows[2:2] = [{key: f"src/source-{i}.go", patch: rows[2][patch]} for i in range(8)]
+    result = await source.fetch_review_context(ref, {} if expanded else None)
+    assert [item["path"] for item in result["diff"]][:2] == [dirs[3], rename]
+    assert result["coverage"]["diff_tiers"]["3"] == {
+        "eligible": 98 if expanded else 1, "included": 0, "partial": 0, "omitted": 98 if expanded else 1,
+    }
 
 
 @pytest.mark.anyio

@@ -194,6 +194,9 @@ class ItemSnapshot:
     body: str = ""
     head_repo: str = ""
     merged_at: str = ""
+    base_sha: str = ""  # Target-side commit, not the head or a merge base.
+    default_branch: str = ""
+    private: bool | None = None  # Unknown must not be treated as public.
 
     def diff_stat(self) -> dict[str, int]:
         return {name: value for name in ("additions", "deletions", "changed_files")
