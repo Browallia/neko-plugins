@@ -26,9 +26,11 @@ from backend.plugins import manifest as plugin_manifest
 from backend.plugins.manifest import HOST_VERSION, load_manifest, version_key
 from neko_plugin_sdk import DeliveryResult, NotificationMessage
 
+ANDROID_HEALTH = "neko-plugin-android-health"
 CUSTOM_PROVIDERS = "neko-plugin-custom-providers"
 FORGE_COLLAB = "neko-plugin-forge-collab"
 CONTRACT_VERSIONS = {
+    ANDROID_HEALTH: ("2.0", "1.5.0"),
     APPLE: ("2.0", "1.5.0"),
     BARK: ("2.0", "1.5.0"),
     DEV_PROJECTS: ("2.0", "1.8.1"),

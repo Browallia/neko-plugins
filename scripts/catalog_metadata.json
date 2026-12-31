@@ -18,6 +18,17 @@
     }
   },
   "plugins": {
+    "neko-plugin-android-health": {
+      "category": "health-data",
+      "zh-CN": {
+        "name": "安卓健康同步",
+        "summary": "同步睡眠、心率、血氧、步数与训练记录，生成恢复与训练负荷简报。兼容 Health Connect 和小米运动健康导出数据。"
+      },
+      "en": {
+        "name": "Android Health Sync",
+        "summary": "Syncs sleep, heart rate, SpO2, steps and workouts for recovery and training load reports. Supports Health Connect and Xiaomi Health exports."
+      }
+    },
     "neko-plugin-apple-health": {
       "category": "health-data",
       "zh-CN": {

@@ -3,6 +3,75 @@
   "default_locale": "zh-CN",
   "plugins": [
     {
+      "id": "neko-plugin-android-health",
+      "name": "安卓健康同步",
+      "summary": "同步睡眠、心率、血氧、步数与训练记录，生成恢复与训练负荷简报。兼容 Health Connect 和小米运动健康导出数据。",
+      "category_label": "健康与数据",
+      "category": "health-data",
+      "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/docs/index.md",
+      "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/README.md",
+      "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-android-health",
+      "author": "Neko PA contributors",
+      "official": true,
+      "version": "0.1.0",
+      "min_pa_version": "1.5.0",
+      "sha256": "26c25faf1e9214d37bdf4fac800da9526e172b08a06d6c199a479c210c5c0af9",
+      "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-android-health-0.1.0.tar.gz",
+      "permissions_summary": [
+        "secrets:own — 读写插件专属凭证库。",
+        "storage:own — 读写插件专属数据目录。",
+        "http:webhook — 接收插件 Webhook 请求。",
+        "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。"
+      ],
+      "i18n": {
+        "zh-CN": {
+          "name": "安卓健康同步",
+          "summary": "同步睡眠、心率、血氧、步数与训练记录，生成恢复与训练负荷简报。兼容 Health Connect 和小米运动健康导出数据。",
+          "category_label": "健康与数据",
+          "category": "health-data",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/docs/index.md",
+          "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/README.md",
+          "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-android-health",
+          "author": "Neko PA contributors",
+          "official": true,
+          "version": "0.1.0",
+          "min_pa_version": "1.5.0",
+          "sha256": "26c25faf1e9214d37bdf4fac800da9526e172b08a06d6c199a479c210c5c0af9",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-android-health-0.1.0.tar.gz",
+          "permissions_summary": [
+            "secrets:own — 读写插件专属凭证库。",
+            "storage:own — 读写插件专属数据目录。",
+            "http:webhook — 接收插件 Webhook 请求。",
+            "network:outbound:* — 通过宿主管控 HTTP 接口访问任意公网 HTTPS 主机。"
+          ],
+          "downloads": null
+        },
+        "en": {
+          "name": "Android Health Sync",
+          "summary": "Syncs sleep, heart rate, SpO2, steps and workouts for recovery and training load reports. Supports Health Connect and Xiaomi Health exports.",
+          "category_label": "Health & Data",
+          "category": "health-data",
+          "docs_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/docs/index.md",
+          "readme_url": "https://github.com/Browallia/neko-plugins/blob/main/plugins/neko-plugin-android-health/README.md",
+          "source_url": "https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-android-health",
+          "author": "Neko PA contributors",
+          "official": true,
+          "version": "0.1.0",
+          "min_pa_version": "1.5.0",
+          "sha256": "26c25faf1e9214d37bdf4fac800da9526e172b08a06d6c199a479c210c5c0af9",
+          "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-android-health-0.1.0.tar.gz",
+          "permissions_summary": [
+            "secrets:own — Reads and writes the plugin's own credential vault.",
+            "storage:own — Reads and writes the plugin's own data directory.",
+            "http:webhook — Receives requests at plugin webhook endpoints.",
+            "network:outbound:* — Allows HTTPS requests to any public host through the managed HTTP interface."
+          ],
+          "downloads": null
+        }
+      },
+      "downloads": null
+    },
+    {
       "id": "neko-plugin-apple-health",
       "name": "苹果健康同步",
       "summary": "从 iPhone 与 Apple Watch 同步健康记录并生成简报。WebDAV 仅限坚果云，也可切换为 Webhook 直连推送。",
