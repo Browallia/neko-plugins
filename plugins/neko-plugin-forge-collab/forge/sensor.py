@@ -834,7 +834,8 @@ class ForgeSensor:
         events.extend(edges)
         for event in events:
             if ref.kind == "mr" and event.ref.key == ref.key:
-                event.payload.update(head_sha=snap.head_sha, head_repo=snap.head_repo, pr_author=snap.author)
+                event.payload.update(head_sha=snap.head_sha, base_sha=snap.base_sha,
+                                     head_repo=snap.head_repo, pr_author=snap.author)
         inserted = await asyncio.to_thread(
             self.store.advance_watch_and_enqueue,
             ref.key,

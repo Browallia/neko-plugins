@@ -7,7 +7,7 @@ import re
 from neko_plugin_sdk import redact_secrets
 
 from .sensor import _ACTION_LABELS, INBOX_EXCERPT_LIMIT, _tag
-from .types import WorkRef, safe_text
+from .types import WorkRef, is_commit_sha, safe_text
 
 PAGE_SIZE = 4
 ANALYSIS_BATCH_SIZE = 12
@@ -196,10 +196,14 @@ def preview(rows):
 
 
 def snapshot_facts(snap):
-    head = {"head_sha": plain(snap.head_sha, 64), "head_repo": plain(snap.head_repo, 200)} if snap.head_repo else {}
-    if snap.ref.forge == "github" and re.fullmatch(r"[0-9a-fA-F]{40}", snap.head_sha):
-        head["head_sha"] = snap.head_sha.lower()
-    return dict(**head,
+    revisions = {}
+    if is_commit_sha(snap.head_sha):
+        revisions["head_sha"] = snap.head_sha.lower()
+    if is_commit_sha(snap.base_sha):
+        revisions["base_sha"] = snap.base_sha
+    if snap.head_repo:
+        revisions["head_repo"] = plain(snap.head_repo, 200)
+    return dict(**revisions,
                 state=snap.state, updated_at=safe_text(snap.updated_at)[:48],
                 checks=safe_text(snap.pipeline_status)[:32], draft=snap.draft, head=safe_text(snap.head_sha)[:12],
                 author=plain(snap.author, 100),
@@ -236,9 +240,13 @@ def analysis(events):
     context = {}
     if context_refs:
         current = facts[0]["current"]
-        if current.get("head_sha") and current.get("head_repo"):
-            context["review_context"] = {"reference": key, "head_sha": current["head_sha"],
-                                         "head_repo": current["head_repo"], "author": current.get("author", "")}
+        if current.get("head_sha"):
+            review = {"reference": key, "head_sha": current["head_sha"], "author": current.get("author", "")}
+            if head_repo := current.get("head_repo"):
+                review["head_repo"] = head_repo
+            if is_commit_sha(base_sha := current.get("base_sha")):
+                review["base_sha"] = base_sha
+            context["review_context"] = review
     return dict(
         title="Git 新动态 · 1 项",
         summary=f"收到 {count} 条未关联会话的 Git 通知。标题和正文摘录来自外部，原文链接随附。",

@@ -28,6 +28,7 @@ from .types import (
     PeerState,
     PeerStatus,
     WorkRef,
+    is_commit_sha,
     parse_timestamp,
     parse_url,
     safe_text,
@@ -202,7 +203,6 @@ def _comment_rows(rows, ref, budget, token, *, body_limit, all_pages):
     }
 
 
-_SHA = re.compile(r"[0-9a-fA-F]{40}")
 _BUILD_FILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "*.lock", "*.min.js", "*.min.css",
                 "*.map", "*.zip", "*.gz", "*.tar", "*.tgz", "*.jar", "*.7z", "*.wasm", "*.pdf", "*.png", "*.jpg")
 _BOUNDARY_WORDS = frozenset("""
@@ -224,7 +224,7 @@ def _object(value):
 
 def _base_sha(value, token):
     # Never make a truncated hash, branch or user-supplied context into a pin.
-    if isinstance(value, str) and _SHA.fullmatch(value) and _evidence_text(value, token) == value:
+    if is_commit_sha(value) and _evidence_text(value, token) == value:
         return value
     return ""
 
@@ -244,7 +244,8 @@ def _diff_tier(path: str) -> int:
             or re.search(r"^(?:test_|conftest\.)|[._-](?:test|spec)\.", name)):
         return 2
     # Split identifiers rather than matching substrings ('author' is not 'auth').
-    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", path).lower())
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", path)
+    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced).lower())
     if (name in _BUILD_CONFIG or name.startswith(("dockerfile.", "requirements", "tsconfig.",
                                                   "vite.config.", "webpack.config.", "rollup.config."))
             or _BOUNDARY_WORDS.intersection(words)):
@@ -355,8 +356,7 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
         prev = (context or {}).get("prev_sha")
         if (context or {}).get("head_sha") not in (None, "", sha):
             return None, "pr (head changed since notification)"
-        if not (github and prev and _SHA.fullmatch(sha)
-                and isinstance(prev, str) and _SHA.fullmatch(prev) and prev != sha):
+        if not (github and is_commit_sha(sha) and is_commit_sha(prev) and prev != sha):
             return None, "pr"
         rows = await source.compare_files(ref, prev, sha)
         if rows is not None:
@@ -367,7 +367,7 @@ async def _review_context(source, ref, files_path, file_fields, comment_paths, c
         return None, "pr (comparison unavailable)"
 
     async def checks():
-        if not github or not _SHA.fullmatch(sha):
+        if not github or not is_commit_sha(sha):
             return None
         (data, _), (status, _) = await asyncio.gather(
             _optional(source, commit_root + "/check-runs", {"per_page": 100}),
@@ -504,7 +504,7 @@ class GitLabSource:
         return self._remember_identity(data)
 
     async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
-        if not _SHA.fullmatch(sha):
+        if not is_commit_sha(sha):
             return ""
         # A configured username can bypass the usual identity probe.
         if not self._identity:
@@ -592,7 +592,7 @@ class GitLabSource:
                 if isinstance(a, dict) and a.get("username")
             ),
             web_url=str(data.get("web_url") or ref.web_url),
-            head_sha=str(data.get("sha") or ""),
+            head_sha=_evidence_text(data.get("sha") or "", self._token),
             merge_commit_sha=str(data.get("merge_commit_sha") or ""),
             draft=bool(data.get("draft") or data.get("work_in_progress")),
             pipeline_status=str(pipe.get("status") or ""),
@@ -795,7 +795,7 @@ class GitHubSource:
         return _github_login(data.get("login"), self._token) if isinstance(data, dict) else ""
 
     async def fetch_commit_author(self, ref: WorkRef, sha: str) -> str:
-        if not _SHA.fullmatch(sha):
+        if not is_commit_sha(sha):
             return ""
         data, _ = await _optional(self, f"repos/{ref.repo}/commits/{sha}")
         if not isinstance(data, dict):
@@ -977,7 +977,7 @@ class GitHubSource:
             "inline": f"{path}/comments", "reviews": f"{path}/reviews"}, context)
 
     async def compare_files(self, ref, prev, head):
-        if not all(isinstance(v, str) and _SHA.fullmatch(v) for v in (prev, head)):
+        if not all(is_commit_sha(v) for v in (prev, head)):
             return None
         data, _ = await _optional(self, f"repos/{ref.repo}/compare/{prev}...{head}", {"per_page": 1})
         if isinstance(data, dict) and data.get("status") == "ahead":

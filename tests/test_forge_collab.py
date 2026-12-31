@@ -1857,7 +1857,7 @@ class FakeAnalyze:
 ])
 async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch, case):
     ref = WorkRef("github", "github.com", "org/app", "mr", 42)
-    head = "a" * 40
+    head, base = "a" * 40, "c" * 40
     old = "2026-01-01T00:00:00Z"
     previous = "2026-01-01T00:00:01Z"
     intervening = "2026-01-01T00:00:02Z"
@@ -1899,6 +1899,7 @@ async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch,
             terminal = state["notification"] == updated and case in ("closed", "merged")
             return FakeResponse(200, {"state": "closed" if terminal else "open", "draft": state["draft"],
                 "merged_at": updated if terminal and case == "merged" else None,
+                "base": {"sha": base},
                 "head": {"sha": state["head"].upper() if case == "deleted_fork" else state["head"],
                          "repo": None if case == "deleted_fork" else {"full_name": ref.repo}}})
         if partial_endpoint and url.endswith(partial_endpoint):
@@ -1951,8 +1952,10 @@ async def test_github_inbox_filters_only_proven_self_activity(root, monkeypatch,
         current = facts["events"][0]["current"]
         assert current["latest_activity_author"] == "reviewer" and not current["latest_activity_is_self"]
         assert current["head_sha"] == head and "head_changed" not in current
+        assert current["base_sha"] == facts["review_context"]["base_sha"] == base
         if case == "deleted_fork":
-            assert "head_repo" not in current and "review_context" not in facts
+            assert "head_repo" not in current and "head_repo" not in facts["review_context"]
+            assert facts["review_context"]["head_sha"] == head
         if case == "legacy_checkpoint":
             checkpoints = json.loads(git.store.get_meta("inbox_pr_heads"))
             checkpoints[ref.key].pop("draft")
@@ -2106,7 +2109,8 @@ async def choose(git, key, option, rev=1, mode="option", text=""):
 
 
 @pytest.mark.anyio
-async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root, monkeypatch):
+@pytest.mark.parametrize("forge,forge_host", [("gitlab", "gitlab.example.com"), ("github", "ghe.example.com")])
+async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root, monkeypatch, forge, forge_host):
     from backend.core import storage
 
     host = await new_host(root)
@@ -2115,14 +2119,15 @@ async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root
         receiver = FakeAnalyze()
         monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
         src = FakeSource()
+        src.forge, src.host = forge, forge_host
         git.sensor.source = src
-        ref = WorkRef("gitlab", src.host, "org/app", "mr", 33)
+        ref = WorkRef(forge, src.host, "org/app", "mr", 33)
         second_ref = replace(ref, iid=34)
         third_ref = replace(ref, repo="org/other")
         stamp = "2026-12-29T00:00:00Z"
         for i, item in enumerate((ref, second_ref, third_ref), 1):
             src.items[item.key] = ItemSnapshot(item, f"MR {i}", "opened", stamp,
-                                               head_sha=str(i) * 40, head_repo=f"fork-{i}/app", author=f"opener-{i}")
+                                               head_sha=str(i) * 40, base_sha=str(i + 3) * 40, author=f"opener-{i}")
         old = InboxEntry("old", "mentioned", ref, "bob", "旧消息", "历史", stamp)
         src.inbox = [old]
         await git.sensor.poll_once()
@@ -2152,7 +2157,7 @@ async def test_inbox_analysis_only_new_direct_events_and_keeps_manual_inbox(root
             assert {e["ref_key"] for e in facts["events"]} == {item.key}
             assert facts["context_refs"] == [item.key]
             assert facts["review_context"] == dict(reference=item.key, head_sha=str(i) * 40,
-                                                   head_repo=f"fork-{i}/app", author=f"opener-{i}")
+                                                   base_sha=str(i + 3) * 40, author=f"opener-{i}")
         first, second = receiver.calls[0][-1]["events"]
         assert [first["action"], second["action"]] == ["mentioned", "review_requested"]
         assert first["ref_key"] == ref.key and first["url"] == ref.web_url + "#note_123"
@@ -3079,6 +3084,7 @@ async def test_review_baseline_never_falls_back_to_head_or_redacted_sha(forge, b
 
 @pytest.mark.parametrize("path,tier", [
     ("src/safety/guard.py", 0), ("lib/AuthorizationGate.ts", 0), ("approval_rules.py", 0),
+    ("APIKey.ts", 0), ("SDKClient.ts", 0), ("ACLGuard.go", 0), ("IAMPolicy.ts", 0),
     ("db/migrations/001.sql", 0), ("storage/db.py", 0), ("sdk/client.go", 0), ("protocol.ts", 0),
     ("nested/plugin.json", 0), ("pyproject.toml", 0), ("version.py", 0), ("Cargo.toml", 0),
     ("lib/author.ts", 1), ("src/main.rs", 1), ("tests/test_storage.py", 2), ("file.test.ts", 2),
@@ -3087,6 +3093,44 @@ async def test_review_baseline_never_falls_back_to_head_or_redacted_sha(forge, b
 ])
 def test_diff_priority_tiers(path, tier):
     assert _diff_tier(path) == tier
+
+
+@pytest.mark.anyio
+async def test_gitlab_inbox_snapshot_does_not_expose_a_token_as_head_sha():
+    from forge.inbox import snapshot_facts
+
+    token = "a" * 40
+    http = FakeHttpPort(lambda *_: FakeResponse(200, {"sha": token}))
+    source = GitLabSource("https://gitlab.example.com", token, http=http)
+    ref = WorkRef("gitlab", source.host, "org/app", "mr", 7)
+    current = snapshot_facts(await source.fetch_item(ref))
+    assert "head_sha" not in current
+    assert token[:12] not in json.dumps(current)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("forge,forge_host", [("github", "github.com"), ("gitlab", "gitlab.example.com")])
+async def test_watch_analysis_pins_base_from_delivered_snapshot(root, monkeypatch, forge, forge_host):
+    host = await new_host(root)
+    try:
+        git = await enable(host, FORGE)
+        receiver = FakeAnalyze()
+        monkeypatch.setattr(git.ctx.attention, "analyze", receiver, raising=False)
+        source = FakeSource()
+        source.forge, source.host = forge, forge_host
+        git.sensor.source = source
+        ref = WorkRef(forge, forge_host, "org/app", "mr", 7)
+        prev, head, old_base, base = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
+        source.items[ref.key] = ItemSnapshot(ref, "PR", "opened", "1", head_sha=prev, base_sha=old_base, author="bob")
+        assert (await git._follow("add", [ref.web_url], mode="analyze"))["ok"]
+
+        source.items[ref.key] = replace(source.items[ref.key], head_sha=head, base_sha=base, updated_at="2")
+        assert (await git.sensor.poll_once())["ok"]
+        (_, _, _, _, facts), = receiver.calls
+        assert facts["review_context"] == dict(reference=ref.key, head_sha=head, base_sha=base,
+                                               prev_sha=prev, head_repo="", author="bob")
+    finally:
+        await host.close()
 
 
 @pytest.mark.anyio

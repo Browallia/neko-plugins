@@ -42,6 +42,7 @@ from .forge.types import (
     Intent,
     SourceKey,
     WorkRef,
+    is_commit_sha,
     parse_timestamp,
     parse_url,
     safe_text,
@@ -351,6 +352,8 @@ class ForgeCollabPlugin(PluginBase):
                                 last = heads[-1]
                                 facts["review_context"] = {"reference": ref.key, "head_sha": last["head_sha"], "prev_sha": prev,
                                                            "head_repo": last.get("head_repo"), "author": last.get("pr_author")}
+                                if is_commit_sha(base_sha := last.get("base_sha")):
+                                    facts["review_context"]["base_sha"] = base_sha
                     if not await asyncio.to_thread(
                         self.ctx.attention.analyze, f"{target_id}:{event_id}", revision=1,
                         title="Git 关注有更新", summary=summary, facts=facts,
@@ -662,7 +665,7 @@ class ForgeCollabPlugin(PluginBase):
             current = snapshots[ref.key]
             head = current.get("head_sha", "")
             times = {parse_timestamp(event["created_at"]) for event in events}
-            if not re.fullmatch(r"[0-9a-fA-F]{40}", head) or None in times:
+            if not is_commit_sha(head) or None in times:
                 return ref.key, None, []
             me = identities[source]
             previous = heads.get(ref.key, {})

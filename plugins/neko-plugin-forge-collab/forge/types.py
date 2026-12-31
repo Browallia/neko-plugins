@@ -31,6 +31,11 @@ PeerState = Literal["running", "queued", "hold", "idle", "done", "unknown"]
 _GITLAB_PATH_RE = re.compile(r"^/(.+?)/-/(issues|merge_requests)/(\d+)$")
 _GITHUB_PATH_RE = re.compile(r"^/([^/]+/[^/]+)/(issues|pull)/(\d+)$")
 _REF_RE = re.compile(r"^(gitlab|github):([^/@\s]+):([^:]+):(issue|mr):(\d+)$")
+_COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+
+
+def is_commit_sha(value: object) -> bool:
+    return isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) is not None
 
 
 def safe_text(text: str) -> str:

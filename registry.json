@@ -180,7 +180,7 @@
       "min_pa_version": "1.7.0",
       "runtime_type": "python_inproc",
       "download_url": "dist/neko-plugin-forge-collab-0.8.2.tar.gz",
-      "sha256": "56374f68ca40526c8b0d3daaa847caa858c106cd8a9838691890ae2eaf93ece7",
+      "sha256": "82f4d1f32220ac4106cc9b45ca4f31d186617c2f9bdc84224864b15b17883619",
       "permissions": [
         "storage:own",
         "secrets:own",
