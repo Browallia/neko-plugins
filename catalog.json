@@ -489,7 +489,7 @@
       "official": true,
       "version": "0.8.2",
       "min_pa_version": "1.7.0",
-      "sha256": "82f4d1f32220ac4106cc9b45ca4f31d186617c2f9bdc84224864b15b17883619",
+      "sha256": "76dc7ccb034b0598a2c98405b83c0d865c68df230f02a93cc0316f651534f12a",
       "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.8.2.tar.gz",
       "permissions_summary": [
         "storage:own — 读写插件专属数据目录。",
@@ -522,7 +522,7 @@
           "official": true,
           "version": "0.8.2",
           "min_pa_version": "1.7.0",
-          "sha256": "82f4d1f32220ac4106cc9b45ca4f31d186617c2f9bdc84224864b15b17883619",
+          "sha256": "76dc7ccb034b0598a2c98405b83c0d865c68df230f02a93cc0316f651534f12a",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.8.2.tar.gz",
           "permissions_summary": [
             "storage:own — 读写插件专属数据目录。",
@@ -556,7 +556,7 @@
           "official": true,
           "version": "0.8.2",
           "min_pa_version": "1.7.0",
-          "sha256": "82f4d1f32220ac4106cc9b45ca4f31d186617c2f9bdc84224864b15b17883619",
+          "sha256": "76dc7ccb034b0598a2c98405b83c0d865c68df230f02a93cc0316f651534f12a",
           "download_url": "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/neko-plugin-forge-collab-0.8.2.tar.gz",
           "permissions_summary": [
             "storage:own — Reads and writes the plugin's own data directory.",

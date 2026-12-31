@@ -369,7 +369,7 @@
       "action_commit_pushed": {
         "type": "string",
         "title": "他人推送新提交或关联 PR/MR",
-        "description": "他人推送新提交或议题关联新的合并请求时如何处理。仅提醒的路径规则仍然有效。",
+        "description": "他人推送新提交或议题关联新的合并请求时如何处理。仅提醒的路径规则仍然有效。两段式自动 PR 评审（结合主聊开发经验）和信任仓库授权由 Neko 设置中的「外部事件评审」统一管理；两段式评审默认关闭，不会自动向 PR 发布评论。",
         "default": "analyze",
         "enum": [
           "analyze",

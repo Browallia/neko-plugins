@@ -1533,6 +1533,9 @@ async def test_monitoring_and_manual_check_are_separate(root, monkeypatch):
         assert fields["poll_interval_sec"]["maximum"] == 3600
         assert not fields["poll_enabled"]["default"]
         assert "后台检查" in fields["github_enabled"]["description"]
+        review_hint = fields["action_commit_pushed"]["description"]
+        assert "Neko 设置中的「外部事件评审」" in review_hint
+        assert "默认关闭" in review_hint and "不会自动向 PR 发布评论" in review_hint
         assert "请先连接" in (await git.sync_now()).error
         assert "请先连接" in (await git.test_connection()).error
         source = FakeSource()
